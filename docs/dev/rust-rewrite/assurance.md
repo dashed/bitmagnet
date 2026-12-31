@@ -33,6 +33,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3, L4, L5 | L5 | P1 |
 | DHT messages | [Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped](#dht-limits) | L1, L2, L3, L5 | L5 | P2 |
+| DHT messages | [Each maintenance lane asks at most one question per canonical IP address at a time, holds a permit across queued/waiting/in-flight states, releases permits on completion/cancellation/stop, skips gone retained nodes, and excludes occupied addresses from KTable producer selection](#dht-one-question) | L1, L2, L3, L4 | L4 | P1 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2, L3 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
@@ -285,6 +286,25 @@ Each address and the inbound total have a burst and a refill rate. A refusal tak
 - **Way to L5:** Kani on the Rust arithmetic, with the time to fill held constant in the general steps. Kani and CBMC are trusted.
 - **Done when:** The harnesses and planted controls run in CI. The model and driver catch a forgotten share, unlimited admissions and refusal of every query.
 
+### dht-one-question
+
+Each maintenance lane asks at most one question per canonical IP address at a time, holds a permit across queued/waiting/in-flight states, releases permits on completion/cancellation/stop, skips gone retained nodes, and excludes occupied addresses from KTable producer selection.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/one_each.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/node_lanes.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `OneEach::new\(` only in `bitmagnet-dht/src/node_lanes.rs`; `NodeLanes::new\(` only in `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/node_lanes.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3, L4. Verified across all four formal layers: Spock model checking and real Rust drivers, Everystate TLA+ statechart and trace conformance, unbounded Lean 4 inductive proofs and executable trace checker, and Ephyra randomized history generation against the real `OneEach`, `NodeLanes`, and `KTable`.
+- **Specification:** `docs/dev/rust-rewrite/spec/one_question.spock`, `docs/dev/rust-rewrite/spec/one_question/OneQuestion.tla`, `bitmagnet-lean/Bitmagnet/Crawler/OneEach.lean`
+- **Evidence:** `model one_question::*`, `chart one_question/*`, `driver one_question::*`, `theorem Bitmagnet.Crawler.OneEach.*`, `generated one_each_conformance`
+- **Refused:** L2: 18 in the same campaigns; L3: 5 in the same campaigns; 2 bugs planted in the code by [`planted/one-question.toml`](spec/planted/one-question.toml), when somebody starts them
+- **About the controls:** 12 Spock bug models, 6 Everystate bug configs, 5 Spock Rust driver negative controls, 3 Everystate/Lean trace-mutation negative controls, and `planted/one-question.toml` covering `one_each.rs`, `node_lanes.rs`, and `ktable.rs`.
+- **Bounds:** Spock models check 1-2 workers, 1-2 stages, 3-4 nodes, and 2-3 addresses exhaustively (safety and `everybody_is_asked` liveness); Everystate checks 1-2 lanes, 1-2 addresses, safety and temporal `Progress`; Lean 4 proves `per_lane_mutex`, `permit_bijection`, `clean_stop`, and `except_excludes_occupied` without bounds for arbitrary lanes, addresses, and capacities; Ephyra drives 48 randomized histories cross-checked with both Everystate and `Conformance/OneEach.lean` plus 200-run Spock drivers.
+- **Missing:** Rust-to-Lean code translation for level 5.
+- **Architecture:** Done: `OneEach`, `NodeLanes`, `HeldNode::is_gone`, `KTable` `leave_out` exclusion, maintenance lane wiring, and `bitmagnet_dht_crawler_nodes_already_asked_total`.
+- **Way to L4:** Spock exhaustive models and exec drivers, Everystate TLA+ statechart and `conform`, unbounded Lean 4 proofs in `Bitmagnet/Crawler/OneEach.lean`, and Ephyra multi-oracle conformance in `one_each_conformance.rs`.
+- **Done when:** All four verification layers and planted-bug negative controls pass in CI.
+
 ### dht-busy-address
 
 Requests that wait for a busy address leave the places of the workers to the others.
@@ -396,7 +416,7 @@ The stages never wait for each other in a circle, and a node on its way back wai
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage/books.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
+- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/one_each.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4, L5. Lean proves for arbitrary finite paths that forward paths rise and any cycle of active declared edges needs a tested return. Kani proves directly over `queue.rs` that `all_forward` rules out cycles for arbitrary edge tables, that the compiled `QUEUES` and `WAYS_BACK` tables are acyclic in forward edges, reach `PersistSource` in bounded hops, and require a `WAYS_BACK` edge on any closed walk, and that `classify_way_back_delivery` maps every reachable channel outcome (`Queued` / `Closed`). The stage loop and timed returns are exercised by Spock drivers, generated histories, and paused-clock tests.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `bitmagnet-lean/Bitmagnet/Crawler/Queues.lean`
@@ -581,7 +601,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-stop`](../../../bitmagnet-rs/.semguard/rules/crawler-stop.dl); Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl); Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl); `OwnedPermit|mpsc::Permit` only in `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_discovery.rs`
+- **Choke points:** Semguard's rule [`crawler-stop`](../../../bitmagnet-rs/.semguard/rules/crawler-stop.dl); Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl); Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl); `OwnedPermit|mpsc::Permit` only in `bitmagnet-dht/src/one_each.rs`, `bitmagnet-dht/src/dht_discovery.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4, L5. The supervisor starts one clock whether the first trigger comes from outside, the runtime, maintenance or a downstream child. It is the clock of the program, which also hears the second signal (`stop-times` proves that the parts of a stop add up to the limit, and `crawler-order` proves the supervisor starts the clock once and stops stages when time is up). A stage on `stage.rs` accepts only a `StageStop` minted by the supervisor's `SupervisorStop`, ends in one place, and `bitmagnet-stage-ledger` proves that nothing starts after close and the loop terminates once senders and tasks finish.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `docs/dev/rust-rewrite/spec/crawler_drain/Drain.tla`, `docs/dev/rust-rewrite/spec/crawler_lifecycle/Lifecycle.tla`
@@ -1982,6 +2002,7 @@ A program takes all its settings at the start, or ends there and names one that 
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT crawler, the DHT observer, the JSON API, Torznab, the batch worker and the three search services run in it. GraphQL, the export to Parquet and the `process_torrent` worker wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs` | The `process_torrent` worker. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **The HTTP server of a program**<br>`bitmagnet-program/src/http.rs` | A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left | The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head. Found in:<br>`bitmagnet-graphql/src/main.rs` | None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
+| **One of each at a time**<br>`bitmagnet-dht/src/one_each.rs` | A slow or in-flight IP address re-queued into the same maintenance lane, a leaked permit on drop/cancel/panic/stop, or a gone retained node queried after removal | All three DHT crawler maintenance lanes (`ping`, `find_node`, `sample_infohashes`) go through `NodeLanes` (`node_lanes.rs`) built on `OneEach`. Producers exclude occupied addresses in `KTable` (`get_oldest_nodes`, `get_nodes_for_sample_infohashes`), workers hold `HeldNode` until the query finishes and skip gone nodes, and `bitmagnet_dht_crawler_nodes_already_asked_total` counts duplicate offers by source. | None. |
 
 ## Crawler decisions to review
 

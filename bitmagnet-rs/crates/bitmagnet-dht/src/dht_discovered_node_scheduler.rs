@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
+use crate::node_lanes::{NodeAddressKey, NodeLane, NodeLanes};
+use crate::one_each::NotQueued;
 use crate::{
-    DhtDiscoveryReceiver, KTable, KTableNodeHandle, RoutingNode, DHT_CHANNEL_MAX_CAPACITY,
+    DhtDiscoveredNodeRouteInput, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryReceiver, KTable,
+    RoutingNode, DHT_CHANNEL_MAX_CAPACITY,
 };
 
 const DEFAULT_MAX_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(10).unwrap();
@@ -127,348 +128,7 @@ pub enum DhtDiscoveredNodeSchedulerExit {
 pub struct DhtDiscoveredNodeRoutes {
     pub ping: DhtDiscoveredNodeRouteReceiver,
     pub find_node: DhtDiscoveredNodeRouteReceiver,
-    pub sample_infohashes: DhtDiscoveredNodeSampleInfoHashesReceiver,
-}
-
-/// Cloneable producer capability for the bounded ping work route.
-///
-/// Every clone shares the scheduler's single configured ping capacity;
-/// cloning does not create another queue. [`Self::send`] waits for that shared
-/// capacity and starts no task. Sequential awaited sends from one producer
-/// preserve program order. Competing send or reserve futures enter Tokio's
-/// FIFO waiter queue by runtime registration, with no source priority or
-/// deterministic cross-producer or cross-source order promised.
-///
-/// Each blocked `send` future owns one pending node outside the bounded queue.
-/// Every live capability clone also delays receiver EOF. Dropping the final
-/// clone releases that ownership, while closing or dropping the unique route
-/// receiver wakes blocked sends with [`DhtDiscoveredNodePingInputClosed`].
-/// Direct sends bypass scheduler batching, deduplication, and KTable filtering.
-/// This seam records no external-producer counters: `routed_ping` remains
-/// specific to scheduler-origin commits, and any producer must own its own
-/// stats.
-#[derive(Clone)]
-pub struct DhtDiscoveredNodePingInput {
-    sender: mpsc::Sender<RoutingNode>,
-}
-
-/// One reserved slot in the shared ping route.
-///
-/// Acquiring this value is the commit-authority boundary. Closing the receiver
-/// after acquisition does not revoke the slot, and [`Self::deliver`] commits
-/// synchronously. Dropping an unused permit releases its capacity and commits
-/// no node.
-pub(crate) struct DhtDiscoveredNodePingPermit {
-    permit: mpsc::OwnedPermit<RoutingNode>,
-}
-
-/// Failure to reserve shared ping-route capacity.
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-pub(crate) enum DhtDiscoveredNodePingReserveError {
-    #[error("the discovered-node ping input receiver is closed")]
-    ReceiverClosed,
-}
-
-/// A ping input node that could not be queued because its receiver closed.
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the discovered-node ping input receiver is closed")]
-pub struct DhtDiscoveredNodePingInputClosed {
-    node: RoutingNode,
-}
-
-impl DhtDiscoveredNodePingInputClosed {
-    /// Recover the exact node that was not queued.
-    #[must_use]
-    pub fn into_node(self) -> RoutingNode {
-        self.node
-    }
-}
-
-impl DhtDiscoveredNodePingInput {
-    /// Wait until the unique ping-route receiver closes or is dropped.
-    ///
-    /// This crate-private lifecycle hook does not consume queue capacity.
-    pub(crate) async fn closed(&self) {
-        self.sender.closed().await;
-    }
-
-    /// Wait for and reserve one slot in the existing shared ping route.
-    ///
-    /// Cancelling this future reserves nothing and loses its place among
-    /// capacity waiters. The returned permit keeps the route sender alive
-    /// until it is delivered or dropped.
-    pub(crate) async fn reserve(
-        &self,
-    ) -> Result<DhtDiscoveredNodePingPermit, DhtDiscoveredNodePingReserveError> {
-        self.sender
-            .clone()
-            .reserve_owned()
-            .await
-            .map(|permit| DhtDiscoveredNodePingPermit { permit })
-            .map_err(|_closed| DhtDiscoveredNodePingReserveError::ReceiverClosed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_channel(capacity: usize) -> (Self, DhtDiscoveredNodeRouteReceiver) {
-        let (sender, receiver) = mpsc::channel(capacity);
-        (Self { sender }, DhtDiscoveredNodeRouteReceiver { receiver })
-    }
-
-    /// Wait for shared route capacity and queue one node.
-    ///
-    /// Dropping this future before it completes commits no node, drops that
-    /// future-owned node, and loses its place among capacity waiters. A caller
-    /// that needs to retry must retain a copy separately. A successful return
-    /// means the node was committed to the queue, not that the worker consumed
-    /// it. Receiver closure before capacity is acquired returns the exact
-    /// unsent node.
-    pub async fn send(&self, node: RoutingNode) -> Result<(), DhtDiscoveredNodePingInputClosed> {
-        self.sender
-            .send(node)
-            .await
-            .map_err(|error| DhtDiscoveredNodePingInputClosed { node: error.0 })
-    }
-}
-
-impl DhtDiscoveredNodePingPermit {
-    /// Commit one node through the reserved slot.
-    ///
-    /// The sender returned by Tokio is deliberately dropped so consuming this
-    /// permit does not extend route EOF.
-    pub(crate) fn deliver(self, node: RoutingNode) {
-        drop(self.permit.send(node));
-    }
-}
-
-/// Cloneable producer capability for the bounded `find_node` work route.
-///
-/// Every clone shares the scheduler's single configured `find_node` capacity;
-/// cloning does not create another queue. [`Self::send`] waits for that shared
-/// capacity and starts no task. Sequential awaited sends from one producer
-/// preserve program order. Competing send or reserve futures enter Tokio's
-/// FIFO waiter queue by runtime registration, with no source priority or
-/// deterministic cross-producer or cross-source order promised.
-///
-/// Each blocked `send` future owns one pending node outside the bounded queue.
-/// Every live capability clone also delays receiver EOF. Dropping the final
-/// clone releases that ownership, while closing or dropping the unique route
-/// receiver wakes blocked sends with [`DhtDiscoveredNodeFindInputClosed`].
-/// Direct sends bypass scheduler batching, deduplication, and KTable filtering.
-/// This seam records no external-producer counters: `routed_find_node` remains
-/// specific to scheduler-origin commits, and any producer must own its own
-/// stats.
-#[derive(Clone)]
-pub struct DhtDiscoveredNodeFindInput {
-    sender: mpsc::Sender<RoutingNode>,
-}
-
-/// A `find_node` input node that could not be queued because its receiver
-/// closed.
-#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the discovered-node find input receiver is closed")]
-pub struct DhtDiscoveredNodeFindInputClosed {
-    node: RoutingNode,
-}
-
-impl DhtDiscoveredNodeFindInputClosed {
-    /// Recover the exact node that was not queued.
-    #[must_use]
-    pub fn into_node(self) -> RoutingNode {
-        self.node
-    }
-}
-
-impl DhtDiscoveredNodeFindInput {
-    /// Wait until the unique find-route receiver closes or is dropped.
-    ///
-    /// This crate-private lifecycle hook does not consume queue capacity.
-    pub(crate) async fn closed(&self) {
-        self.sender.closed().await;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_channel(capacity: usize) -> (Self, DhtDiscoveredNodeRouteReceiver) {
-        let (sender, receiver) = mpsc::channel(capacity);
-        (Self { sender }, DhtDiscoveredNodeRouteReceiver { receiver })
-    }
-
-    /// Wait for shared route capacity and queue one node.
-    ///
-    /// Dropping this future before it completes commits no node, drops that
-    /// future-owned node, and loses its place among capacity waiters. A caller
-    /// that needs to retry must retain a copy separately. A successful return
-    /// means the node was committed to the queue, not that the worker consumed
-    /// it. Receiver closure before capacity is acquired returns the exact
-    /// unsent node.
-    pub async fn send(&self, node: RoutingNode) -> Result<(), DhtDiscoveredNodeFindInputClosed> {
-        self.sender
-            .send(node)
-            .await
-            .map_err(|error| DhtDiscoveredNodeFindInputClosed { node: error.0 })
-    }
-}
-
-/// One sample-route item with the Go distinction needed by the future
-/// `sample_infohashes` worker.
-///
-/// Scheduler-origin nodes are immutable discovery snapshots. Periodic table
-/// candidates retain their generation-specific live handle so the consumer
-/// can recheck eligibility and observe later updates after queueing.
-pub(crate) enum DhtDiscoveredNodeSampleInfoHashesWork {
-    Discovered(RoutingNode),
-    Retained(KTableNodeHandle),
-}
-
-impl DhtDiscoveredNodeSampleInfoHashesWork {
-    fn routing_node(&self) -> RoutingNode {
-        match self {
-            Self::Discovered(node) => *node,
-            Self::Retained(handle) => handle.routing_node(),
-        }
-    }
-}
-
-/// Cloneable producer capability for retained KTable candidates on the
-/// existing bounded `sample_infohashes` work route.
-///
-/// Every clone shares the scheduler's single configured sample capacity;
-/// cloning creates no queue or task. Sequential awaited sends preserve FIFO
-/// commit order. A queued handle remains live rather than becoming an
-/// immutable node snapshot. Scheduler-origin snapshots and retained handles
-/// compete for the same capacity without source priority, while scheduler
-/// `routed_sample_infohashes` counts only scheduler-origin commits.
-///
-/// Each blocked send owns one retained handle outside the bounded queue. Every
-/// live capability also delays sample-route EOF until it is dropped or the
-/// unique receiver closes.
-#[derive(Clone)]
-pub struct DhtDiscoveredNodeSampleInfoHashesInput {
-    sender: mpsc::Sender<DhtDiscoveredNodeSampleInfoHashesWork>,
-}
-
-/// A retained sample candidate that could not be queued because the unique
-/// route receiver closed.
-#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the discovered-node sample_infohashes input receiver is closed")]
-pub struct DhtDiscoveredNodeSampleInfoHashesInputClosed {
-    node: KTableNodeHandle,
-}
-
-impl DhtDiscoveredNodeSampleInfoHashesInputClosed {
-    /// Recover the exact generation-specific handle that was not queued.
-    #[must_use]
-    pub fn into_node(self) -> KTableNodeHandle {
-        self.node
-    }
-}
-
-impl DhtDiscoveredNodeSampleInfoHashesInput {
-    /// Wait until the unique sample-route receiver closes or is dropped.
-    ///
-    /// This crate-private lifecycle hook consumes no queue capacity.
-    pub(crate) async fn closed(&self) {
-        self.sender.closed().await;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_channel(
-        capacity: usize,
-    ) -> (Self, DhtDiscoveredNodeSampleInfoHashesReceiver) {
-        let (sender, receiver) = mpsc::channel(capacity);
-        (
-            Self { sender },
-            DhtDiscoveredNodeSampleInfoHashesReceiver { receiver },
-        )
-    }
-
-    /// Wait for shared route capacity and queue one retained KTable handle.
-    ///
-    /// Cancellation before completion commits nothing. Success means the
-    /// handle entered the shared queue, not that a consumer inspected it.
-    /// Receiver closure recovers the exact unsent handle.
-    pub async fn send(
-        &self,
-        node: KTableNodeHandle,
-    ) -> Result<(), DhtDiscoveredNodeSampleInfoHashesInputClosed> {
-        self.sender
-            .send(DhtDiscoveredNodeSampleInfoHashesWork::Retained(node))
-            .await
-            .map_err(|error| match error.0 {
-                DhtDiscoveredNodeSampleInfoHashesWork::Retained(node) => {
-                    DhtDiscoveredNodeSampleInfoHashesInputClosed { node }
-                }
-                DhtDiscoveredNodeSampleInfoHashesWork::Discovered(_) => {
-                    unreachable!("the public sample input sends only retained handles")
-                }
-            })
-    }
-}
-
-/// Unique consumer for the bounded `sample_infohashes` work route.
-///
-/// Public receives preserve the route's existing [`RoutingNode`] projection.
-/// A retained handle is snapshotted only when that receive completes. The
-/// future worker uses the crate-private work receive to preserve whether the
-/// queue item was an immutable discovery snapshot or a live table handle.
-pub struct DhtDiscoveredNodeSampleInfoHashesReceiver {
-    receiver: mpsc::Receiver<DhtDiscoveredNodeSampleInfoHashesWork>,
-}
-
-impl DhtDiscoveredNodeSampleInfoHashesReceiver {
-    /// Receive the next routed node projection.
-    ///
-    /// Returns `None` only after every scheduler and retained-handle producer
-    /// is gone, or after closure and draining.
-    pub async fn recv(&mut self) -> Option<RoutingNode> {
-        self.recv_work().await.map(|work| work.routing_node())
-    }
-
-    /// Receive one currently queued node projection without waiting.
-    pub fn try_recv(&mut self) -> Result<RoutingNode, mpsc::error::TryRecvError> {
-        self.receiver.try_recv().map(|work| work.routing_node())
-    }
-
-    /// Reject later routing while retaining already queued work to drain.
-    pub fn close(&mut self) {
-        self.receiver.close();
-    }
-
-    pub(crate) async fn recv_work(&mut self) -> Option<DhtDiscoveredNodeSampleInfoHashesWork> {
-        self.receiver.recv().await
-    }
-}
-
-/// Unique consumer for one bounded discovered-node work route.
-pub struct DhtDiscoveredNodeRouteReceiver {
-    receiver: mpsc::Receiver<RoutingNode>,
-}
-
-impl DhtDiscoveredNodeRouteReceiver {
-    /// Receive the next routed node.
-    ///
-    /// Returns `None` only after every route producer and capability is gone,
-    /// or after this receiver is closed and its queued nodes are drained.
-    pub async fn recv(&mut self) -> Option<RoutingNode> {
-        self.receiver.recv().await
-    }
-
-    /// Receive one currently queued node without waiting.
-    pub fn try_recv(&mut self) -> Result<RoutingNode, mpsc::error::TryRecvError> {
-        self.receiver.try_recv()
-    }
-
-    /// Reject later routing while retaining already queued nodes to drain.
-    pub fn close(&mut self) {
-        self.receiver.close();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_channel(
-        capacity: usize,
-    ) -> (mpsc::Sender<RoutingNode>, DhtDiscoveredNodeRouteReceiver) {
-        let (sender, receiver) = mpsc::channel(capacity);
-        (sender, DhtDiscoveredNodeRouteReceiver { receiver })
-    }
+    pub sample_infohashes: DhtDiscoveredNodeRouteReceiver,
 }
 
 #[derive(Default)]
@@ -482,6 +142,7 @@ struct DhtDiscoveredNodeSchedulerStatsInner {
     routed_ping: AtomicU64,
     routed_find_node: AtomicU64,
     routed_sample_infohashes: AtomicU64,
+    already_asked: AtomicU64,
     shutdown_dropped: AtomicU64,
     routes_closed_dropped: AtomicU64,
 }
@@ -504,14 +165,16 @@ pub struct DhtDiscoveredNodeSchedulerStats {
     /// Nodes that reached downstream route-capacity selection.
     pub route_attempts: u64,
     /// Nodes committed by the scheduler itself, excluding direct commits made
-    /// through [`DhtDiscoveredNodePingInput`].
+    /// through [`DhtDiscoveredNodeRouteInput`].
     pub routed_ping: u64,
     /// Nodes committed by the scheduler itself, excluding direct commits made
-    /// through [`DhtDiscoveredNodeFindInput`].
+    /// through [`DhtDiscoveredNodeRouteInput`].
     pub routed_find_node: u64,
     /// Nodes committed by the scheduler itself, excluding retained-handle
-    /// commits made through [`DhtDiscoveredNodeSampleInfoHashesInput`].
+    /// commits made through [`DhtDiscoveredNodeRouteInput`].
     pub routed_sample_infohashes: u64,
+    /// Nodes that were left out, because a lane has their address already.
+    pub already_asked: u64,
     pub shutdown_dropped: u64,
     pub routes_closed_dropped: u64,
 }
@@ -530,6 +193,7 @@ impl DhtDiscoveredNodeSchedulerStatsHandle {
             routed_ping: self.inner.routed_ping.load(Ordering::Relaxed),
             routed_find_node: self.inner.routed_find_node.load(Ordering::Relaxed),
             routed_sample_infohashes: self.inner.routed_sample_infohashes.load(Ordering::Relaxed),
+            already_asked: self.inner.already_asked.load(Ordering::Relaxed),
             shutdown_dropped: self.inner.shutdown_dropped.load(Ordering::Relaxed),
             routes_closed_dropped: self.inner.routes_closed_dropped.load(Ordering::Relaxed),
         }
@@ -542,14 +206,8 @@ pub struct DhtDiscoveredNodeScheduler {
     table: KTable,
     config: DhtDiscoveredNodeSchedulerConfig,
     first_tick_at: Instant,
-    routes: RouteSenders,
+    lanes: NodeLanes,
     stats: DhtDiscoveredNodeSchedulerStatsHandle,
-}
-
-struct RouteSenders {
-    ping: mpsc::Sender<RoutingNode>,
-    find_node: mpsc::Sender<RoutingNode>,
-    sample_infohashes: mpsc::Sender<DhtDiscoveredNodeSampleInfoHashesWork>,
 }
 
 impl DhtDiscoveredNodeScheduler {
@@ -582,10 +240,11 @@ impl DhtDiscoveredNodeScheduler {
     > {
         let first_tick_at = config.validated_first_tick_at()?;
 
-        let (ping, ping_receiver) = mpsc::channel(config.ping_capacity.get());
-        let (find_node, find_node_receiver) = mpsc::channel(config.find_node_capacity.get());
-        let (sample_infohashes, sample_infohashes_receiver) =
-            mpsc::channel(config.sample_infohashes_capacity.get());
+        let (lanes, [ping, find_node, sample_infohashes]) = NodeLanes::new([
+            config.ping_capacity,
+            config.find_node_capacity,
+            config.sample_infohashes_capacity,
+        ]);
         let stats = DhtDiscoveredNodeSchedulerStatsHandle::default();
         Ok((
             Self {
@@ -593,23 +252,13 @@ impl DhtDiscoveredNodeScheduler {
                 table,
                 config,
                 first_tick_at,
-                routes: RouteSenders {
-                    ping,
-                    find_node,
-                    sample_infohashes,
-                },
+                lanes,
                 stats: stats.clone(),
             },
             DhtDiscoveredNodeRoutes {
-                ping: DhtDiscoveredNodeRouteReceiver {
-                    receiver: ping_receiver,
-                },
-                find_node: DhtDiscoveredNodeRouteReceiver {
-                    receiver: find_node_receiver,
-                },
-                sample_infohashes: DhtDiscoveredNodeSampleInfoHashesReceiver {
-                    receiver: sample_infohashes_receiver,
-                },
+                ping,
+                find_node,
+                sample_infohashes,
             },
             stats,
         ))
@@ -620,50 +269,30 @@ impl DhtDiscoveredNodeScheduler {
         self.config
     }
 
-    /// Clone a producer capability for the scheduler's existing `find_node`
-    /// route.
-    ///
-    /// The handle is created only when requested. Retaining it after the
-    /// scheduler exits keeps the `find_node` receiver open until the handle and
-    /// all of its clones are dropped or the receiver is explicitly closed.
+    /// Offers nodes to the lane for `find_node`. As long as somebody has this, its workers go on.
     #[must_use]
-    pub fn find_node_input(&self) -> DhtDiscoveredNodeFindInput {
-        DhtDiscoveredNodeFindInput {
-            sender: self.routes.find_node.clone(),
-        }
+    pub fn find_node_input(&self) -> DhtDiscoveredNodeRouteInput {
+        self.lanes.input(NodeLane::FindNode)
     }
 
-    /// Clone a producer capability for the scheduler's existing ping route.
-    ///
-    /// The handle is created only when requested. Retaining it after the
-    /// scheduler exits keeps the ping receiver open until the handle and all
-    /// of its clones are dropped or the receiver is explicitly closed.
+    /// Offers nodes to the lane for pings. As long as somebody has this, its workers go on.
     #[must_use]
-    pub fn ping_input(&self) -> DhtDiscoveredNodePingInput {
-        DhtDiscoveredNodePingInput {
-            sender: self.routes.ping.clone(),
-        }
+    pub fn ping_input(&self) -> DhtDiscoveredNodeRouteInput {
+        self.lanes.input(NodeLane::Ping)
     }
 
-    /// Clone a retained-handle producer capability for the scheduler's
-    /// existing `sample_infohashes` route.
-    ///
-    /// The handle is created only when requested. Retaining it after the
-    /// scheduler exits keeps the sample receiver open until it and every clone
-    /// are dropped or the receiver closes. Direct handles share capacity with
-    /// scheduler-origin snapshots but bypass scheduler counters.
+    /// Offers nodes to the lane for `sample_infohashes`. As long as somebody has this, its workers go on.
     #[must_use]
-    pub fn sample_infohashes_input(&self) -> DhtDiscoveredNodeSampleInfoHashesInput {
-        DhtDiscoveredNodeSampleInfoHashesInput {
-            sender: self.routes.sample_infohashes.clone(),
-        }
+    pub fn sample_infohashes_input(&self) -> DhtDiscoveredNodeRouteInput {
+        self.lanes.input(NodeLane::SampleInfoHashes)
     }
 
     /// Consume discovered nodes until shutdown, producer EOF, or route EOF.
     ///
     /// No task is spawned. Batches retain discovery order, deduplicate by IP
-    /// and IPv6 scope, and call the real KTable filter once. Each unknown node
-    /// then waits for capacity on exactly one open route. Shutdown is biased
+    /// and IPv6 scope, and call the real KTable filter once. An unknown node
+    /// whose address is in a lane already is left out. Each other one waits for
+    /// room in exactly one lane with workers. Shutdown is biased
     /// around both input/timer waits and route waits; selection among ready
     /// routes remains deliberately unbiased.
     pub async fn run<F>(mut self, shutdown: F) -> DhtDiscoveredNodeSchedulerExit
@@ -675,13 +304,12 @@ impl DhtDiscoveredNodeScheduler {
         #[expect(clippy::disallowed_methods, reason = "a steady beat for the batches")]
         let mut interval = tokio::time::interval_at(self.first_tick_at, self.config.batch_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut open_routes = [true; 3];
 
         loop {
             let event = tokio::select! {
                 biased;
                 () = &mut shutdown => SchedulerEvent::Shutdown,
-                event = next_scheduler_event(&mut self.input, &mut interval, &self.routes) => event,
+                event = next_scheduler_event(&mut self.input, &mut interval, &self.lanes) => event,
             };
 
             match event {
@@ -705,10 +333,7 @@ impl DhtDiscoveredNodeScheduler {
                     return DhtDiscoveredNodeSchedulerExit::InputClosed;
                 }
                 SchedulerEvent::Input(None) => {
-                    return match self
-                        .route_batch(pending, &mut open_routes, shutdown.as_mut())
-                        .await
-                    {
+                    return match self.route_batch(pending, shutdown.as_mut()).await {
                         RouteBatchResult::Complete => DhtDiscoveredNodeSchedulerExit::InputClosed,
                         RouteBatchResult::Shutdown { pending_dropped } => {
                             self.finish_shutdown(pending_dropped)
@@ -724,10 +349,7 @@ impl DhtDiscoveredNodeScheduler {
                 &mut pending,
                 Vec::with_capacity(self.config.max_batch_size.get()),
             );
-            match self
-                .route_batch(batch, &mut open_routes, shutdown.as_mut())
-                .await
-            {
+            match self.route_batch(batch, shutdown.as_mut()).await {
                 RouteBatchResult::Complete => {}
                 RouteBatchResult::Shutdown { pending_dropped } => {
                     return self.finish_shutdown(pending_dropped);
@@ -763,7 +385,6 @@ impl DhtDiscoveredNodeScheduler {
     async fn route_batch<F>(
         &self,
         batch: Vec<RoutingNode>,
-        open_routes: &mut [bool; 3],
         mut shutdown: std::pin::Pin<&mut F>,
     ) -> RouteBatchResult
     where
@@ -811,28 +432,24 @@ impl DhtDiscoveredNodeScheduler {
             increment_saturating(&self.stats.inner.route_attempts);
             let routed = tokio::select! {
                 biased;
-                () = shutdown.as_mut() => RouteOneResult::Shutdown,
-                routed = route_one_unbiased(node, &self.routes, open_routes) => routed,
-            };
-            match routed {
-                RouteOneResult::Ping => increment_saturating(&self.stats.inner.routed_ping),
-                RouteOneResult::FindNode => {
-                    increment_saturating(&self.stats.inner.routed_find_node);
-                }
-                RouteOneResult::SampleInfoHashes => {
-                    increment_saturating(&self.stats.inner.routed_sample_infohashes);
-                }
-                RouteOneResult::Shutdown => {
+                () = shutdown.as_mut() => {
                     return RouteBatchResult::Shutdown {
                         pending_dropped: remaining,
                     };
                 }
-                RouteOneResult::RoutesClosed => {
+                routed = self.lanes.offer_to_any(node) => routed,
+            };
+            increment_saturating(match routed {
+                Ok(NodeLane::Ping) => &self.stats.inner.routed_ping,
+                Ok(NodeLane::FindNode) => &self.stats.inner.routed_find_node,
+                Ok(NodeLane::SampleInfoHashes) => &self.stats.inner.routed_sample_infohashes,
+                Err(NotQueued::AlreadyThere) => &self.stats.inner.already_asked,
+                Err(NotQueued::Closed) => {
                     return RouteBatchResult::RoutesClosed {
                         pending_dropped: remaining,
                     };
                 }
-            }
+            });
         }
 
         RouteBatchResult::Complete
@@ -849,97 +466,19 @@ enum SchedulerEvent {
 async fn next_scheduler_event(
     input: &mut DhtDiscoveryReceiver,
     interval: &mut Interval,
-    routes: &RouteSenders,
+    lanes: &NodeLanes,
 ) -> SchedulerEvent {
     tokio::select! {
         node = input.recv() => SchedulerEvent::Input(node),
         _ = interval.tick() => SchedulerEvent::Tick,
-        () = all_routes_closed(routes) => SchedulerEvent::RoutesClosed,
+        () = lanes.closed() => SchedulerEvent::RoutesClosed,
     }
-}
-
-async fn all_routes_closed(routes: &RouteSenders) {
-    tokio::join!(
-        routes.ping.closed(),
-        routes.find_node.closed(),
-        routes.sample_infohashes.closed(),
-    );
 }
 
 enum RouteBatchResult {
     Complete,
     Shutdown { pending_dropped: usize },
     RoutesClosed { pending_dropped: usize },
-}
-
-enum RouteOneResult {
-    Ping,
-    FindNode,
-    SampleInfoHashes,
-    Shutdown,
-    RoutesClosed,
-}
-
-async fn route_one_unbiased(
-    node: RoutingNode,
-    routes: &RouteSenders,
-    open: &mut [bool; 3],
-) -> RouteOneResult {
-    loop {
-        if !open.iter().any(|open| *open) {
-            return RouteOneResult::RoutesClosed;
-        }
-
-        let selected = tokio::select! {
-            permit = routes.ping.reserve(), if open[0] => (0, permit.map(|permit| {
-                permit.send(node);
-            })),
-            permit = routes.find_node.reserve(), if open[1] => (1, permit.map(|permit| {
-                permit.send(node);
-            })),
-            permit = routes.sample_infohashes.reserve(), if open[2] => (2, permit.map(|permit| {
-                permit.send(DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node));
-            })),
-        };
-        let (route, committed) = selected;
-        match committed {
-            Ok(()) => {
-                return match route {
-                    0 => RouteOneResult::Ping,
-                    1 => RouteOneResult::FindNode,
-                    2 => RouteOneResult::SampleInfoHashes,
-                    _ => unreachable!("the route selector has exactly three branches"),
-                };
-            }
-            Err(_) => open[route] = false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-enum NodeAddressKey {
-    V4(std::net::Ipv4Addr),
-    V6(std::net::Ipv6Addr, u32),
-}
-
-impl NodeAddressKey {
-    fn filter_addr(self) -> SocketAddr {
-        match self {
-            Self::V4(ip) => SocketAddr::V4(std::net::SocketAddrV4::new(ip, 0)),
-            Self::V6(ip, scope_id) => {
-                SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, scope_id))
-            }
-        }
-    }
-}
-
-impl From<SocketAddr> for NodeAddressKey {
-    fn from(addr: SocketAddr) -> Self {
-        match addr {
-            SocketAddr::V4(addr) => Self::V4(*addr.ip()),
-            SocketAddr::V6(addr) => Self::V6(*addr.ip(), addr.scope_id()),
-        }
-    }
 }
 
 fn increment_saturating(counter: &AtomicU64) {
@@ -961,14 +500,17 @@ mod parity_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+    use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
+    use crate::node_lanes::NodeToAsk;
     use crate::{
         dht_discovery_channel, DhtCrawlerTarget, DhtDiscoveredNodeFindStats,
         DhtDiscoveredNodeFindWorker, DhtDiscoveredNodeFindWorkerExit, DhtDiscoveredNodePingStats,
         DhtDiscoveredNodePingWorker, DhtDiscoveredNodePingWorkerExit, DhtDiscoveryOffer,
-        DhtRuntime, DhtRuntimeConfig, NodeId,
+        DhtRuntime, DhtRuntimeConfig, KTableNodeHandle, NodeId,
     };
 
     fn node(value: u8, addr: SocketAddr) -> RoutingNode {
@@ -990,20 +532,6 @@ mod tests {
     fn retained(table: &KTable, node: RoutingNode) -> KTableNodeHandle {
         assert_eq!(table.put_node(node), crate::RoutingPutResult::Accepted);
         table.node_handle(node.id).unwrap()
-    }
-
-    fn assert_retained_work(
-        work: DhtDiscoveredNodeSampleInfoHashesWork,
-        expected: &KTableNodeHandle,
-    ) {
-        match work {
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(actual) => {
-                assert_eq!(&actual, expected);
-            }
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node) => {
-                panic!("expected retained sample work, got discovered {node:?}");
-            }
-        }
     }
 
     fn config(max_batch_size: usize, route_capacity: usize) -> DhtDiscoveredNodeSchedulerConfig {
@@ -1146,126 +674,205 @@ mod tests {
         assert_eq!(routes.sample_infohashes.recv().await, None);
     }
 
-    #[tokio::test]
-    async fn sample_input_clones_delay_only_sample_eof_until_the_last_clone_drops() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(NodeId::ZERO);
-        let queued = v4(1, 1001);
-        let handle = retained(&table, queued);
-        let (scheduler, mut routes, _stats) =
-            DhtDiscoveredNodeScheduler::with_config(receiver, table, config(1, 1)).unwrap();
-        let input = scheduler.sample_infohashes_input();
-        let last_input = input.clone();
-        drop(scheduler);
-        drop(discovery);
+    const LANES: [NodeLane; 3] = [
+        NodeLane::Ping,
+        NodeLane::FindNode,
+        NodeLane::SampleInfoHashes,
+    ];
 
-        assert_eq!(routes.ping.recv().await, None);
-        assert_eq!(routes.find_node.recv().await, None);
-        assert!(matches!(
-            routes.sample_infohashes.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+    /// A scheduler with room for one node on each route, and an input for one of these.
+    fn input_for(
+        lane: NodeLane,
+    ) -> (
+        DhtDiscoveredNodeScheduler,
+        DhtDiscoveredNodeRoutes,
+        DhtDiscoveredNodeRouteInput,
+    ) {
+        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
+        let (scheduler, routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
+            receiver,
+            KTable::new(NodeId::ZERO),
+            config(1, 1),
+        )
+        .unwrap();
+        let input = match lane {
+            NodeLane::Ping => scheduler.ping_input(),
+            NodeLane::FindNode => scheduler.find_node_input(),
+            NodeLane::SampleInfoHashes => scheduler.sample_infohashes_input(),
+        };
+        (scheduler, routes, input)
+    }
 
-        input.send(handle).await.unwrap();
-        assert_eq!(routes.sample_infohashes.recv().await, Some(queued));
-        drop(input);
-        assert!(matches!(
-            routes.sample_infohashes.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(last_input);
-        assert_eq!(routes.sample_infohashes.recv().await, None);
+    /// The route of that lane, and the two others.
+    fn split(
+        routes: DhtDiscoveredNodeRoutes,
+        lane: NodeLane,
+    ) -> (
+        DhtDiscoveredNodeRouteReceiver,
+        [DhtDiscoveredNodeRouteReceiver; 2],
+    ) {
+        let DhtDiscoveredNodeRoutes {
+            ping,
+            find_node,
+            sample_infohashes,
+        } = routes;
+        match lane {
+            NodeLane::Ping => (ping, [find_node, sample_infohashes]),
+            NodeLane::FindNode => (find_node, [ping, sample_infohashes]),
+            NodeLane::SampleInfoHashes => (sample_infohashes, [ping, find_node]),
+        }
     }
 
     #[test]
-    fn public_sample_types_are_send_sync_and_closed_error_recovers_exact_handle() {
+    fn inputs_and_routes_can_be_shared_between_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
 
-        assert_send_sync::<DhtDiscoveredNodeSampleInfoHashesInput>();
-        assert_send_sync::<DhtDiscoveredNodeSampleInfoHashesInputClosed>();
-        assert_send_sync::<DhtDiscoveredNodeSampleInfoHashesReceiver>();
+        assert_send_sync::<DhtDiscoveredNodeRouteInput>();
+        assert_send_sync::<DhtDiscoveredNodeRouteReceiver>();
+    }
 
-        let table = KTable::new(NodeId::ZERO);
-        let handle = retained(&table, v4(1, 1001));
-        let recovered = DhtDiscoveredNodeSampleInfoHashesInputClosed {
-            node: handle.clone(),
+    #[tokio::test]
+    async fn an_input_keeps_only_its_own_route_open_until_the_last_clone_is_dropped() {
+        for lane in LANES {
+            let (scheduler, routes, input) = input_for(lane);
+            let (mut route, mut others) = split(routes, lane);
+            let last_input = input.clone();
+            drop(scheduler);
+
+            for other in &mut others {
+                assert_eq!(other.recv().await, None, "{lane:?}");
+            }
+            assert_eq!(route.try_recv(), Err(TryRecvError::Empty), "{lane:?}");
+
+            let queued = v4(1, 1001);
+            input.send(queued).await.unwrap();
+            assert_eq!(route.recv().await, Some(queued), "{lane:?}");
+            drop(input);
+            assert_eq!(route.try_recv(), Err(TryRecvError::Empty), "{lane:?}");
+            drop(last_input);
+            assert_eq!(route.recv().await, None, "{lane:?}");
         }
-        .into_node();
-        assert_eq!(recovered, handle);
     }
 
     #[tokio::test]
-    async fn closed_sample_receiver_returns_exact_unsent_handle_and_drains_prefix() {
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(NodeId::ZERO);
-        let queued = retained(&table, v4(1, 1001));
-        let rejected = retained(&table, v4(2, 1002));
-        input.send(queued.clone()).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected.clone()));
-        poll_once_pending(blocked.as_mut()).await;
-        let mut closed = Box::pin(input.closed());
-        poll_once_pending(closed.as_mut()).await;
+    async fn whoever_waits_for_room_gets_it_in_order_and_who_goes_away_queues_nothing() {
+        for lane in LANES {
+            let (scheduler, routes, input) = input_for(lane);
+            let (mut route, _others) = split(routes, lane);
+            drop(scheduler);
+            let [queued, cancelled, first, second] = [1, 2, 3, 4].map(|value| v4(value, 1001));
+            input.send(queued).await.unwrap();
 
+            let mut cancelled_send = Box::pin(input.send(cancelled));
+            let mut first_send = Box::pin(input.send(first));
+            let mut second_send = Box::pin(input.send(second));
+            poll_once_pending(cancelled_send.as_mut()).await;
+            poll_once_pending(first_send.as_mut()).await;
+            poll_once_pending(second_send.as_mut()).await;
+            // While it waits, nobody else can offer the same address.
+            assert_eq!(
+                input.send(v4(2, 2002)).await,
+                Err(NotQueued::AlreadyThere),
+                "{lane:?}"
+            );
+            drop(cancelled_send);
+
+            assert_eq!(route.recv().await, Some(queued), "{lane:?}");
+            assert_eq!(first_send.await, Ok(()), "{lane:?}");
+            poll_once_pending(second_send.as_mut()).await;
+            assert_eq!(route.recv().await, Some(first), "{lane:?}");
+            assert_eq!(second_send.await, Ok(()), "{lane:?}");
+            assert_eq!(route.recv().await, Some(second), "{lane:?}");
+            assert_eq!(route.try_recv(), Err(TryRecvError::Empty), "{lane:?}");
+
+            // The address of the one that went away is free again.
+            assert_eq!(input.send(cancelled).await, Ok(()), "{lane:?}");
+            assert_eq!(route.recv().await, Some(cancelled), "{lane:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_route_refuses_those_that_wait_and_keeps_what_is_queued() {
+        for lane in LANES {
+            let (scheduler, routes, input) = input_for(lane);
+            let (mut route, _others) = split(routes, lane);
+            drop(scheduler);
+            let [queued, rejected] = [1, 2].map(|value| v4(value, 1001));
+            input.send(queued).await.unwrap();
+            let mut blocked = Box::pin(input.send(rejected));
+            poll_once_pending(blocked.as_mut()).await;
+            let mut closed = Box::pin(input.closed());
+            poll_once_pending(closed.as_mut()).await;
+
+            route.close();
+            closed.await;
+            assert_eq!(blocked.await, Err(NotQueued::Closed), "{lane:?}");
+            assert_eq!(
+                input.send(rejected).await,
+                Err(NotQueued::Closed),
+                "{lane:?}"
+            );
+            assert_eq!(route.recv().await, Some(queued), "{lane:?}");
+            assert_eq!(route.recv().await, None, "{lane:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_route_refuses_those_that_wait() {
+        for lane in LANES {
+            let (scheduler, routes, input) = input_for(lane);
+            let (route, _others) = split(routes, lane);
+            drop(scheduler);
+            input.send(v4(1, 1001)).await.unwrap();
+            let mut blocked = Box::pin(input.send(v4(2, 1002)));
+            poll_once_pending(blocked.as_mut()).await;
+
+            drop(route);
+            assert_eq!(blocked.await, Err(NotQueued::Closed), "{lane:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_place_keeps_its_room_and_the_route_until_it_is_dropped_or_filled() {
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
+        let dropped = input.reserve(v4(1, 1001)).await.unwrap();
+        let waiting_input = input.clone();
+        let mut waiting = Box::pin(waiting_input.reserve(v4(2, 1002)));
+        poll_once_pending(waiting.as_mut()).await;
+
+        drop(dropped);
+        let filled = waiting.await.unwrap();
+        drop(waiting_input);
+        drop(input);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        filled.fill();
+        assert_eq!(receiver.recv().await, Some(v4(2, 1002)));
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_place_can_be_filled_after_the_route_was_closed_but_nobody_gets_a_new_one() {
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
+        let place = input.reserve(v4(1, 1001)).await.unwrap();
         receiver.close();
-        closed.await;
-        assert_eq!(blocked.await.unwrap_err().into_node(), rejected);
-        assert_retained_work(receiver.recv_work().await.unwrap(), &queued);
-        assert!(receiver.recv_work().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn dropping_sample_receiver_unblocks_pending_send_with_exact_handle() {
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(NodeId::ZERO);
-        let queued = retained(&table, v4(1, 1001));
-        let rejected = retained(&table, v4(2, 1002));
-        input.send(queued).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected.clone()));
-        poll_once_pending(blocked.as_mut()).await;
-
-        drop(receiver);
-        assert_eq!(blocked.await.unwrap_err().into_node(), rejected);
-    }
-
-    #[tokio::test]
-    async fn sample_input_waiters_are_fifo_and_cancellation_commits_nothing() {
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(NodeId::ZERO);
-        let sentinel = retained(&table, v4(9, 9009));
-        let cancelled = retained(&table, v4(1, 1001));
-        let first = retained(&table, v4(2, 1002));
-        let second = retained(&table, v4(3, 1003));
-        input.send(sentinel.clone()).await.unwrap();
-
-        let cancelled_input = input.clone();
-        let first_input = input.clone();
-        let second_input = input.clone();
-        let mut cancelled_send = Box::pin(cancelled_input.send(cancelled));
-        let mut first_send = Box::pin(first_input.send(first.clone()));
-        let mut second_send = Box::pin(second_input.send(second.clone()));
-        poll_once_pending(cancelled_send.as_mut()).await;
-        poll_once_pending(first_send.as_mut()).await;
-        poll_once_pending(second_send.as_mut()).await;
-        drop(cancelled_send);
-
-        assert_retained_work(receiver.recv_work().await.unwrap(), &sentinel);
-        first_send.await.unwrap();
-        assert_retained_work(receiver.recv_work().await.unwrap(), &first);
-        second_send.await.unwrap();
-        assert_retained_work(receiver.recv_work().await.unwrap(), &second);
         assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
+            input.reserve(v4(2, 1002)).await,
+            Err(NotQueued::Closed)
         ));
+
+        place.fill();
+        drop(input);
+        assert_eq!(receiver.recv().await, Some(v4(1, 1001)));
+        assert_eq!(receiver.recv().await, None);
     }
 
     #[tokio::test]
-    async fn public_sample_projection_snapshots_a_retained_handle_at_receive_time() {
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    async fn a_node_of_the_table_is_asked_at_the_address_that_it_has_when_it_leaves_the_queue() {
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let table = KTable::new(NodeId::ZERO);
-        let original = v4(1, 1001);
         let updated = v4(1, 2002);
-        let handle = retained(&table, original);
+        let handle = retained(&table, v4(1, 1001));
         input.send(handle).await.unwrap();
         assert_eq!(
             table.put_node(updated),
@@ -1276,510 +883,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_sample_work_preserves_an_old_generation_after_drop_and_replacement() {
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    async fn a_queued_node_stays_the_dropped_one_after_another_took_its_place_in_the_table() {
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let table = KTable::new(NodeId::ZERO);
         let original = v4(1, 1001);
-        let replacement = v4(1, 2002);
         let old = retained(&table, original);
         input.send(old.clone()).await.unwrap();
 
         assert!(table.drop_node(original.id));
-        assert_eq!(
-            table.put_node(replacement),
-            crate::RoutingPutResult::Accepted
-        );
-        let new = table.node_handle(original.id).unwrap();
+        let new = retained(&table, v4(1, 2002));
         assert_ne!(old, new);
-        assert!(old.dropped());
         assert!(!new.dropped());
 
-        let work = receiver.recv_work().await.unwrap();
-        match work {
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(queued) => {
-                assert_eq!(queued, old);
-                assert!(queued.dropped());
-                assert_eq!(queued.routing_node(), original);
-            }
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node) => {
-                panic!("expected retained sample work, got discovered {node:?}");
-            }
+        let work = receiver.recv_held().await.unwrap();
+        assert!(work.is_gone());
+        let NodeToAsk::Retained(queued) = &*work else {
+            panic!("a node of the table was queued");
+        };
+        assert_eq!(*queued, old);
+        assert_eq!(queued.routing_node(), original);
+    }
+
+    #[tokio::test]
+    async fn scheduler_and_input_share_the_room_of_a_route_but_not_the_counters() {
+        for lane in LANES {
+            let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
+            let table = KTable::new(NodeId::ZERO);
+            let direct = v4(1, 1001);
+            let handle = retained(&table, direct);
+            let discovered = v4(2, 1002);
+            let (scheduler, routes, stats) =
+                DhtDiscoveredNodeScheduler::with_config(receiver, table, config(1, 1)).unwrap();
+            let input = scheduler.lanes.input(lane);
+            let (mut route, others) = split(routes, lane);
+            drop(others);
+            input.send(handle).await.unwrap();
+            assert_eq!(discovery.offer(discovered), DhtDiscoveryOffer::Queued);
+            drop(discovery);
+
+            let task = tokio::spawn(scheduler.run(std::future::pending()));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while stats.snapshot().route_attempts == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the scheduler offers its node");
+            assert!(!task.is_finished(), "{lane:?}");
+
+            assert_eq!(route.recv().await, Some(direct), "{lane:?}");
+            assert_eq!(
+                task.await.unwrap(),
+                DhtDiscoveredNodeSchedulerExit::InputClosed,
+                "{lane:?}"
+            );
+            assert_eq!(route.recv().await, Some(discovered), "{lane:?}");
+            let routed = |other| u64::from(lane == other);
+            assert_eq!(
+                stats.snapshot(),
+                DhtDiscoveredNodeSchedulerStats {
+                    received: 1,
+                    batches: 1,
+                    filter_calls: 1,
+                    route_attempts: 1,
+                    routed_ping: routed(NodeLane::Ping),
+                    routed_find_node: routed(NodeLane::FindNode),
+                    routed_sample_infohashes: routed(NodeLane::SampleInfoHashes),
+                    ..DhtDiscoveredNodeSchedulerStats::default()
+                },
+                "{lane:?}"
+            );
+            drop(input);
+            assert_eq!(route.recv().await, None, "{lane:?}");
         }
     }
 
     #[tokio::test]
-    async fn scheduler_and_sample_input_share_capacity_fifo_but_not_scheduler_counters() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(NodeId::ZERO);
-        let direct = v4(1, 1001);
-        let direct_handle = retained(&table, direct);
-        let discovered = v4(2, 1002);
-        let (scheduler, mut routes, stats) =
-            DhtDiscoveredNodeScheduler::with_config(receiver, table, config(1, 1)).unwrap();
-        routes.ping.close();
-        routes.find_node.close();
-        let input = scheduler.sample_infohashes_input();
-        input.send(direct_handle).await.unwrap();
-        assert_eq!(discovery.offer(discovered), DhtDiscoveryOffer::Queued);
-        drop(discovery);
+    async fn a_discovered_node_whose_address_is_in_any_lane_is_left_out() {
+        for lane in LANES {
+            let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(2).unwrap());
+            let (scheduler, routes, stats) = DhtDiscoveredNodeScheduler::with_config(
+                receiver,
+                KTable::new(NodeId::ZERO),
+                config(1, 2),
+            )
+            .unwrap();
+            let input = scheduler.lanes.input(lane);
+            let (mut route, mut others) = split(routes, lane);
+            input.send(v4(1, 1001)).await.unwrap();
+            assert_eq!(discovery.offer(v4(1, 2002)), DhtDiscoveryOffer::Queued);
+            assert_eq!(discovery.offer(v4(1, 3003)), DhtDiscoveryOffer::Queued);
+            drop(discovery);
+            assert_eq!(
+                scheduler.run(std::future::pending()).await,
+                DhtDiscoveredNodeSchedulerExit::InputClosed
+            );
+            drop(input);
 
-        let task = tokio::spawn(scheduler.run(std::future::pending()));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let snapshot = stats.snapshot();
-                if snapshot.route_attempts == 1 {
-                    assert_eq!(snapshot.routed_sample_infohashes, 0);
-                    break;
-                }
-                tokio::task::yield_now().await;
+            assert_eq!(route.recv().await, Some(v4(1, 1001)), "{lane:?}");
+            assert_eq!(route.recv().await, None, "{lane:?}");
+            for other in &mut others {
+                assert_eq!(other.recv().await, None, "{lane:?}");
             }
-        })
-        .await
-        .expect("the scheduler-origin node must wait behind direct sample work");
-        assert!(!task.is_finished());
-
-        assert_eq!(routes.sample_infohashes.recv().await, Some(direct));
-        assert_eq!(
-            task.await.unwrap(),
-            DhtDiscoveredNodeSchedulerExit::InputClosed
-        );
-        let work = routes.sample_infohashes.recv_work().await.unwrap();
-        assert!(matches!(
-            work,
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node) if node == discovered
-        ));
-        assert_eq!(
-            stats.snapshot(),
-            DhtDiscoveredNodeSchedulerStats {
-                received: 1,
-                batches: 1,
-                filter_calls: 1,
-                route_attempts: 1,
-                routed_sample_infohashes: 1,
-                ..DhtDiscoveredNodeSchedulerStats::default()
-            }
-        );
-        drop(input);
-        assert_eq!(routes.sample_infohashes.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn ping_input_clones_delay_only_ping_eof_until_the_last_clone_drops() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        let last_input = input.clone();
-        drop(scheduler);
-        drop(discovery);
-
-        assert_eq!(routes.find_node.recv().await, None);
-        assert_eq!(routes.sample_infohashes.recv().await, None);
-        assert!(matches!(
-            routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        let queued = v4(1, 1001);
-        input.send(queued).await.unwrap();
-        assert_eq!(routes.ping.recv().await, Some(queued));
-        drop(input);
-        assert!(matches!(
-            routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(last_input);
-        assert_eq!(routes.ping.recv().await, None);
-    }
-
-    #[test]
-    fn public_ping_input_is_send_sync_and_closed_error_round_trips_its_node() {
-        fn assert_send_sync<T: Send + Sync>() {}
-
-        assert_send_sync::<DhtDiscoveredNodePingInput>();
-        assert_send_sync::<DhtDiscoveredNodePingInputClosed>();
-        let node = v4(1, 1001);
-        assert_eq!(DhtDiscoveredNodePingInputClosed { node }.into_node(), node);
-    }
-
-    #[tokio::test]
-    async fn immediately_closed_ping_input_returns_the_exact_unsent_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        routes.ping.close();
-
-        let node = v4(1, 1001);
-        assert_eq!(input.send(node).await.unwrap_err().into_node(), node);
-    }
-
-    #[tokio::test]
-    async fn ping_input_shares_capacity_and_sequential_sends_preserve_fifo() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        drop(scheduler);
-
-        let first = v4(1, 1001);
-        let second = v4(2, 1002);
-        input.send(first).await.unwrap();
-        let mut blocked = Box::pin(input.send(second));
-        poll_once_pending(blocked.as_mut()).await;
-
-        assert_eq!(routes.ping.recv().await, Some(first));
-        assert_eq!(blocked.await, Ok(()));
-        assert_eq!(routes.ping.recv().await, Some(second));
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_pending_ping_input_send_commits_nothing_and_loses_its_waiter_position() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        drop(scheduler);
-
-        let first = v4(1, 1001);
-        let cancelled = v4(2, 1002);
-        let later = v4(3, 1003);
-        input.send(first).await.unwrap();
-        let mut blocked = Box::pin(input.send(cancelled));
-        poll_once_pending(blocked.as_mut()).await;
-        drop(blocked);
-
-        assert_eq!(routes.ping.recv().await, Some(first));
-        input.send(later).await.unwrap();
-        assert_eq!(routes.ping.recv().await, Some(later));
-        assert!(matches!(
-            routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
-    async fn closing_ping_receiver_unblocks_pending_send_with_the_exact_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        drop(scheduler);
-
-        let queued = v4(1, 1001);
-        let rejected = v4(2, 1002);
-        input.send(queued).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected));
-        poll_once_pending(blocked.as_mut()).await;
-
-        routes.ping.close();
-        assert_eq!(blocked.await.unwrap_err().into_node(), rejected);
-        assert_eq!(routes.ping.recv().await, Some(queued));
-        assert_eq!(routes.ping.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn dropping_ping_receiver_unblocks_a_registered_waiter_with_the_exact_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.ping_input();
-        drop(scheduler);
-
-        let queued = v4(1, 1001);
-        let rejected = v4(2, 1002);
-        input.send(queued).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected));
-        poll_once_pending(blocked.as_mut()).await;
-
-        drop(routes.ping);
-        assert_eq!(blocked.await.unwrap_err().into_node(), rejected);
-    }
-
-    #[tokio::test]
-    async fn ping_reserve_waiters_are_fifo_and_cancelling_one_commits_nothing() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
-        let sentinel = v4(9, 9009);
-        input.send(sentinel).await.unwrap();
-
-        let cancelled_input = input.clone();
-        let first_input = input.clone();
-        let second_input = input.clone();
-        let mut cancelled = Box::pin(cancelled_input.reserve());
-        let mut first = Box::pin(first_input.reserve());
-        let mut second = Box::pin(second_input.reserve());
-        poll_once_pending(cancelled.as_mut()).await;
-        poll_once_pending(first.as_mut()).await;
-        poll_once_pending(second.as_mut()).await;
-        drop(cancelled);
-
-        assert_eq!(receiver.recv().await, Some(sentinel));
-        let first_permit = first.await.unwrap();
-        let first_delivered = v4(1, 1001);
-        first_permit.deliver(first_delivered);
-        assert_eq!(receiver.recv().await, Some(first_delivered));
-        let second_permit = second.await.unwrap();
-        let second_delivered = v4(2, 1002);
-        second_permit.deliver(second_delivered);
-        assert_eq!(receiver.recv().await, Some(second_delivered));
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
-    async fn acquired_ping_permit_holds_capacity_and_eof_until_drop_or_delivery() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
-        let first = input.reserve().await.unwrap();
-        let waiting_input = input.clone();
-        let mut waiting = Box::pin(waiting_input.reserve());
-        poll_once_pending(waiting.as_mut()).await;
-
-        drop(first);
-        let second = waiting.await.unwrap();
-        drop(waiting_input);
-        drop(input);
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        let delivered = v4(1, 1001);
-        second.deliver(delivered);
-        assert_eq!(receiver.recv().await, Some(delivered));
-        assert_eq!(receiver.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn dropping_an_unused_final_ping_permit_releases_capacity_and_allows_eof() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
-        let permit = input.reserve().await.unwrap();
-        drop(input);
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        drop(permit);
-        assert_eq!(receiver.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn closing_ping_receiver_resolves_a_pending_reservation_typed() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
-        let sentinel = v4(9, 9009);
-        input.send(sentinel).await.unwrap();
-        let waiting_input = input.clone();
-        let mut waiting = Box::pin(waiting_input.reserve());
-        poll_once_pending(waiting.as_mut()).await;
-
-        receiver.close();
-        assert!(matches!(
-            waiting.await,
-            Err(DhtDiscoveredNodePingReserveError::ReceiverClosed)
-        ));
-        assert_eq!(receiver.recv().await, Some(sentinel));
-        assert_eq!(receiver.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn acquired_ping_permit_commits_after_close_but_new_reservations_fail_typed() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
-        let permit = input.reserve().await.unwrap();
-        receiver.close();
-        assert!(matches!(
-            input.reserve().await,
-            Err(DhtDiscoveredNodePingReserveError::ReceiverClosed)
-        ));
-
-        let delivered = v4(1, 1001);
-        permit.deliver(delivered);
-        drop(input);
-        assert_eq!(receiver.recv().await, Some(delivered));
-        assert_eq!(receiver.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn find_input_clones_delay_eof_until_the_last_clone_drops() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        let last_input = input.clone();
-        drop(scheduler);
-        drop(discovery);
-
-        assert_eq!(routes.ping.recv().await, None);
-        assert_eq!(routes.sample_infohashes.recv().await, None);
-        assert!(matches!(
-            routes.find_node.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-
-        let queued = v4(1, 1001);
-        input.send(queued).await.unwrap();
-        assert_eq!(routes.find_node.recv().await, Some(queued));
-        drop(input);
-        assert!(matches!(
-            routes.find_node.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        drop(last_input);
-        assert_eq!(routes.find_node.recv().await, None);
-    }
-
-    #[test]
-    fn public_find_input_is_send_sync_and_closed_error_round_trips_its_node() {
-        fn assert_send_sync<T: Send + Sync>() {}
-
-        assert_send_sync::<DhtDiscoveredNodeFindInput>();
-        assert_send_sync::<DhtDiscoveredNodeFindInputClosed>();
-        let node = v4(1, 1001);
-        assert_eq!(DhtDiscoveredNodeFindInputClosed { node }.into_node(), node);
-    }
-
-    #[tokio::test]
-    async fn immediately_closed_find_input_returns_the_exact_unsent_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        routes.find_node.close();
-
-        let node = v4(1, 1001);
-        assert_eq!(input.send(node).await.unwrap_err().into_node(), node);
-    }
-
-    #[tokio::test]
-    async fn find_input_shares_capacity_and_sequential_sends_preserve_fifo() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        drop(scheduler);
-
-        let first = v4(1, 1001);
-        let second = v4(2, 1002);
-        input.send(first).await.unwrap();
-        let mut blocked = Box::pin(input.send(second));
-        poll_once_pending(blocked.as_mut()).await;
-
-        assert_eq!(routes.find_node.recv().await, Some(first));
-        assert_eq!(blocked.await, Ok(()));
-        assert_eq!(routes.find_node.recv().await, Some(second));
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_pending_find_input_send_commits_nothing_and_loses_its_waiter_position() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        drop(scheduler);
-
-        let first = v4(1, 1001);
-        let cancelled = v4(2, 1002);
-        let later = v4(3, 1003);
-        input.send(first).await.unwrap();
-        let mut blocked = Box::pin(input.send(cancelled));
-        poll_once_pending(blocked.as_mut()).await;
-        drop(blocked);
-
-        assert_eq!(routes.find_node.recv().await, Some(first));
-        input.send(later).await.unwrap();
-        assert_eq!(routes.find_node.recv().await, Some(later));
-        assert!(matches!(
-            routes.find_node.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-
-    #[tokio::test]
-    async fn closing_find_receiver_unblocks_pending_send_with_the_exact_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        drop(scheduler);
-
-        let queued = v4(1, 1001);
-        let rejected = v4(2, 1002);
-        input.send(queued).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected));
-        poll_once_pending(blocked.as_mut()).await;
-
-        routes.find_node.close();
-        let error = blocked.await.unwrap_err();
-        assert_eq!(error.into_node(), rejected);
-        assert_eq!(routes.find_node.recv().await, Some(queued));
-        assert_eq!(routes.find_node.recv().await, None);
-    }
-
-    #[tokio::test]
-    async fn dropping_find_receiver_unblocks_a_registered_waiter_with_the_exact_node() {
-        let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        let input = scheduler.find_node_input();
-        drop(scheduler);
-
-        let queued = v4(1, 1001);
-        let rejected = v4(2, 1002);
-        input.send(queued).await.unwrap();
-        let mut blocked = Box::pin(input.send(rejected));
-        poll_once_pending(blocked.as_mut()).await;
-
-        drop(routes.find_node);
-        assert_eq!(blocked.await.unwrap_err().into_node(), rejected);
+            let stats = stats.snapshot();
+            assert_eq!((stats.received, stats.already_asked), (2, 2), "{lane:?}");
+        }
     }
 
     #[tokio::test]
@@ -1830,7 +1038,7 @@ mod tests {
                 recursive_nodes_dropped: 0,
             }
         );
-        assert_eq!(blocked.await.unwrap_err().into_node(), pending);
+        assert_eq!(blocked.await, Err(NotQueued::Closed));
         assert_eq!(
             worker_stats.snapshot(),
             DhtDiscoveredNodeFindStats {
@@ -1887,7 +1095,7 @@ mod tests {
                 queries_cancelled: 0,
             }
         );
-        assert_eq!(blocked.await.unwrap_err().into_node(), pending);
+        assert_eq!(blocked.await, Err(NotQueued::Closed));
         assert_eq!(
             worker_stats.snapshot(),
             DhtDiscoveredNodePingStats {
@@ -1901,57 +1109,6 @@ mod tests {
             runtime.shutdown().await.unwrap(),
             crate::DhtRuntimeExit::Shutdown
         ));
-    }
-
-    #[tokio::test]
-    async fn scheduler_and_ping_input_contend_for_one_shared_capacity() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
-            receiver,
-            KTable::new(NodeId::ZERO),
-            config(1, 1),
-        )
-        .unwrap();
-        routes.find_node.close();
-        routes.sample_infohashes.close();
-        let input = scheduler.ping_input();
-        let external = v4(1, 1001);
-        let discovered = v4(2, 1002);
-        input.send(external).await.unwrap();
-        assert_eq!(discovery.offer(discovered), DhtDiscoveryOffer::Queued);
-        drop(discovery);
-
-        let task = tokio::spawn(scheduler.run(std::future::pending()));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let snapshot = stats.snapshot();
-                if snapshot.route_attempts == 1 {
-                    assert_eq!(snapshot.routed_ping, 0);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the discovered node must block behind direct ping input");
-        assert!(!task.is_finished());
-
-        assert_eq!(routes.ping.recv().await, Some(external));
-        assert_eq!(
-            task.await.unwrap(),
-            DhtDiscoveredNodeSchedulerExit::InputClosed
-        );
-        assert_eq!(routes.ping.recv().await, Some(discovered));
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot.received, 1);
-        assert_eq!(snapshot.batches, 1);
-        assert_eq!(snapshot.filter_calls, 1);
-        assert_eq!(snapshot.route_attempts, 1);
-        assert_eq!(snapshot.routed_ping, 1);
-        assert_eq!(snapshot.routed_find_node, 0);
-        assert_eq!(snapshot.routed_sample_infohashes, 0);
-        drop(input);
-        assert_eq!(routes.ping.recv().await, None);
     }
 
     #[tokio::test]
@@ -2011,55 +1168,6 @@ mod tests {
             runtime.shutdown().await.unwrap(),
             crate::DhtRuntimeExit::Shutdown
         ));
-    }
-
-    #[tokio::test]
-    async fn scheduler_and_external_input_share_capacity_but_not_scheduler_stats() {
-        let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(NodeId::ZERO);
-        let external = v4(1, 1001);
-        assert_eq!(table.put_node(external), crate::RoutingPutResult::Accepted);
-        let (scheduler, mut routes, stats) =
-            DhtDiscoveredNodeScheduler::with_config(receiver, table, config(1, 1)).unwrap();
-        routes.ping.close();
-        routes.sample_infohashes.close();
-        let input = scheduler.find_node_input();
-        let discovered = v4(2, 1002);
-        input.send(external).await.unwrap();
-        assert_eq!(discovery.offer(discovered), DhtDiscoveryOffer::Queued);
-        drop(discovery);
-
-        let task = tokio::spawn(scheduler.run(std::future::pending()));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let snapshot = stats.snapshot();
-                if snapshot.route_attempts == 1 {
-                    assert_eq!(snapshot.routed_find_node, 0);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the discovered node must block behind external find input");
-        assert!(!task.is_finished());
-
-        assert_eq!(routes.find_node.recv().await, Some(external));
-        assert_eq!(
-            task.await.unwrap(),
-            DhtDiscoveredNodeSchedulerExit::InputClosed
-        );
-        assert_eq!(routes.find_node.recv().await, Some(discovered));
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot.received, 1);
-        assert_eq!(snapshot.batches, 1);
-        assert_eq!(snapshot.filter_calls, 1);
-        assert_eq!(snapshot.route_attempts, 1);
-        assert_eq!(snapshot.routed_find_node, 1);
-        assert_eq!(snapshot.routed_ping, 0);
-        assert_eq!(snapshot.routed_sample_infohashes, 0);
-        drop(input);
-        assert_eq!(routes.find_node.recv().await, None);
     }
 
     #[tokio::test]
@@ -2148,10 +1256,7 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(9)).await;
         tokio::task::yield_now().await;
-        assert!(matches!(
-            routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(routes.ping.try_recv(), Err(TryRecvError::Empty)));
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(routes.ping.try_recv().unwrap(), v4(1, 1));
@@ -2184,10 +1289,7 @@ mod tests {
         assert_eq!(sender.offer(v4(1, 1)), DhtDiscoveryOffer::Queued);
         let task = tokio::spawn(scheduler.run(std::future::pending()));
         tokio::task::yield_now().await;
-        assert!(matches!(
-            routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(routes.ping.try_recv(), Err(TryRecvError::Empty)));
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(routes.ping.try_recv().unwrap(), v4(1, 1));
@@ -2257,10 +1359,10 @@ mod tests {
 
         let first = v4(1, 1);
         let first_duplicate = node(2, first.addr);
-        let later_winner = node(3, first.addr);
+        let later = node(3, first.addr);
         assert_eq!(sender.offer(first), DhtDiscoveryOffer::Queued);
         assert_eq!(sender.offer(first_duplicate), DhtDiscoveryOffer::Queued);
-        assert_eq!(sender.offer(later_winner), DhtDiscoveryOffer::Queued);
+        assert_eq!(sender.offer(later), DhtDiscoveryOffer::Queued);
         drop(sender);
 
         assert_eq!(
@@ -2268,13 +1370,14 @@ mod tests {
             DhtDiscoveredNodeSchedulerExit::InputClosed
         );
         assert_eq!(routes.ping.try_recv().unwrap(), first);
-        assert_eq!(routes.ping.try_recv().unwrap(), later_winner);
         assert!(matches!(
             routes.ping.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
+            Err(TryRecvError::Disconnected)
         ));
-        assert_eq!(stats.snapshot().batches, 2);
-        assert_eq!(stats.snapshot().duplicate_dropped, 1);
+        // The third is no duplicate, as it comes with the next batch. The lane refuses it.
+        let stats = stats.snapshot();
+        assert_eq!((stats.batches, stats.duplicate_dropped), (2, 1));
+        assert_eq!((stats.routed_ping, stats.already_asked), (1, 1));
     }
 
     #[tokio::test]

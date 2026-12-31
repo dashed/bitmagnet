@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::{
-    DhtDiscoveredNodePingInput, DhtDiscoveredNodePingWorkerConfig,
+    DhtDiscoveredNodePingWorkerConfig, DhtDiscoveredNodeRouteInput,
     DhtDiscoveredNodeSchedulerConfig, KTableClock, KTableNodeOption, NodeId, RoutingNode,
     RoutingPutResult,
 };
@@ -709,7 +709,7 @@ async fn pre_cancelled_go_row_replays_as_rust_biased_ready_shutdown_zero_work() 
     assert_precancelled_go_row(fixture);
 
     let table = KTable::new(NodeId::ZERO);
-    let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+    let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
     assert_eq!(
         producer
@@ -797,14 +797,14 @@ async fn ordered_prefix_row_replays_on_actual_rust_producer_with_explicit_deltas
     );
     assert_eq!(
         table
-            .get_oldest_nodes(cutoff, None)
+            .get_oldest_nodes(cutoff, None, |_| false)
             .iter()
             .map(|handle| handle.routing_node())
             .collect::<Vec<_>>(),
         expected_nodes
     );
 
-    let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+    let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
     let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
     let (delay_tx, delay_rx) = oneshot::channel();
     let delay_rx = Arc::new(Mutex::new(Some(delay_rx)));

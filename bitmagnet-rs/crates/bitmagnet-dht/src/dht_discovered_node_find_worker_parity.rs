@@ -11,7 +11,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::{dht_discovery_channel, DhtDiscoveryReceiver, DhtDiscoveryStatsHandle};
+use crate::{
+    dht_discovery_channel, DhtDiscoveredNodeRouteInput, DhtDiscoveryReceiver,
+    DhtDiscoveryStatsHandle, RoutingNode,
+};
 
 const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_find_node_worker.jsonl");
@@ -788,7 +791,7 @@ fn core(
     route_capacity: usize,
     discovery_capacity: usize,
 ) -> (
-    tokio::sync::mpsc::Sender<RoutingNode>,
+    DhtDiscoveredNodeRouteInput,
     DhtDiscoveredNodeFindWorkerCore,
     DhtDiscoveredNodeFindStatsHandle,
     KTable,
@@ -796,8 +799,7 @@ fn core(
     DhtDiscoverySender,
     DhtDiscoveryStatsHandle,
 ) {
-    let (route_sender, route_receiver) =
-        DhtDiscoveredNodeRouteReceiver::test_channel(route_capacity);
+    let (route_sender, route_receiver) = DhtDiscoveredNodeRouteInput::test_channel(route_capacity);
     let (discovery, discovery_receiver) =
         dht_discovery_channel(NonZeroUsize::new(discovery_capacity).unwrap());
     let discovery_probe = discovery.clone();

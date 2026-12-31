@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
+use crate::node_lanes::{HeldNode, NodeToAsk};
 use crate::{
     DhtDiscoveredNodeSchedulerConfig, KTableNodeHandle, NodeId, RoutingNode, RoutingPutResult,
 };
@@ -676,10 +676,10 @@ fn retained(table: &KTable, node: RoutingNode) -> KTableNodeHandle {
     table.node_handle(node.id).unwrap()
 }
 
-fn retained_work(work: DhtDiscoveredNodeSampleInfoHashesWork) -> KTableNodeHandle {
-    match work {
-        DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle) => handle,
-        DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node) => {
+fn retained_work(work: HeldNode) -> KTableNodeHandle {
+    match &*work {
+        NodeToAsk::Retained(handle) => handle.clone(),
+        NodeToAsk::Discovered(node) => {
             panic!("sample producer projected retained work as {node:?}")
         }
     }
@@ -715,7 +715,7 @@ async fn go_pre_cancel_row_is_a_deliberate_rust_zero_work_pre_ready_shutdown_del
     let advertised = routing_node(&fixture.input.nodes[0]);
     let table = KTable::new(NodeId::ZERO);
     let retained = retained(&table, advertised);
-    let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     let (producer, stats) = DhtSampleInfoHashesProducer::new(table.clone(), input);
 
     assert_eq!(
@@ -729,7 +729,7 @@ async fn go_pre_cancel_row_is_a_deliberate_rust_zero_work_pre_ready_shutdown_del
         DhtSampleInfoHashesProducerStats::default()
     );
     assert_eq!(table.node_handle(advertised.id).unwrap(), retained);
-    assert!(receiver.recv_work().await.is_none());
+    assert!(receiver.recv_held().await.is_none());
 }
 
 #[tokio::test]
@@ -751,7 +751,7 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
         .map(|node| retained(&table, node))
         .collect::<Vec<_>>();
     let (input, mut receiver) =
-        DhtDiscoveredNodeSampleInfoHashesInput::test_channel(fixture.input.lane_capacity);
+        DhtDiscoveredNodeRouteInput::test_channel(fixture.input.lane_capacity);
     let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let attempted = Arc::new(Mutex::new(Vec::new()));
@@ -794,6 +794,7 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
             table_queries: 1,
             selected: 4,
             queued: 2,
+            already_asked: 0,
             input_closed_dropped: 0,
             shutdown_dropped: 0,
         }
@@ -806,13 +807,13 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
             selected_dropped: 2,
         }
     );
-    let first = retained_work(receiver.recv_work().await.unwrap());
-    let second = retained_work(receiver.recv_work().await.unwrap());
+    let first = retained_work(receiver.recv_held().await.unwrap());
+    let second = retained_work(receiver.recv_held().await.unwrap());
     assert_eq!(first, handles[0]);
     assert_eq!(second, handles[1]);
     assert_eq!(first.routing_node(), nodes[0]);
     assert_eq!(second.routing_node(), nodes[1]);
-    assert!(receiver.recv_work().await.is_none());
+    assert!(receiver.recv_held().await.is_none());
     assert_eq!(fixture.expected.abandoned, fixture.input.nodes[2..]);
     assert_eq!(handles[2].routing_node(), nodes[2]);
     assert_eq!(handles[3].routing_node(), nodes[3]);
@@ -823,6 +824,7 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
             table_queries: 1,
             selected: 4,
             queued: 2,
+            already_asked: 0,
             input_closed_dropped: 0,
             shutdown_dropped: 2,
         }

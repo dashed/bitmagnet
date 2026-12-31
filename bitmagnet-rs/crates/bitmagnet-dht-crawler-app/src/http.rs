@@ -394,6 +394,7 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         },
     );
     register_tried_info_hashes_metrics(&source);
+    register_already_asked_metrics(&source);
     register_places_metrics(&source);
     let nodes = source.clone();
     register_not_asked_metrics(WhoAsks::DhtServer, move || {
@@ -421,6 +422,33 @@ fn register_tried_info_hashes_metrics(source: &WriterSnapshotSource) {
         "Total number of lookups, by how the hash rests, by how many of its lookups have failed before, and by how they end.",
         ["group", "failures", "result"],
         move || lookups.snapshot().maintenance.tried_info_hashes.lookups,
+    );
+}
+
+/// Nodes left out of a lane because another question to the same address is already waiting or in flight.
+fn register_already_asked_metrics(source: &WriterSnapshotSource) {
+    let source = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_nodes_already_asked_total",
+        "Total number of nodes left out because a lane already has a question for their address.",
+        ["from"],
+        move || {
+            let m = source.snapshot().maintenance;
+            [
+                (["discovered"], m.scheduler.already_asked),
+                (["find_node"], m.oldest_find.already_asked),
+                (
+                    ["ping"],
+                    m.oldest_ping
+                        .already_asked
+                        .saturating_add(m.bootstrap_ping.already_asked),
+                ),
+                (
+                    ["sample_infohashes"],
+                    m.sample_infohashes_producer.already_asked,
+                ),
+            ]
+        },
     );
 }
 
@@ -599,6 +627,18 @@ mod tests {
         let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
         downstream.request_meta_info.request_attempts_no_memory = 67;
         downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
+        let mut maintenance = DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+            tried_info_hashes: DhtTriedInfoHashesCounts {
+                sampled: vec![(["by_hash", "rests"], 73)],
+                lookups: vec![(["by_address", "4+", "failed"], 79)],
+            },
+            ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
+        };
+        maintenance.scheduler.already_asked = 103;
+        maintenance.oldest_find.already_asked = 107;
+        maintenance.oldest_ping.already_asked = 109;
+        maintenance.bootstrap_ping.already_asked = 2;
+        maintenance.sample_infohashes_producer.already_asked = 113;
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -614,13 +654,7 @@ mod tests {
                 },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
-            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
-                tried_info_hashes: DhtTriedInfoHashesCounts {
-                    sampled: vec![(["by_hash", "rests"], 73)],
-                    lookups: vec![(["by_address", "4+", "failed"], 79)],
-                },
-                ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
-            },
+            maintenance,
             downstream: DhtCrawlerPipelineDownstreamObservabilitySnapshot {
                 triage: DhtInfoHashTriageStats {
                     dequeued: 17,
@@ -869,6 +903,10 @@ mod tests {
             "bitmagnet_meta_info_requester_refused_total{reason=\"no_text\"} 79",
             "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
             "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
+            "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"discovered\"} 103",
+            "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"find_node\"} 107",
+            "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"ping\"} 111",
+            "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"sample_infohashes\"} 113",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

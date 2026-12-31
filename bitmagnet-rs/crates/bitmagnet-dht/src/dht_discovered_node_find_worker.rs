@@ -7,10 +7,11 @@ use std::sync::Arc;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_runtime::DhtQuestionOutcome;
+use crate::node_lanes::HeldNode;
 use crate::{
     DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtRuntimeClient, FindNodeResult, KTable, KTableCommand, KTableNodeOption,
-    NodeId, RoutingNode,
+    NodeId,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -48,6 +49,7 @@ pub enum DhtDiscoveredNodeFindWorkerExit {
 #[derive(Default)]
 struct DhtDiscoveredNodeFindStatsInner {
     dequeued: AtomicU64,
+    gone_skipped: AtomicU64,
     queries_started: AtomicU64,
     tasks_completed: AtomicU64,
     queries_succeeded: AtomicU64,
@@ -73,6 +75,9 @@ pub struct DhtDiscoveredNodeFindStatsHandle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtDiscoveredNodeFindStats {
     pub dequeued: u64,
+    /// Nodes that were dropped or have moved to another address while they
+    /// waited. They are not asked.
+    pub gone_skipped: u64,
     /// Query futures accepted into the owned in-flight set.
     pub queries_started: u64,
     /// Tasks that completed their table command and recursive fanout handling.
@@ -109,6 +114,7 @@ impl DhtDiscoveredNodeFindStatsHandle {
     pub fn snapshot(&self) -> DhtDiscoveredNodeFindStats {
         DhtDiscoveredNodeFindStats {
             dequeued: self.inner.dequeued.load(Ordering::Relaxed),
+            gone_skipped: self.inner.gone_skipped.load(Ordering::Relaxed),
             queries_started: self.inner.queries_started.load(Ordering::Relaxed),
             tasks_completed: self.inner.tasks_completed.load(Ordering::Relaxed),
             queries_succeeded: self.inner.queries_succeeded.load(Ordering::Relaxed),
@@ -229,7 +235,7 @@ impl DhtDiscoveredNodeFindWorker {
     }
 }
 
-struct DhtDiscoveredNodeFindWorkerCore {
+pub(crate) struct DhtDiscoveredNodeFindWorkerCore {
     input: DhtDiscoveredNodeRouteReceiver,
     table: KTable,
     discovery: DhtDiscoverySender,
@@ -241,7 +247,7 @@ struct DhtDiscoveredNodeFindWorkerCore {
 }
 
 impl DhtDiscoveredNodeFindWorkerCore {
-    fn new(
+    pub(crate) fn new(
         input: DhtDiscoveredNodeRouteReceiver,
         table: KTable,
         discovery: DhtDiscoverySender,
@@ -260,7 +266,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
         }
     }
 
-    async fn run_with_query<F, T, Q, QF>(
+    pub(crate) async fn run_with_query<F, T, Q, QF>(
         &mut self,
         shutdown: F,
         mut target_snapshot: T,
@@ -283,7 +289,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
             enum Event {
                 Shutdown,
                 Joined(Result<(), JoinError>),
-                Input(Option<RoutingNode>),
+                Input(Option<HeldNode>),
             }
 
             let event = tokio::select! {
@@ -292,10 +298,10 @@ impl DhtDiscoveredNodeFindWorkerCore {
                 joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     Event::Joined(joined.expect("guarded find-node task remains present"))
                 }
-                node = self.input.recv(),
+                input = self.input.recv_held(),
                     if !input_closed && self.tasks.len() < self.max_inflight.get() =>
                 {
-                    Event::Input(node)
+                    Event::Input(input)
                 }
             };
 
@@ -303,10 +309,14 @@ impl DhtDiscoveredNodeFindWorkerCore {
                 Event::Shutdown => return self.finish_shutdown().await,
                 Event::Joined(Ok(())) => {}
                 Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
-                Event::Input(Some(node)) => {
+                Event::Input(Some(input)) => {
                     increment_saturating(&self.stats.inner.dequeued);
+                    if input.is_gone() {
+                        increment_saturating(&self.stats.inner.gone_skipped);
+                        continue;
+                    }
                     let target = target_snapshot();
-                    let query_future = query(node.addr, target);
+                    let query_future = query(input.node().addr, target);
                     let table = self.table.clone();
                     let discovery = self.discovery.clone();
                     let stats = self.stats.clone();
@@ -314,7 +324,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
                     let shutdown_in_progress = Arc::clone(&self.shutdown_in_progress);
                     self.tasks.spawn(async move {
                         finish_find_query(
-                            node,
+                            input,
                             query_future.await,
                             &table,
                             &discovery,
@@ -333,10 +343,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
 
     async fn finish_shutdown(&mut self) -> DhtDiscoveredNodeFindWorkerExit {
         self.input.close();
-        let mut queued_dropped = 0usize;
-        while self.input.try_recv().is_ok() {
-            queued_dropped = queued_dropped.saturating_add(1);
-        }
+        let queued_dropped = self.input.drain();
         add_saturating(&self.stats.inner.shutdown_queued_dropped, queued_dropped);
 
         self.shutdown_in_progress.store(true, Ordering::SeqCst);
@@ -439,8 +446,9 @@ impl Drop for RecursiveFanoutGuard {
     }
 }
 
+/// The next question to this address can only come when this has ended.
 async fn finish_find_query(
-    input: RoutingNode,
+    input: HeldNode,
     outcome: impl DhtQuestionOutcome<Answer = FindNodeResult>,
     table: &KTable,
     discovery: &DhtDiscoverySender,
@@ -452,7 +460,7 @@ async fn finish_find_query(
         DhtAsked::Answer(FindNodeResult { id: _, nodes }) => {
             increment_saturating(&stats.inner.queries_succeeded);
             table.batch_command(&[KTableCommand::PutNode {
-                node: input,
+                node: input.node(),
                 options: vec![KTableNodeOption::Responded],
             }]);
             increment_saturating(&stats.inner.put_commands);
@@ -460,7 +468,9 @@ async fn finish_find_query(
         }
         DhtAsked::NoAnswer(()) => {
             increment_saturating(&stats.inner.queries_failed);
-            table.batch_command(&[KTableCommand::DropNode { id: input.id }]);
+            table.batch_command(&[KTableCommand::DropNode {
+                id: input.node().id,
+            }]);
             increment_saturating(&stats.inner.drop_commands);
             increment_saturating(&stats.inner.tasks_completed);
             return;
@@ -537,8 +547,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        dht_discovery_channel, DhtDiscoveredNodeSchedulerConfig, DhtDiscoveryReceiver,
-        DhtDiscoveryStatsHandle, RoutingPutResult,
+        dht_discovery_channel, DhtDiscoveredNodeRouteInput, DhtDiscoveredNodeSchedulerConfig,
+        DhtDiscoveryReceiver, DhtDiscoveryStatsHandle, RoutingNode, RoutingPutResult,
     };
 
     fn id(value: u8) -> NodeId {
@@ -550,7 +560,7 @@ mod tests {
     fn node(value: u8, port: u16) -> RoutingNode {
         RoutingNode {
             id: id(value),
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, value)), port),
         }
     }
 
@@ -572,7 +582,7 @@ mod tests {
         max_inflight: usize,
         discovery_capacity: usize,
     ) -> (
-        tokio::sync::mpsc::Sender<RoutingNode>,
+        DhtDiscoveredNodeRouteInput,
         DhtDiscoveredNodeFindWorkerCore,
         DhtDiscoveredNodeFindStatsHandle,
         KTable,
@@ -580,7 +590,7 @@ mod tests {
         DhtDiscoverySender,
         DhtDiscoveryStatsHandle,
     ) {
-        let (sender, receiver) = DhtDiscoveredNodeRouteReceiver::test_channel(route_capacity);
+        let (sender, receiver) = DhtDiscoveredNodeRouteInput::test_channel(route_capacity);
         let (discovery, discovery_receiver) =
             dht_discovery_channel(NonZeroUsize::new(discovery_capacity).unwrap());
         let discovery_probe = discovery.clone();
@@ -701,6 +711,7 @@ mod tests {
             stats.snapshot(),
             DhtDiscoveredNodeFindStats {
                 dequeued: u64::MAX,
+                gone_skipped: 0,
                 queries_started: u64::MAX,
                 tasks_completed: u64::MAX,
                 queries_succeeded: u64::MAX,
@@ -1274,13 +1285,19 @@ mod tests {
         .await;
         for value in 101..=200 {
             sender
-                .try_send(node(value, 7_000 + u16::from(value)))
+                .send(node(value, 7_000 + u16::from(value)))
+                .await
                 .unwrap();
         }
-        assert!(matches!(
-            sender.try_send(node(201, 7_201)),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-        ));
+        {
+            let blocked = sender.send(node(201, 7_201));
+            tokio::pin!(blocked);
+            poll_fn(|cx| {
+                assert!(blocked.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
         let _ = shutdown_sender.send(());
         assert_eq!(
             worker.await.unwrap(),

@@ -387,6 +387,27 @@ model dht_busy_address::bug_waits_without_limit   invariant State::others_have_t
 model dht_busy_address::bug_nobody_else_is_asked  invariant State::others_get_a_place_in_every_tick
 model dht_busy_address::bug_refuses_everybody     invariant State::who_is_refused_came_too_late
 
+model one_question::one_stage                                     ok
+model one_question::two_workers                                   ok
+model one_question::two_stages                                    ok
+model one_question::one_stage_of_the_crawler                      ok
+model one_question::progress                                      ok
+model one_question::progress_of_the_crawler                       ok
+model one_question::bug_has_no_permits                            invariant State::no_address_is_there_twice
+model one_question::bug_asks_who_is_gone                          step_property State::only_who_is_there_is_asked
+model one_question::bug_takes_the_same_again                      step_property State::a_round_is_not_wasted
+model one_question::bug_keeps_the_permit_after_silence            invariant State::permits_are_of_those_who_are_there
+model one_question::bug_never_asks_there_again                    property State::everybody_is_asked
+model one_question::bug_gives_back_what_is_not_its_own            invariant State::no_address_is_there_twice
+model one_question::bug_takes_the_permit_when_the_work_starts     invariant State::no_address_is_there_twice
+model one_question::bug_refuses_everything                        step_property State::who_is_refused_is_there_already
+model one_question::bug_asks_nobody                               property State::everybody_is_asked
+model one_question::bug_keeps_the_permit_of_who_gave_up           invariant State::permits_are_of_those_who_are_there
+model one_question::bug_keeps_the_permits_of_the_other_stages     invariant State::permits_are_of_those_who_are_there
+model one_question::bug_keeps_what_a_stop_leaves                  invariant State::permits_are_of_those_who_are_there
+model one_question::driven_crawler                                ok in only 1 states
+model one_question::driven_crawler_two_workers                    ok in only 1 states
+
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
 model dht_table::more_peers                                    ok
@@ -1180,6 +1201,17 @@ chart stage_tuner/reaches_a_change_that_is_taken_back  invariant NeverTakesOneBa
 chart stage_tuner/reaches_a_wait_for_old_work          invariant NeverWaitsForOldWork
 chart stage_tuner/reaches_a_stop_in_a_change           invariant NeverStopsInAChange
 
+chart one_question/chart                    ok in only 10 states
+chart one_question/one_stage                ok in only 72 states
+chart one_question/two_stages               ok
+chart one_question/progress                 ok in only 39 states
+chart one_question/bug_no_permits           invariant PerLaneMutex
+chart one_question/bug_keeps_permit         invariant PermitBijection
+chart one_question/bug_keeps_other_stages   invariant PermitBijection
+chart one_question/bug_keeps_on_stop        invariant CleanStop
+chart one_question/bug_refuses_all          invariant ValidRefusal
+chart one_question/bug_asks_gone            invariant OnlyPresentAsked
+
 [drive-pg]
 
 tool spock  0.18.0
@@ -1279,6 +1311,15 @@ driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverg
 driver dht_busy_address::real_dht_busy_address                         works  ok in 200 runs, 3 of 3 actions
 driver dht_busy_address::bug_real_dht_busy_address_waits_without_limit works  diverges at State::request_for_a_busy_address in waiting
 driver dht_busy_address::bug_real_dht_busy_address_refuses_everybody   works  diverges at State::request_for_a_busy_address in waiting
+
+driver one_question::rust_one_question                          works  ok in 200 runs, 11 of 11 actions
+driver one_question::rust_one_question_two_workers              works  ok in 200 runs, 9 of 11 actions
+    never State::offer_gives_up, State::stop: two workers and one queue place hold all three addresses, so no offer waits
+driver one_question::bug_rust_has_no_permits                    works  diverges at State::offer in permits
+driver one_question::bug_rust_asks_who_is_gone                  works  diverges at State::node_is_silent in asking
+driver one_question::bug_rust_takes_the_same_again              works  diverges at State::producer_looks in answer
+driver one_question::bug_rust_keeps_the_permit_after_silence    works  diverges at State::node_is_silent in permits
+driver one_question::bug_rust_refuses_everything                works  diverges at State::offer in asking
 
 driver dht_table::real_dht_table                                 works  ok in 200 runs, 4 of 4 actions
 driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs, 4 of 4 actions
@@ -2154,6 +2195,13 @@ generated rescrape  passed 512 tests, seed 20261224
     reached missing seeders; missing time; one microsecond earlier; one microsecond later
     reached one nanosecond at the epoch; one nanosecond older; one nanosecond younger
     reached past the longest cutoff; zero asks for older counts; zero keeps counts from now
+generated one_each_conformance  passed 48 tests, seed 20261231
+    reached direct offer queued; direct offer waited; entered from waiting; gone node dropped before query
+    reached lane stopped cleanly; offer refused; offer_to_any queued; offer_to_any refused
+    reached offer_to_any waited; producer excluded occupied addresses; queued node dropped from table
+    reached waiting offer gave up; worker finished query; worker started query
+
+test bitmagnet_dht::node_lanes::conformance::one_each_conformance                                                               ok
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
@@ -2610,6 +2658,14 @@ theorem Bitmagnet.Blocking.Versions.without_comparing_the_locks_a_change_is_miss
 theorem Bitmagnet.Blocking.Versions.without_for_update_a_hint_gets_in                       Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Blocking.Versions.without_one_snapshot_a_change_is_missed                 Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Blocking.Versions.without_the_locks_first_a_change_is_missed              Classical.choice, Quot.sound, propext
+
+theorem Bitmagnet.Crawler.OneEach.clean_stop                                                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.except_excludes_occupied                                  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.init_safe                                                 Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.per_lane_mutex                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.permit_bijection                                          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.reachable_safe                                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.OneEach.step_preserves                                            Classical.choice, Quot.sound, propext
 
 # The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests, seed 20261224

@@ -393,7 +393,7 @@ fn real_go_live_handles_options_and_temporal_queries_match_rust() {
                         shifted(now, operation.cutoff_delay_seconds)
                     };
                     let mut actual = table
-                        .get_oldest_nodes(cutoff, NonZeroUsize::new(operation.limit))
+                        .get_oldest_nodes(cutoff, NonZeroUsize::new(operation.limit), |_| false)
                         .into_iter()
                         .map(|handle| handle.id())
                         .collect::<Vec<_>>();
@@ -404,6 +404,7 @@ fn real_go_live_handles_options_and_temporal_queries_match_rust() {
                     let mut actual = table
                         .get_nodes_for_sample_infohashes(
                             NonZeroUsize::new(operation.limit).expect("positive candidate limit"),
+                            |_| false,
                             |_| 0,
                         )
                         .into_iter()

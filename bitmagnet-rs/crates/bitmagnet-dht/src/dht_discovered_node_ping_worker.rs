@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_runtime::DhtQuestionOutcome;
+use crate::node_lanes::HeldNode;
 use crate::{
     DhtAsked, DhtDiscoveredNodeRouteReceiver, DhtRuntimeClient, KTable, KTableCommand,
     KTableNodeOption, NodeId, PingResult, RoutingNode,
@@ -45,6 +46,7 @@ pub enum DhtDiscoveredNodePingWorkerExit {
 #[derive(Default)]
 struct DhtDiscoveredNodePingStatsInner {
     dequeued: AtomicU64,
+    gone_skipped: AtomicU64,
     queries_started: AtomicU64,
     queries_succeeded: AtomicU64,
     queries_failed: AtomicU64,
@@ -66,6 +68,9 @@ pub struct DhtDiscoveredNodePingStatsHandle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtDiscoveredNodePingStats {
     pub dequeued: u64,
+    /// Nodes that were dropped or have moved to another address while they
+    /// waited. They are not asked.
+    pub gone_skipped: u64,
     /// Query futures accepted into the owned in-flight set. This is not a
     /// count of rate-limit admissions or UDP datagrams sent.
     pub queries_started: u64,
@@ -95,6 +100,7 @@ impl DhtDiscoveredNodePingStatsHandle {
     pub fn snapshot(&self) -> DhtDiscoveredNodePingStats {
         DhtDiscoveredNodePingStats {
             dequeued: self.inner.dequeued.load(Ordering::Relaxed),
+            gone_skipped: self.inner.gone_skipped.load(Ordering::Relaxed),
             queries_started: self.inner.queries_started.load(Ordering::Relaxed),
             queries_succeeded: self.inner.queries_succeeded.load(Ordering::Relaxed),
             queries_failed: self.inner.queries_failed.load(Ordering::Relaxed),
@@ -193,7 +199,7 @@ impl DhtDiscoveredNodePingWorker {
     }
 }
 
-struct DhtDiscoveredNodePingWorkerCore {
+pub(crate) struct DhtDiscoveredNodePingWorkerCore {
     input: DhtDiscoveredNodeRouteReceiver,
     table: KTable,
     max_inflight: NonZeroUsize,
@@ -202,7 +208,7 @@ struct DhtDiscoveredNodePingWorkerCore {
 }
 
 impl DhtDiscoveredNodePingWorkerCore {
-    fn new(
+    pub(crate) fn new(
         input: DhtDiscoveredNodeRouteReceiver,
         table: KTable,
         max_inflight: NonZeroUsize,
@@ -217,7 +223,7 @@ impl DhtDiscoveredNodePingWorkerCore {
         }
     }
 
-    async fn run_with_query<F, Q, QF>(
+    pub(crate) async fn run_with_query<F, Q, QF>(
         &mut self,
         shutdown: F,
         mut query: Q,
@@ -238,7 +244,7 @@ impl DhtDiscoveredNodePingWorkerCore {
             enum Event {
                 Shutdown,
                 Joined(Result<(), JoinError>),
-                Input(Option<RoutingNode>),
+                Input(Option<HeldNode>),
             }
 
             let event = tokio::select! {
@@ -247,10 +253,10 @@ impl DhtDiscoveredNodePingWorkerCore {
                 joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     Event::Joined(joined.expect("guarded ping query remains present"))
                 }
-                node = self.input.recv(),
+                input = self.input.recv_held(),
                     if !input_closed && self.tasks.len() < self.max_inflight.get() =>
                 {
-                    Event::Input(node)
+                    Event::Input(input)
                 }
             };
 
@@ -258,13 +264,17 @@ impl DhtDiscoveredNodePingWorkerCore {
                 Event::Shutdown => return self.finish_shutdown().await,
                 Event::Joined(Ok(())) => {}
                 Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
-                Event::Input(Some(node)) => {
+                Event::Input(Some(input)) => {
                     increment_saturating(&self.stats.inner.dequeued);
-                    let query_future = query(node.addr);
+                    if input.is_gone() {
+                        increment_saturating(&self.stats.inner.gone_skipped);
+                        continue;
+                    }
+                    let query_future = query(input.node().addr);
                     let table = self.table.clone();
                     let stats = self.stats.clone();
                     self.tasks.spawn(async move {
-                        finish_ping_query(node, query_future.await, &table, &stats);
+                        finish_ping_query(input, query_future.await, &table, &stats);
                     });
                     increment_saturating(&self.stats.inner.queries_started);
                 }
@@ -275,10 +285,7 @@ impl DhtDiscoveredNodePingWorkerCore {
 
     async fn finish_shutdown(&mut self) -> DhtDiscoveredNodePingWorkerExit {
         self.input.close();
-        let mut queued_dropped = 0usize;
-        while self.input.try_recv().is_ok() {
-            queued_dropped = queued_dropped.saturating_add(1);
-        }
+        let queued_dropped = self.input.drain();
         add_saturating(&self.stats.inner.shutdown_queued_dropped, queued_dropped);
 
         self.tasks.abort_all();
@@ -351,8 +358,9 @@ fn ping_decision(input_id: NodeId, response: Result<NodeId, ()>) -> PingDecision
     }
 }
 
+/// The next question to this address can only come when this has ended.
 fn finish_ping_query(
-    input: RoutingNode,
+    input: HeldNode,
     outcome: impl DhtQuestionOutcome<Answer = PingResult>,
     table: &KTable,
     stats: &DhtDiscoveredNodePingStatsHandle,
@@ -369,12 +377,13 @@ fn finish_ping_query(
         DhtAsked::NotSent => return increment_saturating(&stats.inner.queries_not_sent),
     };
 
-    match ping_decision(input.id, response) {
+    let input = &*input;
+    match ping_decision(input.node().id, response) {
         PingDecision::Put { id } => {
             table.batch_command(&[KTableCommand::PutNode {
                 node: RoutingNode {
                     id,
-                    addr: input.addr,
+                    addr: input.node().addr,
                 },
                 options: vec![KTableNodeOption::Responded],
             }]);
@@ -416,6 +425,7 @@ mod tests {
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
+    use crate::DhtDiscoveredNodeRouteInput;
 
     fn id(value: u8) -> NodeId {
         let mut bytes = [0; 20];
@@ -426,7 +436,7 @@ mod tests {
     fn node(value: u8, port: u16) -> RoutingNode {
         RoutingNode {
             id: id(value),
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, value)), port),
         }
     }
 
@@ -434,12 +444,12 @@ mod tests {
         capacity: usize,
         max_inflight: usize,
     ) -> (
-        tokio::sync::mpsc::Sender<RoutingNode>,
+        DhtDiscoveredNodeRouteInput,
         DhtDiscoveredNodePingWorkerCore,
         DhtDiscoveredNodePingStatsHandle,
         KTable,
     ) {
-        let (sender, receiver) = DhtDiscoveredNodeRouteReceiver::test_channel(capacity);
+        let (sender, receiver) = DhtDiscoveredNodeRouteInput::test_channel(capacity);
         let table = KTable::new(id(250));
         let stats = DhtDiscoveredNodePingStatsHandle::default();
         (
@@ -729,7 +739,8 @@ mod tests {
         .await;
         for value in 11..=20 {
             sender
-                .try_send(node(value, 7_000 + u16::from(value)))
+                .send(node(value, 7_000 + u16::from(value)))
+                .await
                 .unwrap();
         }
         let _ = shutdown_sender.send(());
@@ -866,12 +877,17 @@ mod tests {
         let stats = DhtDiscoveredNodePingStatsHandle::default();
         let table = KTable::new(id(30));
         finish_ping_query(
-            node(0, 7_031),
+            HeldNode::of(node(0, 7_031)),
             Ok::<_, ()>(PingResult { id: id(30) }),
             &table,
             &stats,
         );
-        finish_ping_query(node(32, 7_032), Err::<PingResult, _>(()), &table, &stats);
+        finish_ping_query(
+            HeldNode::of(node(32, 7_032)),
+            Err::<PingResult, _>(()),
+            &table,
+            &stats,
+        );
         assert_eq!(table.node_count(), 0);
         assert_eq!(stats.snapshot().put_commands, 1);
         assert_eq!(stats.snapshot().drop_commands, 1);

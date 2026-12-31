@@ -364,7 +364,7 @@ fn both_ask_nodes_that_are_due() {
                 let mut draws = draws.iter();
                 let draw = |_| *draws.next().expect("a draw for each node");
                 let limit = NonZeroUsize::new(limit).expect("one node at least");
-                let asked = table.get_nodes_for_sample_infohashes(limit, draw);
+                let asked = table.get_nodes_for_sample_infohashes(limit, |_| false, draw);
                 let place = |id: NodeId| usize::from(id.as_bytes()[19]) - 1;
                 asked.iter().map(|node| place(node.id())).collect()
             };

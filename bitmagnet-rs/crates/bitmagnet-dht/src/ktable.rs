@@ -522,12 +522,14 @@ impl KTable {
     }
 
     /// Nodes whose last response is strictly before `cutoff`, oldest first.
-    /// `None` leaves the result uncapped.
+    /// `None` leaves the result uncapped. Those at an address for which
+    /// `leave_out` is true don't count.
     #[must_use]
     pub fn get_oldest_nodes(
         &self,
         cutoff: Instant,
         limit: Option<NonZeroUsize>,
+        leave_out: impl Fn(SocketAddr) -> bool,
     ) -> Vec<KTableNodeHandle> {
         let state = self.read();
         let mut nodes = state
@@ -537,6 +539,7 @@ impl KTable {
                 handle
                     .last_responded_at()
                     .is_none_or(|responded| responded < cutoff)
+                    && !leave_out(handle.addr())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -548,15 +551,18 @@ impl KTable {
     }
 
     /// At most `limit` of the nodes that are due for a BEP-51 sample, in no particular order, as in
-    /// Go. `draw` decides which ones: see [`drawn`]. Each node takes one clock read.
+    /// Go. Those at an address for which `leave_out` is true don't count, so the caller gets others
+    /// in their place. `draw` decides which ones: see [`drawn`]. Each node takes one clock read.
     #[must_use]
     pub fn get_nodes_for_sample_infohashes(
         &self,
         limit: NonZeroUsize,
+        leave_out: impl Fn(SocketAddr) -> bool,
         draw: impl FnMut(usize) -> usize,
     ) -> Vec<KTableNodeHandle> {
         let mut due = (self.read().node_handles.values())
             .filter(|handle| handle.is_sample_infohashes_candidate_at(self.clock.now()))
+            .filter(|handle| !leave_out(handle.addr()))
             .cloned()
             .collect::<Vec<_>>();
         // The map has another order in each process. From this one, the same draws take the same nodes.
@@ -774,10 +780,14 @@ mod tests {
             let _ = table.filter_known_addrs(&[addr]);
         });
         assert_panics(|| {
-            let _ = table.get_oldest_nodes(Instant::now(), None);
+            let _ = table.get_oldest_nodes(Instant::now(), None, |_| false);
         });
         assert_panics(|| {
-            let _ = table.get_nodes_for_sample_infohashes(NonZeroUsize::new(1).unwrap(), |_| 0);
+            let _ = table.get_nodes_for_sample_infohashes(
+                NonZeroUsize::new(1).unwrap(),
+                |_| false,
+                |_| 0,
+            );
         });
         assert_panics(|| {
             let _ = table.sample_hashes_and_nodes();
@@ -900,8 +910,11 @@ mod tests {
         assert_eq!(table.put_node(node(2)), RoutingPutResult::Accepted);
         assert_eq!(table.put_node(node(3)), RoutingPutResult::Accepted);
         // The last one that is left, each time.
-        let candidates =
-            table.get_nodes_for_sample_infohashes(NonZeroUsize::new(2).unwrap(), |left| left - 1);
+        let candidates = table.get_nodes_for_sample_infohashes(
+            NonZeroUsize::new(2).unwrap(),
+            |_| false,
+            |left| left - 1,
+        );
         assert_eq!(
             candidates
                 .iter()

@@ -544,7 +544,7 @@ async fn go_pre_cancel_row_is_a_deliberate_rust_pre_ready_shutdown_delta() {
     assert_eq!(routing_node(&fixture.input.nodes[0]), advertised);
     let table = KTable::new(NodeId::ZERO);
     assert_eq!(table.put_node(advertised), RoutingPutResult::Accepted);
-    let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
+    let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     let (producer, stats) = DhtOldestNodeFindProducer::new(table.clone(), input);
 
     assert_eq!(
@@ -639,7 +639,7 @@ async fn ordered_prefix_outcome_replays_on_actual_rust_producer_with_go_metadata
         table.put_node_with_options(exact_cutoff_node, &[KTableNodeOption::Responded]),
         RoutingPutResult::Accepted
     );
-    let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(2);
+    let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
     let (producer, stats) = DhtOldestNodeFindProducer::new(table, input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let before_snapshot = Arc::new(Mutex::new(Vec::new()));
@@ -662,6 +662,7 @@ async fn ordered_prefix_outcome_replays_on_actual_rust_producer_with_go_metadata
             table_queries: 1,
             selected: 4,
             queued: 2,
+            already_asked: 0,
             input_closed_dropped: 0,
             shutdown_dropped: 0,
         }
@@ -682,6 +683,7 @@ async fn ordered_prefix_outcome_replays_on_actual_rust_producer_with_go_metadata
             table_queries: 1,
             selected: 4,
             queued: 2,
+            already_asked: 0,
             input_closed_dropped: 0,
             shutdown_dropped: 2,
         }

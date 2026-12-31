@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::DhtDiscoveredNodeRouteInput;
 use crate::RoutingPutResult;
 
 const FIXTURE_TEXT: &str =
@@ -578,7 +579,7 @@ async fn rust_worker_consumes_every_state_free_oracle_row_and_types_lane_eof() {
         run_state_free_worker_row(fixture).await;
     }
 
-    let (sender, receiver) = DhtDiscoveredNodeRouteReceiver::test_channel(1);
+    let (sender, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     drop(sender);
     let table = KTable::new(fixture_id("00000000000000000000000000000000000000fa"));
     let stats = DhtDiscoveredNodePingStatsHandle::default();
@@ -651,7 +652,7 @@ async fn run_state_free_worker_row(fixture: &Fixture) {
         }
     }
 
-    let (sender, receiver) = DhtDiscoveredNodeRouteReceiver::test_channel(1);
+    let (sender, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     sender
         .send(RoutingNode {
             id: input_id,

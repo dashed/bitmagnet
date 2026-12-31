@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesInput;
+use crate::DhtDiscoveredNodeRouteInput;
 use crate::{
     dht_discovery_channel, dht_info_hash_triage_channel, KTableBep51Support, KTableNodeHandle,
     RoutingPutResult,
@@ -450,7 +450,7 @@ fn response(value: &Response) -> SampleInfoHashesResult {
 }
 
 fn core(
-    input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+    input: DhtDiscoveredNodeRouteReceiver,
     table: KTable,
     triage: DhtInfoHashTriageInput,
     discovery: DhtDiscoverySender,
@@ -1483,7 +1483,7 @@ async fn mutated_interface_row_replays_retained_candidate_recheck_without_query(
     let fixture_node = row.input.node.as_ref().expect("candidate row node");
     let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
-    let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     input.send(handle).await.unwrap();
     drop(input);
     table.put_node_with_options(
@@ -1540,7 +1540,7 @@ async fn error_row_replays_typed_drop_without_downstream_work() {
     let fixture_node = row.input.node.as_ref().expect("error row node");
     let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
-    let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     input.send(handle.clone()).await.unwrap();
     drop(input);
     let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1620,7 +1620,7 @@ async fn ordered_dedupe_row_replays_triage_prefix_and_shutdown_suffix() {
     let target = id("00000000000000000000000000000000000000d4");
     let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
-    let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     input.send(handle).await.unwrap();
     drop(input);
     let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(2).unwrap());
@@ -1778,7 +1778,7 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
     let target = id("00000000000000000000000000000000000000d5");
     let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
-    let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+    let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     input.send(handle.clone()).await.unwrap();
     drop(input);
     let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
