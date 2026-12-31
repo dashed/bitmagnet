@@ -2362,16 +2362,26 @@ target = 5
 id = "parsers"
 part = "Classification and deletion"
 promise = "The parsers and the classifier answer as Go's do"
-owner = ["bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs"]
+owner = [
+    "bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs",
+    "bitmagnet-rs/crates/bitmagnet-release/src/title.rs",
+    "bitmagnet-rs/crates/bitmagnet-model/src/enums.rs",
+    "bitmagnet-rs/crates/bitmagnet-fts/src/tokenizer.rs",
+    "bitmagnet-rs/crates/bitmagnet-fts/src/lib.rs",
+    "bitmagnet-rs/crates/bitmagnet-textmatch/src/lib.rs",
+    "bitmagnet-rs/crates/bitmagnet-textmatch/src/levenshtein.rs",
+]
 programs = ["bitmagnet-processor"]
-levels = []
-evidence = ["generated classification", "generated video_content", "generated file_extension", "generated title_*", "generated best_title_match", "generated search_query", "generated search_tokens"]
-state = "Both give the same answer to every generated input, and CI compares them. **That gives no level 3 yet**, because nothing shows that the comparison notices a parser that is wrong."
-controls = "Three bugs that the comparison once found in the Rust code, see [#23](https://github.com/dashed/bitmagnet/pull/23). They are fixed, so nothing shows it today."
+levels = [3]
+evidence = ["generated classification", "generated video_content", "generated file_extension", "generated title_normalization", "generated title_distance", "generated best_title_match", "generated search_query", "generated search_tokens"]
+runs = { "generated classification" = "Classifier", "generated video_content" = "parse_video_content", "generated file_extension" = "file_extension_from_path", "generated title_normalization" = "levenshtein_normalize_string", "generated title_distance" = "compute_distance", "generated best_title_match" = "find_best_match", "generated search_query" = "app_query_to_tsquery", "generated search_tokens" = "tokenize_flat" }
+planted = ["planted/parsers.toml"]
+state = "Both give the same answer to every generated input, and CI compares them. Planted bugs in the classifier and each parser are caught by the Go-parity properties."
+controls = "Eight planted bugs in `planted/parsers.toml` (covering classification, video content parsing, file extension extraction, tokenization, tsquery translation, title normalization, Levenshtein distance, and best-match threshold) are each refused by the Go-parity tests, alongside three historical bugs fixed in [#23](https://github.com/dashed/bitmagnet/pull/23)."
 bounds = "20,000 generated inputs for each. A fault that both have is not found."
-missing = "A list of bugs planted in the parsers and the classifier that the comparison has to notice. Here Go is the specification."
+missing = "Nothing for level 3. Here Go is the specification; a fault shared by both Go and Rust is outside parity testing."
 change = "None."
-technique = "A list in `planted/` for this comparison."
+technique = "A list in `planted/parsers.toml` verified against the Go live oracle."
 accept = "The comparison notices each bug of that list."
 priority = "P2"
 target = 3

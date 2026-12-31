@@ -1,0 +1,86 @@
+# The Rust parsers and classifier compared against Go on 20,000 generated inputs each.
+# Each bug here breaks one of the eight properties in `bitmagnet-live-parity/tests/live_parity.rs`.
+
+[programs.live_parity]
+cargo = "-p bitmagnet-live-parity --test live_parity"
+helpers = { BITMAGNET_LIVE_ORACLE = "go-liveoracle" }
+
+[[bugs]]
+name = "the classifier ignores torrent hints"
+file = "crates/bitmagnet-classifier/src/lib.rs"
+edits = [
+  { old = "                result.apply_hint(hint);\n", new = "" },
+]
+caught_by = [
+  { program = "live_parity", test = "classification", property = "classification", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "parse_video_content ignores the year when inferring movie content type"
+file = "crates/bitmagnet-release/src/title.rs"
+edits = [
+  { old = "    } else if year != 0 {", new = "    } else if false {" },
+]
+caught_by = [
+  { program = "live_parity", test = "video_content", property = "video_content", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "file_extension_from_path rejects extensions containing digits"
+file = "crates/bitmagnet-model/src/enums.rs"
+edits = [
+  { old = "matches!(b, b'a'..=b'z' | b'0'..=b'9')", new = "matches!(b, b'a'..=b'z')" },
+]
+caught_by = [
+  { program = "live_parity", test = "file_extension", property = "file_extension", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "tokenize_flat omits the last token"
+file = "crates/bitmagnet-fts/src/tokenizer.rs"
+edits = [
+  { old = "    tokenize_spans(input)\n        .into_iter()\n        .map(|span| span.text)\n        .collect()", new = "    let mut out: Vec<String> = tokenize_spans(input).into_iter().map(|span| span.text).collect();\n    out.pop();\n    out" },
+]
+caught_by = [
+  { program = "live_parity", test = "search_tokens", property = "search_tokens", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "app_query_to_tsquery returns an empty query"
+file = "crates/bitmagnet-fts/src/lib.rs"
+edits = [
+  { old = "    tokens_to_tsquery(&lex_app_query(raw))", new = "    let _ = raw;\n    String::new()" },
+]
+caught_by = [
+  { program = "live_parity", test = "search_query", property = "search_query", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "levenshtein_normalize_string skips unidecode transliteration"
+file = "crates/bitmagnet-textmatch/src/lib.rs"
+edits = [
+  { old = "    normalize_string(&unidecode(input))", new = "    normalize_string(input)" },
+]
+caught_by = [
+  { program = "live_parity", test = "title_normalization", property = "title_normalization", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "compute_distance charges 2 for substitution instead of 1"
+file = "crates/bitmagnet-textmatch/src/levenshtein.rs"
+edits = [
+  { old = "                current = x[j - 1]\n                    .wrapping_add(1)", new = "                current = x[j - 1]\n                    .wrapping_add(2)" },
+]
+caught_by = [
+  { program = "live_parity", test = "title_distance", property = "title_distance", message = "Go and Rust differ" },
+]
+
+[[bugs]]
+name = "find_best_match rejects candidates at the inclusive threshold of 5"
+file = "crates/bitmagnet-textmatch/src/lib.rs"
+edits = [
+  { old = "pub const LEVENSHTEIN_THRESHOLD: usize = 5;", new = "pub const LEVENSHTEIN_THRESHOLD: usize = 4;" },
+]
+caught_by = [
+  { program = "live_parity", test = "best_title_match", property = "best_title_match", message = "Go and Rust differ" },
+]
