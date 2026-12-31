@@ -20,7 +20,7 @@ use tokio::runtime::Runtime;
 use super::*;
 use crate::{
     dht_discovery_channel, ByteString, DhtClientError, DhtCrawlerTarget,
-    DhtDiscoveredNodeFindWorker, DhtDiscoveredNodeRouteReceiver, DhtRuntime, DhtRuntimeConfig,
+    DhtDiscoveredNodeFindWorker, DhtDiscoveredNodeRouteInput, DhtRuntime, DhtRuntimeConfig,
     DhtRuntimeControlledQueryError, KrpcMessage, MessageArgs, NodeId, QuerySendError, RoutingNode,
     TokioIpv4UdpError, TokioIpv4UdpWeakSendError,
 };
@@ -212,7 +212,7 @@ impl Driver {
         let is_refused = refused.is_some();
 
         if !(is_refused && self.bug == "keeps-who-is-refused") {
-            let (queue, input) = DhtDiscoveredNodeRouteReceiver::test_channel(1);
+            let (queue, input) = DhtDiscoveredNodeRouteInput::test_channel(1);
             let (discovery, _discovered) = dht_discovery_channel(NonZeroUsize::MIN);
             let (worker, stats) = DhtDiscoveredNodeFindWorker::new(
                 input,

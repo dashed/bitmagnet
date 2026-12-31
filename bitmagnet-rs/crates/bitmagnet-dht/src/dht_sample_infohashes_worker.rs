@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use tokio::task::{JoinError, JoinSet};
 
-use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
 use crate::dht_runtime::DhtQuestionOutcome;
+use crate::node_lanes::{HeldNode, NodeToAsk};
 use crate::queue::{Maintenance, QueueInput, Triage};
 use crate::{
-    DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
+    DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
     DhtTriedInfoHashes, DhtWhichHashesRest, InfoHash, KTable, KTableCommand, KTableNodeOption,
     NodeId, RoutingNode, SampleInfoHashesResult,
@@ -203,7 +203,7 @@ pub struct DhtSampleInfoHashesWorker {
 impl DhtSampleInfoHashesWorker {
     /// Construct the fixed hundred-task worker, which has tried no hash yet.
     pub fn new(
-        input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+        input: DhtDiscoveredNodeRouteReceiver,
         client: DhtRuntimeClient,
         table: KTable,
         triage: DhtInfoHashTriageInput,
@@ -223,7 +223,7 @@ impl DhtSampleInfoHashesWorker {
 
     /// Construct a worker with an explicit concurrency bound.
     pub fn with_config(
-        input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+        input: DhtDiscoveredNodeRouteReceiver,
         client: DhtRuntimeClient,
         table: KTable,
         triage: DhtInfoHashTriageInput,
@@ -294,8 +294,8 @@ impl DhtSampleInfoHashesWorker {
 
 type FromMaintenance = QueueInput<Triage, DhtInfoHashTriageRequest, Maintenance>;
 
-struct DhtSampleInfoHashesWorkerCore {
-    input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+pub(crate) struct DhtSampleInfoHashesWorkerCore {
+    input: DhtDiscoveredNodeRouteReceiver,
     table: KTable,
     triage: FromMaintenance,
     discovery: DhtDiscoverySender,
@@ -308,8 +308,8 @@ struct DhtSampleInfoHashesWorkerCore {
 }
 
 impl DhtSampleInfoHashesWorkerCore {
-    fn new(
-        input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+    pub(crate) fn new(
+        input: DhtDiscoveredNodeRouteReceiver,
         table: KTable,
         triage: DhtInfoHashTriageInput,
         discovery: DhtDiscoverySender,
@@ -331,7 +331,7 @@ impl DhtSampleInfoHashesWorkerCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_with<F, T, Q, QF, G, N, FD, BT, BR>(
+    pub(crate) async fn run_with<F, T, Q, QF, G, N, FD, BT, BR>(
         &mut self,
         shutdown: F,
         target_snapshot: T,
@@ -364,7 +364,7 @@ impl DhtSampleInfoHashesWorkerCore {
             enum Event {
                 Shutdown,
                 Joined(Result<(), JoinError>),
-                Input(Option<DhtDiscoveredNodeSampleInfoHashesWork>),
+                Input(Option<HeldNode>),
             }
 
             let event = tokio::select! {
@@ -373,7 +373,7 @@ impl DhtSampleInfoHashesWorkerCore {
                 joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     Event::Joined(joined.expect("guarded sample-infohashes task remains present"))
                 }
-                work = self.input.recv_work(),
+                work = self.input.recv_held(),
                     if !input_closed && self.tasks.len() < self.max_inflight.get() =>
                 {
                     Event::Input(work)
@@ -428,10 +428,7 @@ impl DhtSampleInfoHashesWorkerCore {
 
     async fn finish_shutdown(&mut self) -> DhtSampleInfoHashesWorkerExit {
         self.input.close();
-        let mut queued_dropped = 0usize;
-        while self.input.recv_work().await.is_some() {
-            queued_dropped = queued_dropped.saturating_add(1);
-        }
+        let queued_dropped = self.input.drain();
         add_saturating(&self.stats.inner.shutdown_queued_dropped, queued_dropped);
 
         self.shutdown_in_progress.store(true, Ordering::SeqCst);
@@ -484,25 +481,11 @@ impl Drop for DhtSampleInfoHashesWorkerCore {
     }
 }
 
-impl DhtDiscoveredNodeSampleInfoHashesWork {
-    fn sample_candidate(&self) -> bool {
+impl NodeToAsk {
+    fn is_sample_candidate(&self) -> bool {
         match self {
             Self::Discovered(_) => true,
             Self::Retained(handle) => handle.is_sample_infohashes_candidate(),
-        }
-    }
-
-    fn sample_id(&self) -> NodeId {
-        match self {
-            Self::Discovered(node) => node.id,
-            Self::Retained(handle) => handle.id(),
-        }
-    }
-
-    fn sample_addr(&self) -> SocketAddr {
-        match self {
-            Self::Discovered(node) => node.addr,
-            Self::Retained(handle) => handle.addr(),
         }
     }
 }
@@ -582,9 +565,10 @@ impl Drop for RecursiveFanoutGuard {
     }
 }
 
+/// The next question to this address can only come when this has ended.
 #[allow(clippy::too_many_arguments)]
 async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
-    work: DhtDiscoveredNodeSampleInfoHashesWork,
+    work: HeldNode,
     table: &KTable,
     triage: &FromMaintenance,
     discovery: &DhtDiscoverySender,
@@ -609,13 +593,13 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     BT: Fn(usize, &DhtInfoHashTriageRequest),
     BR: Fn(usize, &RoutingNode),
 {
-    if !work.sample_candidate() {
+    if work.is_gone() || !work.is_sample_candidate() {
         increment_saturating(&stats.inner.candidate_skipped);
         increment_saturating(&stats.inner.tasks_completed);
         return;
     }
 
-    let remote = work.sample_addr();
+    let remote = work.node().addr;
     let target = target_snapshot();
     increment_saturating(&stats.inner.queries_started);
     let outcome = query(remote, target).await.asked();
@@ -632,9 +616,7 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
         }
         DhtAsked::NoAnswer(()) => {
             increment_saturating(&stats.inner.queries_failed);
-            table.batch_command(&[KTableCommand::DropNode {
-                id: work.sample_id(),
-            }]);
+            table.batch_command(&[KTableCommand::DropNode { id: work.node().id }]);
             increment_saturating(&stats.inner.drop_commands);
             increment_saturating(&stats.inner.tasks_completed);
             return;
@@ -651,11 +633,11 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     // The client has put them in a random order.
     let mut samples = samples.into_iter();
     let novel = choose(&mut samples, MOST_NEW_HASHES, |info_hash| {
-        if goes_on(info_hash, work.sample_addr().ip()) {
+        if goes_on(info_hash, work.node().addr.ip()) {
             increment_saturating(&stats.inner.sample_hashes_novel);
             Some(DhtInfoHashTriageRequest {
                 info_hash,
-                source_node_addr: work.sample_addr(),
+                source_node_addr: work.node().addr,
             })
         } else {
             increment_saturating(&stats.inner.sample_hashes_suppressed);
@@ -681,12 +663,11 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
         triage_guard.queued_one();
     }
 
-    let id = work.sample_id();
-    let addr = work.sample_addr();
+    let node = work.node();
     let discovered_num = i64::try_from(novel_count).unwrap_or(i64::MAX);
     let next_sample_at = next_sample_at(now(), interval, novel_count);
     table.batch_command(&[KTableCommand::PutNode {
-        node: RoutingNode { id, addr },
+        node,
         options: vec![
             KTableNodeOption::Responded,
             KTableNodeOption::Bep51Support(true),
@@ -842,10 +823,11 @@ mod tests {
     use tokio::sync::{oneshot, Notify};
 
     use super::*;
+    use crate::one_each::NotQueued;
     use crate::{
-        dht_discovery_channel, dht_info_hash_triage_channel,
-        DhtDiscoveredNodeSampleInfoHashesInput, DhtDiscoveryReceiver, DhtInfoHashTriageReceiver,
-        KTableClock, KTableNodeHandle, RoutingPutResult,
+        dht_discovery_channel, dht_info_hash_triage_channel, DhtDiscoveredNodeRouteInput,
+        DhtDiscoveryReceiver, DhtInfoHashTriageReceiver, KTableClock, KTableNodeHandle,
+        RoutingPutResult,
     };
 
     struct PendingQueryDropProbe {
@@ -915,7 +897,7 @@ mod tests {
     }
 
     fn core(
-        input: DhtDiscoveredNodeSampleInfoHashesReceiver,
+        input: DhtDiscoveredNodeRouteReceiver,
         table: KTable,
         triage: DhtInfoHashTriageInput,
         discovery: DhtDiscoverySender,
@@ -1093,7 +1075,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 1, 1001);
         let second = retained(&table, 2, 1002);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         input.send(first).await.unwrap();
         input.send(second).await.unwrap();
         drop(input);
@@ -1135,7 +1117,7 @@ mod tests {
     async fn retained_candidate_is_rechecked_after_queueing_and_skipped() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 3, 1003);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         table.put_node_with_options(node(3, 1003), &[KTableNodeOption::Bep51Support(false)]);
@@ -1180,7 +1162,7 @@ mod tests {
 
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(advertised),
+            HeldNode::of(advertised),
             &table,
             &triage,
             &discovery,
@@ -1229,7 +1211,7 @@ mod tests {
 
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(busy),
+            HeldNode::of(busy),
             &table,
             &triage,
             &discovery,
@@ -1296,7 +1278,7 @@ mod tests {
             let asks = Arc::clone(&asked);
             let triage = triage.sent_by();
             finish_sample_work(
-                DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
+                HeldNode::of(handle.clone()),
                 &table,
                 &triage,
                 &discovery,
@@ -1357,7 +1339,7 @@ mod tests {
         let deadline_calls_clone = Arc::clone(&deadline_calls);
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
+            HeldNode::of(handle.clone()),
             &table,
             &triage,
             &discovery,
@@ -1456,7 +1438,7 @@ mod tests {
 
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
+            HeldNode::of(handle.clone()),
             &table,
             &triage,
             &discovery,
@@ -1520,7 +1502,7 @@ mod tests {
 
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
+            HeldNode::of(handle),
             &table,
             &triage,
             &discovery,
@@ -1564,7 +1546,7 @@ mod tests {
 
         let triage = triage.sent_by();
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
+            HeldNode::of(handle),
             &table,
             &triage,
             &discovery,
@@ -1609,7 +1591,7 @@ mod tests {
         let deadline_calls_clone = Arc::clone(&deadline_calls);
         let triage = triage.sent_by();
         let future = finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
+            HeldNode::of(handle),
             &table,
             &triage,
             &discovery,
@@ -1659,7 +1641,7 @@ mod tests {
     async fn shutdown_during_blocked_triage_counts_exact_suffix() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 9, 1009);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1738,13 +1720,12 @@ mod tests {
     async fn retained_old_generation_updates_current_generation_by_advertised_identity() {
         let table = KTable::new(NodeId::ZERO);
         let old = retained(&table, 17, 1017);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(old.clone()).await.unwrap();
         drop(input);
-        assert!(table.drop_node(id(17)));
-        let new = retained(&table, 17, 2017);
-        assert_ne!(old, new);
-        assert!(old.dropped());
+        // It is dropped and comes back while it is being asked. Before that, nobody would ask it.
+        let replaces = table.clone();
+        let (replaced, mut new) = tokio::sync::mpsc::unbounded_channel();
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let (mut core, stats) = core(receiver, table, triage, discovery, 1);
@@ -1753,8 +1734,10 @@ mod tests {
             core.run_with(
                 pending(),
                 || id(99),
-                |remote, target| {
+                move |remote, target| {
                     assert_eq!(remote, node(17, 1017).addr);
+                    assert!(replaces.drop_node(id(17)));
+                    replaced.send(retained(&replaces, 17, 2017)).unwrap();
                     assert_eq!(target, id(99));
                     ready(Ok::<_, ()>(response([], [], 0, 1)))
                 },
@@ -1768,6 +1751,8 @@ mod tests {
             DhtSampleInfoHashesWorkerExit::InputClosed
         );
 
+        let new = new.recv().await.expect("it was asked");
+        assert_ne!(old, new);
         assert!(old.dropped());
         assert_eq!(old.addr(), node(17, 1017).addr);
         assert_eq!(old.last_responded_at(), None);
@@ -1780,7 +1765,7 @@ mod tests {
     async fn shutdown_during_blocked_recursive_fanout_counts_exact_suffix() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 10, 1010);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1843,7 +1828,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 11, 1011);
         let second = retained(&table, 12, 1012);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         input.send(first).await.unwrap();
         input.send(second).await.unwrap();
         drop(input);
@@ -1895,7 +1880,7 @@ mod tests {
     async fn eof_waits_for_accepted_query_then_returns_input_closed() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 13, 1013);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1928,24 +1913,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_core_closes_input_and_recovers_exact_retained_handle() {
+    async fn dropping_core_closes_input() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 14, 1014);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let (core, _stats) = core(receiver, table, triage, discovery, 1);
         drop(core);
 
-        let recovered = input.send(handle.clone()).await.unwrap_err().into_node();
-        assert_eq!(recovered, handle);
+        assert_eq!(input.send(handle).await, Err(NotQueued::Closed));
     }
 
     #[tokio::test]
     async fn dropping_an_active_run_aborts_query_without_terminal_accounting() {
         let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 18, 1018);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1994,7 +1978,7 @@ mod tests {
     async fn shutdown_opaque_drain_does_not_project_poisoned_retained_handle() {
         let table = KTable::with_clock(NodeId::ZERO, Arc::new(PanicClock));
         let handle = retained(&table, 19, 1019);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
         drop(input);
         assert!(catch_unwind(AssertUnwindSafe(|| {
@@ -2034,7 +2018,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 20, 1020);
         let second = retained(&table, 21, 1021);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(first).await.unwrap();
         let send = input.send(second.clone());
         tokio::pin!(send);
@@ -2064,7 +2048,7 @@ mod tests {
                 recursive_nodes_dropped: 0,
             }
         );
-        assert_eq!(send.await.unwrap_err().into_node(), second);
+        assert_eq!(send.await, Err(NotQueued::Closed));
         assert_eq!(stats.snapshot().shutdown_queued_dropped, 1);
     }
 
@@ -2073,7 +2057,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 15, 1015);
         let second = retained(&table, 16, 1016);
-        let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         input.send(first).await.unwrap();
         input.send(second).await.unwrap();
         drop(input);

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{DhtDiscoveredNodePingInput, NodeId, RoutingNode};
+use crate::one_each::NotQueued;
+use crate::{DhtDiscoveredNodeRouteInput, NodeId, RoutingNode};
 
 const DEFAULT_RESEED_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_BOOTSTRAP_NODES: [&str; 6] = [
@@ -65,7 +66,7 @@ pub enum DhtBootstrapPingProducerConfigError {
 
 /// Recoverable failure to construct a configured bootstrap producer.
 pub struct DhtBootstrapPingProducerStartError {
-    input: DhtDiscoveredNodePingInput,
+    input: DhtDiscoveredNodeRouteInput,
     config: DhtBootstrapPingProducerConfig,
     source: DhtBootstrapPingProducerConfigError,
 }
@@ -79,7 +80,7 @@ impl DhtBootstrapPingProducerStartError {
 
     /// Recover the exact sender capability and configuration supplied by the caller.
     #[must_use]
-    pub fn into_parts(self) -> (DhtDiscoveredNodePingInput, DhtBootstrapPingProducerConfig) {
+    pub fn into_parts(self) -> (DhtDiscoveredNodeRouteInput, DhtBootstrapPingProducerConfig) {
         (self.input, self.config)
     }
 }
@@ -128,6 +129,7 @@ struct DhtBootstrapPingProducerStatsInner {
     resolution_attempts: AtomicU64,
     resolution_failed: AtomicU64,
     queued: AtomicU64,
+    already_asked: AtomicU64,
     input_closed_dropped: AtomicU64,
     shutdown_dropped: AtomicU64,
 }
@@ -141,7 +143,7 @@ pub struct DhtBootstrapPingProducerStatsHandle {
 /// One non-transactional snapshot of monotonic bootstrap ping counters.
 ///
 /// After normal exit, `selected` equals the saturating sum of
-/// `resolution_failed`, `queued`, `input_closed_dropped`, and
+/// `resolution_failed`, `queued`, `already_asked`, `input_closed_dropped`, and
 /// `shutdown_dropped`. `resolution_attempts` deliberately overlaps those
 /// terminal outcomes: an attempt is counted immediately before its resolver
 /// future is polled.
@@ -157,6 +159,9 @@ pub struct DhtBootstrapPingProducerStats {
     pub resolution_failed: u64,
     /// Resolved endpoint occurrences committed to the shared ping-route queue.
     pub queued: u64,
+    /// Resolved endpoint occurrences that were left out, because the lane has their
+    /// address already.
+    pub already_asked: u64,
     /// Selected suffix occurrences abandoned because the ping route closed.
     pub input_closed_dropped: u64,
     /// Selected suffix occurrences abandoned because caller shutdown won.
@@ -175,6 +180,7 @@ impl DhtBootstrapPingProducerStatsHandle {
             resolution_attempts: self.inner.resolution_attempts.load(Ordering::Relaxed),
             resolution_failed: self.inner.resolution_failed.load(Ordering::Relaxed),
             queued: self.inner.queued.load(Ordering::Relaxed),
+            already_asked: self.inner.already_asked.load(Ordering::Relaxed),
             input_closed_dropped: self.inner.input_closed_dropped.load(Ordering::Relaxed),
             shutdown_dropped: self.inner.shutdown_dropped.load(Ordering::Relaxed),
         }
@@ -208,20 +214,20 @@ impl DhtBootstrapPingProducerStatsHandle {
 pub struct DhtBootstrapPingProducer {
     bootstrap_nodes: Box<[String]>,
     reseed_interval: Duration,
-    input: DhtDiscoveredNodePingInput,
+    input: DhtDiscoveredNodeRouteInput,
     stats: DhtBootstrapPingProducerStatsHandle,
 }
 
 impl DhtBootstrapPingProducer {
     /// Construct the exact effective production default.
-    pub fn new(input: DhtDiscoveredNodePingInput) -> (Self, DhtBootstrapPingProducerStatsHandle) {
+    pub fn new(input: DhtDiscoveredNodeRouteInput) -> (Self, DhtBootstrapPingProducerStatsHandle) {
         Self::with_config(input, DhtBootstrapPingProducerConfig::default())
             .expect("the default bootstrap ping producer config is valid")
     }
 
     /// Construct a taskless producer from validated application policy.
     pub fn with_config(
-        input: DhtDiscoveredNodePingInput,
+        input: DhtDiscoveredNodeRouteInput,
         config: DhtBootstrapPingProducerConfig,
     ) -> Result<(Self, DhtBootstrapPingProducerStatsHandle), DhtBootstrapPingProducerStartError>
     {
@@ -246,7 +252,7 @@ impl DhtBootstrapPingProducer {
 
     #[cfg(test)]
     pub(crate) fn with_bootstrap_nodes(
-        input: DhtDiscoveredNodePingInput,
+        input: DhtDiscoveredNodeRouteInput,
         bootstrap_nodes: Vec<String>,
     ) -> (Self, DhtBootstrapPingProducerStatsHandle) {
         Self::with_config(
@@ -336,21 +342,26 @@ impl DhtBootstrapPingProducer {
                     continue;
                 };
 
-                let permit = tokio::select! {
+                let node = RoutingNode {
+                    id: NodeId::ZERO,
+                    addr: address,
+                };
+                let place = tokio::select! {
                     biased;
                     () = &mut shutdown => return self.finish_shutdown(remaining),
                     () = self.input.closed() => return self.finish_input_closed(remaining),
-                    permit = self.input.reserve() => match permit {
-                        Ok(permit) => permit,
-                        Err(_closed) => return self.finish_input_closed(remaining),
+                    place = self.input.reserve(node) => match place {
+                        Ok(place) => place,
+                        Err(NotQueued::AlreadyThere) => {
+                            increment_saturating(&self.stats.inner.already_asked);
+                            continue;
+                        }
+                        Err(NotQueued::Closed) => return self.finish_input_closed(remaining),
                     },
                 };
 
                 after_reserve(index, configured, address);
-                permit.deliver(RoutingNode {
-                    id: NodeId::ZERO,
-                    addr: address,
-                });
+                place.fill();
                 increment_saturating(&self.stats.inner.queued);
             }
 
@@ -577,7 +588,7 @@ mod tests {
             .validate(),
             Err(DhtBootstrapPingProducerConfigError::ReseedIntervalOutOfRange)
         );
-        let (input, _receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, _receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::new(input);
         assert_eq!(
             producer.bootstrap_nodes.as_ref(),
@@ -589,7 +600,7 @@ mod tests {
         assert_send_sync::<DhtBootstrapPingProducerStatsHandle>();
 
         fn assert_send<T: Send>(_value: T) {}
-        let (input, _receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, _receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, _stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(input, Vec::new());
         assert_send(producer.run(pending()));
     }
@@ -610,7 +621,7 @@ mod tests {
                 bootstrap_nodes: vec!["first".to_owned(), String::new(), "first".to_owned()],
                 reseed_interval,
             };
-            let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+            let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
             let error = match DhtBootstrapPingProducer::with_config(input, config.clone()) {
                 Ok(_) => panic!("invalid config must not construct a producer"),
                 Err(error) => error,
@@ -674,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_wins_preclosed_input_before_starting_a_round() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
@@ -702,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn preclosed_input_exits_before_starting_a_round() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
@@ -737,7 +748,7 @@ mod tests {
             "fourth".to_owned(),
             "first".to_owned(),
         ];
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(3);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(3);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, configured.clone());
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -783,7 +794,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn first_round_is_immediate_and_later_round_uses_the_configured_fresh_delay() {
         let selected = v4(1, 1001);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["127.0.0.1:1001".to_owned()],
@@ -808,7 +819,7 @@ mod tests {
         assert_eq!(receiver.recv().await, None);
 
         let configured_interval = Duration::from_secs(37);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtBootstrapPingProducer::with_config(
             input,
             DhtBootstrapPingProducerConfig {
@@ -852,7 +863,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn long_resolution_starts_fresh_delay_only_after_the_round_finishes() {
         let selected = v4(1, 1001);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
         let (resolution_tx, resolution_rx) = oneshot::channel();
@@ -907,20 +918,21 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_poll_does_not_catch_up_missed_rounds() {
-        let selected = v4(1, 1001);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        // An address of its own for each round, since the first is still in the lane.
+        let mut selected = [v4(1, 1001), v4(2, 1002)].into_iter();
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
         let mut run = Box::pin(producer.run_with(
             pending(),
-            move |_| ready(Ok::<_, ()>(vec![selected])),
+            move |_| ready(Ok::<_, ()>(selected.next().into_iter().collect())),
             one_delay_then_pending(),
             |_, _, _| {},
         ));
 
         poll_once_pending(run.as_mut()).await;
-        assert_eq!(receiver.recv().await, Some(node(selected)));
-        assert_eq!(receiver.recv().await, Some(node(selected)));
+        assert_eq!(receiver.recv().await, Some(node(v4(1, 1001))));
+        assert_eq!(receiver.recv().await, Some(node(v4(2, 1002))));
         assert_eq!(stats.snapshot().rounds_started, 2);
         poll_once_pending(run.as_mut()).await;
         assert_eq!(stats.snapshot().rounds_started, 2);
@@ -930,7 +942,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_configuration_starts_a_round_then_waits_without_spinning() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(input, Vec::new());
         let mut run = Box::pin(producer.run_with(
             pending(),
@@ -955,7 +967,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_attempt_is_counted_before_its_future_is_polled_pending() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -983,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_during_resolution_accounts_current_and_suffix() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned(), "third".to_owned()],
@@ -1023,7 +1035,7 @@ mod tests {
 
     #[tokio::test]
     async fn input_close_during_resolution_accounts_current_and_suffix() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned(), "third".to_owned()],
@@ -1060,7 +1072,7 @@ mod tests {
 
     #[tokio::test]
     async fn mid_round_ready_shutdown_prevents_the_next_resolver_call_and_attempt() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -1110,7 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn mid_round_ready_input_close_prevents_the_next_resolver_call_and_attempt() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -1157,7 +1169,7 @@ mod tests {
     #[tokio::test]
     async fn ready_shutdown_beats_ready_capacity_after_resolution() {
         let selected = v4(1, 1001);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1205,7 +1217,7 @@ mod tests {
     #[tokio::test]
     async fn ready_input_close_beats_ready_reserve_error_after_resolution() {
         let selected = v4(1, 1001);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
         let reserve_hooks = Arc::new(AtomicUsize::new(0));
@@ -1248,7 +1260,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_pending_resolution_drops_the_local_future_and_accounts_suffix() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -1300,7 +1312,7 @@ mod tests {
     async fn shutdown_while_capacity_is_blocked_preserves_prefix_and_drops_suffix() {
         let sentinel = node(v4(9, 9009));
         let selected = [v4(1, 1001), v4(2, 1002), v4(3, 1003)];
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(sentinel).await.unwrap();
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
@@ -1351,7 +1363,7 @@ mod tests {
     async fn input_close_while_capacity_is_blocked_preserves_prefix_and_drops_suffix() {
         let sentinel = node(v4(9, 9009));
         let selected = [v4(1, 1001), v4(2, 1002), v4(3, 1003)];
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(sentinel).await.unwrap();
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
@@ -1398,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn close_after_reserve_keeps_commit_authority_then_drops_later_suffix() {
         let selected = [v4(1, 1001), v4(2, 1002)];
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -1447,7 +1459,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_after_reserve_keeps_commit_authority_then_drops_later_suffix() {
         let selected = [v4(1, 1001), v4(2, 1002)];
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(
             input,
             vec!["first".to_owned(), "second".to_owned()],
@@ -1498,7 +1510,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_and_input_close_during_delay_drop_no_selected_nodes() {
         for close_input in [false, true] {
-            let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+            let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
             let (producer, stats) =
                 DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["bad".to_owned()]);
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1547,7 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn constructing_without_running_spawns_nothing_and_drop_releases_route_eof() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::new(input);
 
         assert!(matches!(
@@ -1561,7 +1573,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_polled_run_releases_sender_without_terminal_classification() {
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) =
             DhtBootstrapPingProducer::with_bootstrap_nodes(input, vec!["first".to_owned()]);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -1600,7 +1612,7 @@ mod tests {
 
     #[test]
     fn counters_and_terminal_classification_saturate() {
-        let (input, _receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, _receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtBootstrapPingProducer::with_bootstrap_nodes(input, Vec::new());
         for counter in [
             &stats.inner.rounds_started,

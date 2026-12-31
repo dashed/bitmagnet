@@ -281,14 +281,17 @@ jobs:
       - uses: ./.github/actions/lean
       - name: Build the crawler accounting and scrape references
         working-directory: bitmagnet-lean
-        run: lake build --wfail rescrape crawler-flow
+        run: lake build --wfail rescrape crawler-flow one-each
       - name: Install Everystate for the two writers at a stop
         run: npm install --global --ignore-scripts everystate@0.4.6
       - name: Compare generated crawler histories with Spock, Everystate and Lean
         env:
           BITMAGNET_LEAN_FLOW: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/crawler-flow
           BITMAGNET_LEAN_RESCRAPE: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/rescrape
-        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
+          BITMAGNET_LEAN_ONE_EACH: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/one-each
+        run: |
+          cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
+          cargo test --release -p bitmagnet-dht --lib node_lanes::conformance::one_each_conformance -- --ignored --show-output
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}

@@ -542,7 +542,7 @@ fn assert_source_row(fixture: &Fixture) {
             .get(),
         source.production_concurrency
     );
-    let (input, _receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+    let (input, _receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
     let (producer, _stats) = DhtBootstrapPingProducer::new(input);
     assert_eq!(
         producer.bootstrap_nodes.as_ref(),
@@ -726,7 +726,7 @@ async fn ordered_numeric_row_replays_on_actual_rust_resolver_with_explicit_addre
     assert!(matches!(expected[1].addr, SocketAddr::V6(_)));
 
     let (input, mut receiver) =
-        DhtDiscoveredNodePingInput::test_channel(fixture.input.lane_capacity);
+        DhtDiscoveredNodeRouteInput::test_channel(fixture.input.lane_capacity);
     let (producer, stats) =
         DhtBootstrapPingProducer::with_config(input, rust_runtime_config(fixture))
             .expect("fixture effective reseed interval is positive");
@@ -771,7 +771,7 @@ async fn invalid_continuation_row_replays_on_actual_rust_resolver_with_failure_c
 
     let expected = routing_node("192.0.2.11:6883");
     let (input, mut receiver) =
-        DhtDiscoveredNodePingInput::test_channel(fixture.input.lane_capacity);
+        DhtDiscoveredNodeRouteInput::test_channel(fixture.input.lane_capacity);
     let (producer, stats) =
         DhtBootstrapPingProducer::with_config(input, rust_runtime_config(fixture))
             .expect("fixture effective reseed interval is positive");
@@ -818,7 +818,7 @@ async fn ordered_prefix_row_proves_blocked_third_reservation_before_shutdown() {
     assert_ordered_prefix_row(fixture);
 
     let (input, mut receiver) =
-        DhtDiscoveredNodePingInput::test_channel(fixture.input.lane_capacity);
+        DhtDiscoveredNodeRouteInput::test_channel(fixture.input.lane_capacity);
     let (producer, stats) =
         DhtBootstrapPingProducer::with_config(input, rust_runtime_config(fixture))
             .expect("fixture effective reseed interval is positive");

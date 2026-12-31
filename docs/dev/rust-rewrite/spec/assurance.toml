@@ -258,6 +258,14 @@ state = "The batch planner, the routing tree, the decoder, the filter and the bo
 next = "The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven."
 guarantees = ["crawler-stages", "batch-plan", "worker-keeps-torrents", "index-follows", "dht-routing-tree", "dht-decoder", "maintenance-end", "filter-cells"]
 
+[[abstraction]]
+name = "One of each at a time"
+owner = "bitmagnet-rs/crates/bitmagnet-dht/src/one_each.rs"
+rules_out = "A slow or in-flight IP address re-queued into the same maintenance lane, a leaked permit on drop/cancel/panic/stop, or a gone retained node queried after removal"
+state = "All three DHT crawler maintenance lanes (`ping`, `find_node`, `sample_infohashes`) go through `NodeLanes` (`node_lanes.rs`) built on `OneEach`. Producers exclude occupied addresses in `KTable` (`get_oldest_nodes`, `get_nodes_for_sample_infohashes`), workers hold `HeldNode` until the query finishes and skip gone nodes, and `bitmagnet_dht_crawler_nodes_already_asked_total` counts duplicate offers by source."
+next = "None."
+guarantees = ["dht-one-question"]
+
 # ---- DHT ----
 
 [[guarantee]]
@@ -610,6 +618,45 @@ target = 5
 'DhtOutboundRateLimiter::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
 [[guarantee]]
+id = "dht-one-question"
+part = "DHT messages"
+promise = "Each maintenance lane asks at most one question per canonical IP address at a time, holds a permit across queued/waiting/in-flight states, releases permits on completion/cancellation/stop, skips gone retained nodes, and excludes occupied addresses from KTable producer selection"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-dht/src/one_each.rs",
+  "bitmagnet-rs/crates/bitmagnet-dht/src/node_lanes.rs",
+]
+spec = [
+  "docs/dev/rust-rewrite/spec/one_question.spock",
+  "docs/dev/rust-rewrite/spec/one_question/OneQuestion.tla",
+  "bitmagnet-lean/Bitmagnet/Crawler/OneEach.lean",
+]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 4]
+evidence = [
+  "model one_question::*",
+  "chart one_question/*",
+  "driver one_question::*",
+  "theorem Bitmagnet.Crawler.OneEach.*",
+  "generated one_each_conformance",
+]
+planted = ["planted/one-question.toml"]
+by_construction = "`OneEach` is the only constructor of `Held` and `Permit`; workers receive `HeldNode` and cannot queue or release a permit manually, so completion, cancellation, panic, abort, and receiver drain all release permits automatically via `Drop`."
+bounds = "Spock models check 1-2 workers, 1-2 stages, 3-4 nodes, and 2-3 addresses exhaustively (safety and `everybody_is_asked` liveness); Everystate checks 1-2 lanes, 1-2 addresses, safety and temporal `Progress`; Lean 4 proves `per_lane_mutex`, `permit_bijection`, `clean_stop`, and `except_excludes_occupied` without bounds for arbitrary lanes, addresses, and capacities; Ephyra drives 48 randomized histories cross-checked with both Everystate and `Conformance/OneEach.lean` plus 200-run Spock drivers."
+controls = "12 Spock bug models, 6 Everystate bug configs, 5 Spock Rust driver negative controls, 3 Everystate/Lean trace-mutation negative controls, and `planted/one-question.toml` covering `one_each.rs`, `node_lanes.rs`, and `ktable.rs`."
+state = "Verified across all four formal layers: Spock model checking and real Rust drivers, Everystate TLA+ statechart and trace conformance, unbounded Lean 4 inductive proofs and executable trace checker, and Ephyra randomized history generation against the real `OneEach`, `NodeLanes`, and `KTable`."
+missing = "Rust-to-Lean code translation for level 5."
+change = "Done: `OneEach`, `NodeLanes`, `HeldNode::is_gone`, `KTable` `leave_out` exclusion, maintenance lane wiring, and `bitmagnet_dht_crawler_nodes_already_asked_total`."
+technique = "Spock exhaustive models and exec drivers, Everystate TLA+ statechart and `conform`, unbounded Lean 4 proofs in `Bitmagnet/Crawler/OneEach.lean`, and Ephyra multi-oracle conformance in `one_each_conformance.rs`."
+accept = "All four verification layers and planted-bug negative controls pass in CI."
+priority = "P1"
+target = 4
+[guarantee.runs]
+"generated one_each_conformance" = "DhtDiscoveredNodeRouteInput"
+[guarantee.only_in]
+'OneEach::new\(' = ["bitmagnet-dht/src/node_lanes.rs"]
+'NodeLanes::new\(' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/node_lanes.rs"]
+
+[[guarantee]]
 id = "dht-busy-address"
 part = "DHT messages"
 promise = "Requests that wait for a busy address leave the places of the workers to the others"
@@ -831,7 +878,7 @@ what = "Stages forward results only along declared `NextQueue` routes and never 
 where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::Handoff"
 watched = ["planted/crawler-stages.toml: the results are handed on after the task has ended", "planted/crawler-stages.toml: what the next stage refuses counts as handed on"]
 [guarantee.only_in]
-'\bmpsc::channel\(' = ["bitmagnet-dht/src/queue.rs", "bitmagnet-dht/src/dht_discovery.rs", "bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-filesearch/src/engine/duck.rs", "bitmagnet-importer/src/main.rs", "bitmagnet-api/src/import.rs"]
+'\bmpsc::channel\(' = ["bitmagnet-dht/src/queue.rs", "bitmagnet-dht/src/dht_discovery.rs", "bitmagnet-dht/src/one_each.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-filesearch/src/engine/duck.rs", "bitmagnet-importer/src/main.rs", "bitmagnet-api/src/import.rs"]
 '\bHandedOn::Refused\b' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
@@ -1106,7 +1153,7 @@ target = 5
 [guarantee.only_in]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
-'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
+'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/one_each.rs", "bitmagnet-dht/src/dht_discovery.rs"]
 [guarantee.unproven]
 "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "Awaits `StageStop` and Tokio task/queue events and relays each step to `Ledger::next`; covered at level 3 by `driver crawler_stages::*`, `generated crawler_histories*`, and `planted/crawler-stages.toml`, with explicit assumptions below."
 [[guarantee.assumes]]

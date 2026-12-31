@@ -4,7 +4,7 @@
 % The other channels in the DHT crate are for its own workers and replies.
 door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/queue.rs").
 door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_discovery.rs").
-door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_discovered_node_scheduler.rs").
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/one_each.rs").
 door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
 % The importer hands the bytes of its input from its reader thread to its own loop.
 door("tokio::sync::mpsc::channel", "crates/bitmagnet-importer/src/main.rs").

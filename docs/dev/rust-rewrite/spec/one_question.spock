@@ -1,0 +1,819 @@
+// The DHT crawler asks each address one question at a time, in each stage that asks nodes.
+//
+// Code: `OneEach` in internal/concurrency/one_each.go, and one_each.rs in bitmagnet-dht. The stages are
+// the ones for samples of hashes, for find_node and for pings. Each has a queue and some workers.
+//
+// Whoever wants a node to be asked offers it. A stage takes it if nobody else has the node's IP address
+// there: it takes a permit for the address, and gives it back when the question has ended, however it
+// ends. A node that we have only heard of is offered to all stages at once. It needs all their permits,
+// one stage gets it, and the others get their permit back.
+//
+// After each step a stage does at once what it can: a free worker takes the next question, and an offer
+// that waits for room takes the place that gets free.
+
+type Node;
+
+type Addr;
+
+type Stage;
+
+// So many questions wait in a queue, so many workers has each stage, and so many offers wait for room.
+const ROOM: Nat;
+const WORKERS: Nat;
+const OFFERS: Nat;
+// The producer takes so many nodes from the table at once.
+const TAKES: Nat;
+// Where the nodes are at first.
+const HOME: Map<Node, Addr>;
+// The stage whose producer asks the table for nodes that are due.
+const SAMPLES: Stage;
+
+type Flaw =
+// What it did until now.
+    | HasNoPermits
+    | AsksWhoIsGone
+    | TakesTheSameAgain
+    // Others that are wrong.
+    | KeepsThePermitAfterSilence
+    | GivesBackWhatIsNotItsOwn
+    | TakesThePermitWhenTheWorkStarts
+    | RefusesEverything
+    | KeepsThePermitOfWhoGaveUp
+    | KeepsThePermitsOfTheOtherStages
+    | KeepsWhatAStopLeaves
+
+const FLAWS: Set<Flaw>;
+// Whether the crawler's own workers ask, as in the test of the Rust code. In Go the test asks, through the
+// real lanes. The crawler's workers do three things more: the one for samples skips a node that isn't due,
+// a stop ends all questions at once, and a node that answers after it was dropped is back in the table.
+const CRAWLER_ASKS: Bool;
+
+struct Question {
+    node: Node,
+    to: Addr,
+}
+
+struct Offer {
+    question: Question,
+    stages: Set<Stage>,
+}
+
+type Answer =
+    | Nothing
+    | Queued
+    | Waits
+    // Somebody has this address in one of the stages.
+    | AlreadyAsked { to: Addr }
+    | Stopped
+    // What the table gave to the producer.
+    | Found { nodes: Set<Node> }
+
+struct State {
+    // Those that nobody has dropped, where they are, and who has something to tell us.
+    there: Set<Node>,
+    at: Map<Node, Addr>,
+    due: Set<Node>,
+    waiting: Seq<Offer>,
+    queue: Map<Stage, Seq<Question>>,
+    asking: Map<Stage, Set<Question>>,
+    // How many workers ask. That is more than there are in `asking` if two ask the same.
+    busy: Map<Stage, Nat>,
+    permits: Map<Stage, Set<Addr>>,
+    stopped: Bool,
+    // To the last step.
+    answer: Answer,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            there: {n for n: Node},
+            at: HOME,
+            due: {n for n: Node},
+            waiting: [],
+            queue: {s -> [] for s: Stage},
+            asking: {s -> {} for s: Stage},
+            busy: {s -> 0 for s: Stage},
+            permits: {s -> {} for s: Stage},
+            stopped: false,
+            answer: Nothing,
+        }
+    }
+
+    // ---- What the code does
+
+    fn is_wanted(self, s: Stage, q: Question) -> Bool {
+        let is_due = !CRAWLER_ASKS || s != SAMPLES || q.node in self.due;
+        is_due && (AsksWhoIsGone in FLAWS || q.node in self.there && self.at[q.node] == q.to)
+    }
+
+    fn take(self, s: Stage, a: Addr) -> State {
+        Self {
+            ..self,
+            permits: self.permits.update(s, self.permits[s] | {a}),
+        }
+    }
+
+    fn give_back(self, s: Stage, a: Addr) -> State {
+        Self {
+            ..self,
+            permits: self.permits.update(s, self.permits[s] - {a}),
+        }
+    }
+
+    fn give_back_all(self, stages: Set<Stage>, a: Addr) -> State {
+        Self {
+            ..self,
+            permits:
+                {
+                    s -> if s in stages {
+                        self.permits[s] - {a}
+                    } else {
+                        self.permits[s]
+                    } for s: Stage
+                },
+        }
+    }
+
+    // A question can also go straight to a free worker.
+    fn has_room(self, s: Stage) -> Bool {
+        self.queue[s].len() < ROOM || self.queue[s] == [] && self.busy[s] < WORKERS
+    }
+
+    fn enter(self, s: Stage, offer: Offer) -> State {
+        let q = offer.question;
+        let put = Self {
+            ..self,
+            queue: self.queue.update(s, self.queue[s].push(q)),
+        };
+        if KeepsThePermitsOfTheOtherStages in FLAWS {
+            put
+        } else {
+            put.give_back_all(offer.stages - {s}, q.to)
+        }
+    }
+
+    // A free worker takes the next question.
+    fn start(self, s: Stage) -> State {
+        let q = self.queue[s].head();
+        let taken = Self {
+            ..self,
+            queue: self.queue.update(s, self.queue[s].tail()),
+        };
+        if self.is_wanted(s, q) {
+            Self {
+                ..taken,
+                asking: taken.asking.update(s, taken.asking[s] | {q}),
+                busy: taken.busy.update(s, taken.busy[s] + 1),
+                permits:
+                    taken.permits.update(
+                        s,
+                        taken.permits[s] | if HasNoPermits in FLAWS { {} } else { {q.to} }
+                    ),
+            }
+        } else {
+            taken.give_back(s, q.to)
+        }
+    }
+
+    fn settle(self) -> State {
+        let can_start = {
+            s for s: Stage if !self.stopped && self.busy[s] < WORKERS && self.queue[s].len() > 0
+        };
+        let can_enter = {
+            (i, s) for i in 0..self.waiting.len(),
+            s: Stage if s in self.waiting[i].stages && self.has_room(s)
+        };
+        if can_start != {} {
+            self.start(
+                choose s in can_start {
+                    true
+                }
+            ).settle()
+        } else if can_enter != {} {
+            let (i, s) = choose p in can_enter {
+                all q in can_enter {
+                    p.0 <= q.0
+                }
+            };
+            Self {
+                ..self,
+                waiting: self.waiting.slice(0, i) ++ self.waiting.slice(i + 1, self.waiting.len()),
+            }.enter(s, self.waiting[i]).settle()
+        } else {
+            self
+        }
+    }
+
+    fn says(self, answer: Answer) -> State {
+        Self {
+            ..self,
+            answer: answer,
+        }
+    }
+
+    // ---- What happens to it
+
+    // The table leaves out those whose address is asked already, so the producer gets others.
+    action producer_looks(self) -> State {
+        let seen = if TakesTheSameAgain in FLAWS {
+            self.due & self.there
+        } else {
+            self.free(SAMPLES)
+        };
+        let nodes = one_of(seen.subsets());
+        require nodes.len() == if seen.len() < TAKES { seen.len() } else { TAKES };
+        self.says(Found { nodes })
+    }
+
+    // Nobody looks here whether the node is still there. The worker does.
+    action offer(self, n: Node, stages: Set<Stage>) -> State {
+        // One stage, or all of them.
+        require stages.len() == 1 || stages == {s for s: Stage};
+        let q = Question { node: n, to: self.at[n] };
+        let offer = Offer { question: q, stages: stages };
+        let is_free = all s in stages {
+            !(q.to in self.permits[s])
+        };
+        let with_room = {s for s in stages if self.has_room(s)};
+        if self.stopped {
+            self.says(Stopped)
+        } else if !is_free || RefusesEverything in FLAWS {
+            self.says(AlreadyAsked { to: q.to })
+        } else {
+            let has = if HasNoPermits in FLAWS || TakesThePermitWhenTheWorkStarts in FLAWS {
+                self
+            } else {
+                Self {
+                    ..self,
+                    permits:
+                        {s -> self.permits[s] | if s in stages { {q.to} } else { {} } for s: Stage},
+                }
+            };
+            if with_room == {} {
+                require self.waiting.len() < OFFERS;
+                Self {
+                    ..has,
+                    waiting: has.waiting.push(offer),
+                }.says(Waits)
+            } else {
+                // By chance, if there is more than one.
+                let s = one_of(with_room);
+                has.enter(s, offer).settle().says(Queued)
+            }
+        }
+    }
+
+    // Whoever offers it doesn't wait for room any longer.
+    action offer_gives_up(self, i: Nat) -> State {
+        require i < self.waiting.len();
+        let left = Self {
+            ..self,
+            waiting: self.waiting.slice(0, i) ++ self.waiting.slice(i + 1, self.waiting.len()),
+        };
+        let offer = self.waiting[i];
+        if KeepsThePermitOfWhoGaveUp in FLAWS {
+            left.says(Nothing)
+        } else {
+            left.give_back_all(offer.stages, offer.question.to).says(Nothing)
+        }
+    }
+
+    fn end(self, s: Stage, q: Question, gives_back: Bool) -> State {
+        let ended = Self {
+            ..self,
+            asking: self.asking.update(s, self.asking[s] - {q}),
+            busy: self.busy.update(s, (self.busy[s] - 1).to_nat()),
+        };
+        if gives_back { ended.give_back(s, q.to) } else { ended }
+    }
+
+    // If it was dropped in the meantime, the crawler puts it into the table again, as a new node. Whoever
+    // still has the old one has one that is dropped. This leaves that out.
+    action node_answers(self, s: Stage, q: Question) -> State {
+        require q in self.asking[s];
+        let ended = self.end(s, q, true);
+        let comes_back = CRAWLER_ASKS && !(q.node in self.there);
+        require !comes_back || !ended.is_held(q.node);
+        Self {
+            ..ended,
+            there: ended.there | if comes_back { {q.node} } else { {} },
+            due: ended.due - if comes_back || q.node in self.there { {q.node} } else { {} },
+        }.settle().says(Nothing)
+    }
+
+    // It has not answered in time, and leaves the table.
+    action node_is_silent(self, s: Stage, q: Question) -> State {
+        require q in self.asking[s];
+        let ended = self.end(s, q, !(KeepsThePermitAfterSilence in FLAWS));
+        Self {
+            ..ended,
+            there: ended.there - {q.node},
+        }.settle().says(Nothing)
+    }
+
+    // It was never sent, so this says nothing about the node. The same holds if the worker panics.
+    action question_is_not_sent(self, s: Stage, q: Question) -> State {
+        require q in self.asking[s];
+        self.end(s, q, true).settle().says(Nothing)
+    }
+
+    action node_is_due_again(self, n: Node) -> State {
+        require n in self.there - self.due;
+        Self {
+            ..self,
+            due: self.due | {n},
+        }.says(Nothing)
+    }
+
+    // Somebody tells us of it again. In the table it is a new node then, so whoever still has the old one
+    // has one that is dropped. This leaves that out: it comes when nobody has it.
+    action node_comes_back(self, n: Node) -> State {
+        require !(n in self.there) && !self.is_held(n);
+        Self {
+            ..self,
+            there: self.there | {n},
+            due: self.due | {n},
+        }.says(Nothing)
+    }
+
+    // Twice, or by somebody else.
+    action a_permit_is_given_back_by_another(self, s: Stage, a: Addr) -> State {
+        require GivesBackWhatIsNotItsOwn in FLAWS && a in self.permits[s];
+        self.give_back(s, a).says(Nothing)
+    }
+
+    // Another part of the crawler drops it.
+    action node_is_dropped(self, n: Node) -> State {
+        require n in self.there;
+        Self {
+            ..self,
+            there: self.there - {n},
+        }.says(Nothing)
+    }
+
+    action node_moves(self, n: Node, a: Addr) -> State {
+        require n in self.there && self.at[n] != a;
+        Self {
+            ..self,
+            at: self.at.update(n, a),
+        }.says(Nothing)
+    }
+
+    // Who is at work goes on until its question ends, unless the stop ends that too. Nobody else begins.
+    action stop(self) -> State {
+        require !self.stopped;
+        let asking: Map<Stage, Set<Question>> = {
+            s -> if CRAWLER_ASKS { {} } else { self.asking[s] } for s: Stage
+        };
+        Self {
+            ..self,
+            stopped: true,
+            waiting: [],
+            queue: {s -> [] for s: Stage},
+            asking: asking,
+            busy: {s -> if CRAWLER_ASKS { 0 } else { self.busy[s] } for s: Stage},
+            permits:
+                {
+                    s -> if KeepsWhatAStopLeaves in FLAWS {
+                        self.permits[s]
+                    } else {
+                        self.permits[s] & {q.to for q in asking[s]}
+                    } for s: Stage
+                },
+        }.says(Nothing)
+    }
+
+    action a_question_ends(self, s: Stage, q: Question) -> State {
+        any { self.node_answers(s, q), self.node_is_silent(s, q), self.question_is_not_sent(s, q), }
+    }
+
+    action next(self) -> State {
+        any {
+            self.next_if_nobody_moves(),
+            any n: Node,
+            a: Addr {
+                self.node_moves(n, a)
+            },
+        }
+    }
+
+    action next_if_nobody_moves(self) -> State {
+        any {
+            self.producer_looks(),
+            any n: Node,
+            stages in {s for s: Stage}.subsets() {
+                self.offer(n, stages)
+            },
+            any i in 0..OFFERS {
+                self.offer_gives_up(i)
+            },
+            any s: Stage,
+            q in self.asking[s] {
+                self.a_question_ends(s, q)
+            },
+            any n: Node {
+                self.node_is_due_again(n),
+                self.node_is_dropped(n),
+                self.node_comes_back(n),
+            },
+            any s: Stage,
+            a: Addr {
+                self.a_permit_is_given_back_by_another(s, a)
+            },
+            self.stop(),
+        }
+    }
+
+    // For the tests, which have to get far: nobody is dropped if no stage has it, and a stop comes only if
+    // there is something to stop.
+    action next_in_a_test(self) -> State {
+        any {
+            self.producer_looks(),
+            any n: Node,
+            stages in {s for s: Stage}.subsets() {
+                self.offer(n, stages)
+            },
+            any i in 0..OFFERS {
+                self.offer_gives_up(i)
+            },
+            any s: Stage,
+            q in self.asking[s] {
+                self.a_question_ends(s, q)
+            },
+            any n: Node {
+                self.node_is_due_again(n),
+                self.held_node_is_dropped(n),
+                self.node_comes_back(n),
+                any a: Addr {
+                    self.node_moves(n, a)
+                },
+            },
+            self.stop_while_somebody_waits(),
+        }
+    }
+
+    action held_node_is_dropped(self, n: Node) -> State {
+        require self.is_held(n);
+        self.node_is_dropped(n)
+    }
+
+    action stop_while_somebody_waits(self) -> State {
+        require self.waiting != [];
+        self.stop()
+    }
+
+    // The two that have to go on for the progress. The table gives nodes in a random order, so one that
+    // is free again and again is offered in the end.
+    action a_free_node_is_offered(self, n: Node) -> State {
+        require !self.stopped && n in self.free(SAMPLES);
+        self.offer(n, {SAMPLES})
+    }
+
+    action a_question_to_it_ends(self, n: Node) -> State {
+        any q in self.asking[SAMPLES] {
+            self.a_question_to_this_node_ends(n, q)
+        }
+    }
+
+    action a_question_to_this_node_ends(self, n: Node, q: Question) -> State {
+        require q.node == n;
+        any { self.node_answers(SAMPLES, q), self.node_is_silent(SAMPLES, q), }
+    }
+
+    // ---- Rules
+
+    // Of all questions that a stage has, waiting offers included.
+    fn questions(self, s: Stage) -> Seq<Question> {
+        self.queue[s] ++ self.waiting.filter(fn(o) { s in o.stages }).map(fn(o) { o.question })
+    }
+
+    fn is_held(self, n: Node) -> Bool {
+        exists s: Stage {
+            let waits = self.questions(s);
+            (
+                exists q in self.asking[s] {
+                    q.node == n
+                }
+            )
+            || exists i in 0..waits.len() {
+                waits[i].node == n
+            }
+        }
+    }
+
+    fn free(self, s: Stage) -> Set<Node> {
+        {n for n in self.due & self.there if !(self.at[n] in self.permits[s])}
+    }
+
+    fn no_address_is_there_twice(self) -> Bool {
+        all s: Stage {
+            let waits = self.questions(s);
+            let asked = {q.to for q in self.asking[s]};
+            self.busy[s] == asked.len()
+            && self.asking[s].len() == asked.len()
+            && all i in 0..waits.len() {
+                !(waits[i].to in asked)
+                && all j in 0..i {
+                    waits[i].to != waits[j].to
+                }
+            }
+        }
+    }
+
+    // So whoever has gone leaves nothing behind, and an address can come again.
+    fn permits_are_of_those_who_are_there(self) -> Bool {
+        all s: Stage {
+            let waits = self.questions(s);
+            self.permits[s] == {q.to for q in self.asking[s]} | {
+                waits[i].to for i in 0..waits.len()
+            }
+        }
+    }
+
+    fn limits_hold(self) -> Bool {
+        all s: Stage {
+            self.queue[s].len() <= ROOM && self.busy[s] <= WORKERS
+        }
+    }
+
+    // ---- Rules about a step
+
+    fn only_who_is_there_is_asked(self, next: State) -> Bool {
+        all s: Stage {
+            all q in next.asking[s] - self.asking[s] {
+                q.node in next.there && next.at[q.node] == q.to
+            }
+        }
+    }
+
+    // It gets a node whenever there is one that it may ask.
+    fn a_round_is_not_wasted(self, next: State) -> Bool {
+        match next.answer {
+            Found { nodes } => nodes <= self.free(SAMPLES)
+            && (nodes != {} || self.free(SAMPLES) == {}),
+            _ => true,
+        }
+    }
+
+    fn who_is_refused_is_there_already(self, next: State) -> Bool {
+        match next.answer {
+            AlreadyAsked { to } => exists s: Stage {
+                to in self.permits[s]
+            },
+            _ => true,
+        }
+    }
+
+    // ---- Progress: as long as the producer and the workers go on, everybody is asked.
+
+    fn everybody_is_asked() -> Temporal {
+        all n: Node {
+            leads_to(
+                fn(s: State) {
+                    n in s.due
+                },
+                fn(s: State) {
+                    !(n in s.due) || !(n in s.there) || s.stopped
+                }
+            )
+        }
+    }
+
+    fn without_the_answer(self) -> State {
+        self.says(Nothing)
+    }
+
+    // For the progress. A step that only gives an answer is a step there, and not none.
+    fn all_of_it(self) -> State {
+        self
+    }
+
+    // For the model that is only there for the tests on the real code. `spock check` then takes all
+    // states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+}
+
+// Two of the nodes have the same address, and different ports.
+model one_stage {
+    type Node = {m, n, o};
+    type Addr = {a, b};
+    type Stage = {samples};
+    const HOME = {m -> a, n -> a, o -> b};
+    const ROOM = 1;
+    const WORKERS = 1;
+    const OFFERS = 1;
+    const TAKES = 1;
+    const SAMPLES = samples;
+    const FLAWS = {};
+    const CRAWLER_ASKS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_address_is_there_twice,
+        State::permits_are_of_those_who_are_there,
+        State::limits_hold,
+    ];
+    step_properties = [
+        State::only_who_is_there_is_asked,
+        State::who_is_refused_is_there_already,
+        State::a_round_is_not_wasted,
+    ];
+    view = State::without_the_answer;
+    deadlock = false;
+}
+
+model two_workers {
+    ..one_stage;
+    const WORKERS = 2;
+}
+
+// A queue without a place: an offer waits for a worker. Nobody moves here, or this takes a minute.
+model two_stages {
+    ..one_stage;
+    next = State::next_if_nobody_moves;
+    type Stage = {samples, pings};
+    const ROOM = 0;
+}
+
+model one_stage_of_the_crawler {
+    ..one_stage;
+    const CRAWLER_ASKS = true;
+}
+
+model progress {
+    ..one_stage;
+    next = State::next_if_nobody_moves;
+    invariants = [];
+    step_properties = [];
+    view = State::all_of_it;
+    properties = [State::everybody_is_asked];
+    fairness = [
+        all n: Node {
+            strongly_fair(fn(s: State) { s.a_free_node_is_offered(n) })
+        },
+        all n: Node {
+            strongly_fair(fn(s: State) { s.a_question_to_it_ends(n) })
+        },
+    ];
+}
+
+model progress_of_the_crawler {
+    ..progress;
+    const CRAWLER_ASKS = true;
+}
+
+// ---- What it did until now
+
+model bug_has_no_permits {
+    ..one_stage;
+    const FLAWS = {HasNoPermits};
+    invariants = [State::no_address_is_there_twice];
+    expect = invariant(State::no_address_is_there_twice);
+}
+
+model bug_asks_who_is_gone {
+    ..one_stage;
+    const FLAWS = {AsksWhoIsGone};
+    expect = step_property(State::only_who_is_there_is_asked);
+}
+
+model bug_takes_the_same_again {
+    ..one_stage;
+    const FLAWS = {TakesTheSameAgain};
+    expect = step_property(State::a_round_is_not_wasted);
+}
+
+// ---- Others that are wrong, each in one way
+
+model bug_keeps_the_permit_after_silence {
+    ..one_stage;
+    const FLAWS = {KeepsThePermitAfterSilence};
+    expect = invariant(State::permits_are_of_those_who_are_there);
+}
+
+// What comes of it: nobody at that address is asked again.
+model bug_never_asks_there_again {
+    ..progress;
+    const FLAWS = {KeepsThePermitAfterSilence};
+    expect = property(State::everybody_is_asked);
+}
+
+model bug_gives_back_what_is_not_its_own {
+    ..one_stage;
+    const FLAWS = {GivesBackWhatIsNotItsOwn};
+    invariants = [State::no_address_is_there_twice];
+    expect = invariant(State::no_address_is_there_twice);
+}
+
+model bug_takes_the_permit_when_the_work_starts {
+    ..one_stage;
+    const FLAWS = {TakesThePermitWhenTheWorkStarts};
+    invariants = [State::no_address_is_there_twice];
+    expect = invariant(State::no_address_is_there_twice);
+}
+
+model bug_refuses_everything {
+    ..one_stage;
+    const FLAWS = {RefusesEverything};
+    expect = step_property(State::who_is_refused_is_there_already);
+}
+
+model bug_asks_nobody {
+    ..progress;
+    const FLAWS = {RefusesEverything};
+    expect = property(State::everybody_is_asked);
+}
+
+model bug_keeps_the_permit_of_who_gave_up {
+    ..two_stages;
+    const FLAWS = {KeepsThePermitOfWhoGaveUp};
+    expect = invariant(State::permits_are_of_those_who_are_there);
+}
+
+model bug_keeps_the_permits_of_the_other_stages {
+    ..two_stages;
+    const FLAWS = {KeepsThePermitsOfTheOtherStages};
+    expect = invariant(State::permits_are_of_those_who_are_there);
+}
+
+model bug_keeps_what_a_stop_leaves {
+    ..one_stage;
+    const FLAWS = {KeepsWhatAStopLeaves};
+    expect = invariant(State::permits_are_of_those_who_are_there);
+}
+
+// ---- The real code, with a real table of nodes. `spock check` stops at the first state.
+
+model driven_crawler {
+    ..one_stage;
+    next = State::next_in_a_test;
+    type Node = {m, n, o, p};
+    type Addr = {a, b, c};
+    type Stage = {samples, finds, pings};
+    const HOME = {m -> a, n -> a, o -> b, p -> c};
+    const OFFERS = 2;
+    const TAKES = 2;
+    const CRAWLER_ASKS = true;
+    view = State::is_only_for_tests;
+}
+
+model driven_crawler_two_workers {
+    ..driven_crawler;
+    const WORKERS = 2;
+}
+
+// Rust: one_each.rs and node_lanes.rs in bitmagnet-dht, with the three workers of the crawler, a real
+// table, and the clock and the answers of the test.
+test rust_one_question {
+    model = driven_crawler;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-rust-one-question.sh";
+    args = ["workers=1", "takes=2"];
+    strategy = random;
+    seeds = 200;
+    steps = 40;
+}
+
+// Two workers plus one queue place hold all three addresses at once, so nobody ever waits in a lane
+// and neither `offer_gives_up` nor `stop_while_somebody_waits` is reachable here.
+test rust_one_question_two_workers {
+    ..rust_one_question;
+    model = driven_crawler_two_workers;
+    args = ["workers=2", "takes=2"];
+    coverage = partial;
+}
+
+// Broken on purpose, each in one way.
+test bug_rust_has_no_permits {
+    ..rust_one_question;
+    args = ["workers=1", "takes=2", "bug=no-permits"];
+    expect = diverges;
+}
+
+test bug_rust_asks_who_is_gone {
+    ..rust_one_question;
+    args = ["workers=1", "takes=2", "bug=asks-who-is-gone"];
+    expect = diverges;
+}
+
+test bug_rust_takes_the_same_again {
+    ..rust_one_question;
+    args = ["workers=1", "takes=2", "bug=takes-the-same-again"];
+    expect = diverges;
+}
+
+test bug_rust_keeps_the_permit_after_silence {
+    ..rust_one_question;
+    args = ["workers=1", "takes=2", "bug=keeps-the-permit-after-silence"];
+    expect = diverges;
+}
+
+test bug_rust_refuses_everything {
+    ..rust_one_question;
+    args = ["workers=1", "takes=2", "bug=refuses-everything"];
+    expect = diverges;
+}

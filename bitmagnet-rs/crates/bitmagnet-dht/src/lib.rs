@@ -30,8 +30,12 @@ mod inbound;
 mod krpc;
 mod ktable;
 mod ktable_core;
+mod node_lanes;
 mod node_table;
 mod not_asked;
+mod one_each;
+#[cfg(test)]
+mod one_question_drive;
 mod outbound;
 mod query_send;
 pub mod queue;
@@ -89,13 +93,9 @@ pub use dht_discovered_node_ping_worker::{
     DhtDiscoveredNodePingWorkerConfig, DhtDiscoveredNodePingWorkerExit,
 };
 pub use dht_discovered_node_scheduler::{
-    DhtDiscoveredNodeFindInput, DhtDiscoveredNodeFindInputClosed, DhtDiscoveredNodePingInput,
-    DhtDiscoveredNodePingInputClosed, DhtDiscoveredNodeRouteReceiver, DhtDiscoveredNodeRoutes,
-    DhtDiscoveredNodeSampleInfoHashesInput, DhtDiscoveredNodeSampleInfoHashesInputClosed,
-    DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveredNodeScheduler,
-    DhtDiscoveredNodeSchedulerConfig, DhtDiscoveredNodeSchedulerConfigError,
-    DhtDiscoveredNodeSchedulerExit, DhtDiscoveredNodeSchedulerStats,
-    DhtDiscoveredNodeSchedulerStatsHandle,
+    DhtDiscoveredNodeRoutes, DhtDiscoveredNodeScheduler, DhtDiscoveredNodeSchedulerConfig,
+    DhtDiscoveredNodeSchedulerConfigError, DhtDiscoveredNodeSchedulerExit,
+    DhtDiscoveredNodeSchedulerStats, DhtDiscoveredNodeSchedulerStatsHandle,
 };
 pub use dht_discovery::{
     dht_discovery_channel, DhtDiscoveryOffer, DhtDiscoveryPermit, DhtDiscoveryReceiver,
@@ -158,6 +158,7 @@ pub use ktable_core::{
     KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo,
     HASH_TABLE_CAPACITY,
 };
+pub use node_lanes::{DhtDiscoveredNodeRouteInput, DhtDiscoveredNodeRouteReceiver};
 pub use node_table::{NodeTable, RoutingNode, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT};
 pub use not_asked::{register_not_asked_metrics, NotAsked, NotAskedSnapshot, WhoAsks};
 pub use outbound::{Door, NotPublic, Passed, Reach};

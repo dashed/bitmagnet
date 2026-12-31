@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{DhtDiscoveredNodePingInput, KTable, KTableNodeHandle};
+use crate::one_each::NotQueued;
+use crate::{DhtDiscoveredNodeRouteInput, KTable, KTableNodeHandle};
 
 const OLD_PEER_THRESHOLD: Duration = Duration::from_secs(15 * 60);
 const QUERY_DELAY: Duration = Duration::from_secs(10);
@@ -26,6 +27,7 @@ struct DhtOldestNodePingProducerStatsInner {
     dropped_skipped: AtomicU64,
     recent_skipped: AtomicU64,
     queued: AtomicU64,
+    already_asked: AtomicU64,
     input_closed_dropped: AtomicU64,
     shutdown_dropped: AtomicU64,
 }
@@ -38,8 +40,8 @@ pub struct DhtOldestNodePingProducerStatsHandle {
 
 /// One non-transactional snapshot of monotonic oldest-node ping counters.
 ///
-/// After normal exit, `selected` equals the saturating sum of the five outcome
-/// counters: `dropped_skipped`, `recent_skipped`, `queued`,
+/// After normal exit, `selected` equals the saturating sum of the six outcome
+/// counters: `dropped_skipped`, `recent_skipped`, `queued`, `already_asked`,
 /// `input_closed_dropped`, and `shutdown_dropped`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtOldestNodePingProducerStats {
@@ -54,6 +56,9 @@ pub struct DhtOldestNodePingProducerStats {
     pub recent_skipped: u64,
     /// Selected occurrences committed to the shared ping-route queue.
     pub queued: u64,
+    /// Selected occurrences that were left out, because the lane has their
+    /// address already.
+    pub already_asked: u64,
     /// Selected suffix occurrences abandoned because the ping route closed.
     pub input_closed_dropped: u64,
     /// Selected suffix occurrences abandoned because caller shutdown won.
@@ -72,6 +77,7 @@ impl DhtOldestNodePingProducerStatsHandle {
             dropped_skipped: self.inner.dropped_skipped.load(Ordering::Relaxed),
             recent_skipped: self.inner.recent_skipped.load(Ordering::Relaxed),
             queued: self.inner.queued.load(Ordering::Relaxed),
+            already_asked: self.inner.already_asked.load(Ordering::Relaxed),
             input_closed_dropped: self.inner.input_closed_dropped.load(Ordering::Relaxed),
             shutdown_dropped: self.inner.shutdown_dropped.load(Ordering::Relaxed),
         }
@@ -101,7 +107,7 @@ impl DhtOldestNodePingProducerStatsHandle {
 /// permit acquisition cannot revoke that commit authority.
 pub struct DhtOldestNodePingProducer {
     table: KTable,
-    input: DhtDiscoveredNodePingInput,
+    input: DhtDiscoveredNodeRouteInput,
     stats: DhtOldestNodePingProducerStatsHandle,
 }
 
@@ -110,7 +116,7 @@ impl DhtOldestNodePingProducer {
     #[must_use]
     pub fn new(
         table: KTable,
-        input: DhtDiscoveredNodePingInput,
+        input: DhtDiscoveredNodeRouteInput,
     ) -> (Self, DhtOldestNodePingProducerStatsHandle) {
         let stats = DhtOldestNodePingProducerStatsHandle::default();
         (
@@ -163,26 +169,30 @@ impl DhtOldestNodePingProducer {
             }
 
             let cutoff = floor_sub_instant(now(), OLD_PEER_THRESHOLD);
-            let nodes = self.table.get_oldest_nodes(cutoff, None);
+            let already_asked = self.input.already_asked();
+            let nodes = self.table.get_oldest_nodes(cutoff, None, already_asked);
             increment_saturating(&self.stats.inner.table_queries);
             increment_saturating_by(&self.stats.inner.selected, nodes.len());
 
             for (index, handle) in nodes.iter().enumerate() {
                 let remaining = nodes.len() - index;
-                let permit = tokio::select! {
+                let place = tokio::select! {
                     biased;
                     () = &mut shutdown => return self.finish_shutdown(remaining),
                     () = self.input.closed() => return self.finish_input_closed(remaining),
-                    permit = self.input.reserve() => match permit {
-                        Ok(permit) => permit,
-                        Err(_closed) => return self.finish_input_closed(remaining),
+                    place = self.input.reserve(handle.clone()) => match place {
+                        Ok(place) => place,
+                        Err(NotQueued::AlreadyThere) => {
+                            increment_saturating(&self.stats.inner.already_asked);
+                            continue;
+                        }
+                        Err(NotQueued::Closed) => return self.finish_input_closed(remaining),
                     },
                 };
 
                 after_reserve(index, handle);
                 if handle.dropped() {
                     increment_saturating(&self.stats.inner.dropped_skipped);
-                    drop(permit);
                     continue;
                 }
 
@@ -192,12 +202,10 @@ impl DhtOldestNodePingProducer {
                     .is_some_and(|responded| responded > recent_cutoff)
                 {
                     increment_saturating(&self.stats.inner.recent_skipped);
-                    drop(permit);
                     continue;
                 }
 
-                let node = handle.routing_node();
-                permit.deliver(node);
+                place.fill();
                 increment_saturating(&self.stats.inner.queued);
             }
         }
@@ -381,7 +389,7 @@ mod tests {
     async fn ready_shutdown_wins_preclosed_input_before_delay_or_query() {
         let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
 
@@ -406,7 +414,7 @@ mod tests {
     async fn preclosed_input_exits_before_delay_or_query() {
         let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
 
@@ -432,7 +440,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let selected = node(1, 1001);
         put(&table, selected);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run(async move {
@@ -472,7 +480,7 @@ mod tests {
     async fn input_close_during_the_leading_delay_queries_nothing() {
         let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let run = producer.run(pending());
         tokio::pin!(run);
@@ -496,7 +504,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let selected = node(1, 1001);
         put(&table, selected);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run(async move {
@@ -533,7 +541,7 @@ mod tests {
         for value in (1..=12).rev() {
             put(&table, node(value, 1000 + u16::from(value)));
         }
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(12);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(12);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let mut run = Box::pin(producer.run_with(
             pending(),
@@ -584,7 +592,7 @@ mod tests {
                 RoutingPutResult::Accepted
             );
         }
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let mut times = VecDeque::from([query_now, query_now]);
         let mut run = Box::pin(producer.run_with(
@@ -630,7 +638,7 @@ mod tests {
         let exact_updated = with_port(exact, 2002);
         let recent_updated = with_port(recent, 2003);
         let stable_updated = with_port(stable, 2004);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtOldestNodePingProducer::new(table.clone(), input);
         let table_for_hook = table.clone();
         let now_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -706,7 +714,7 @@ mod tests {
         let updated = with_port(original, 2001);
         put(&table, original);
         let sentinel = node(9, 9009);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(sentinel).await.unwrap();
         let (producer, stats) = DhtOldestNodePingProducer::new(table.clone(), input);
         let mut times = VecDeque::from([recheck_now, recheck_now]);
@@ -768,7 +776,7 @@ mod tests {
         let updated = with_port(original, 2001);
         put(&table, original);
         let sentinel = node(9, 9009);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(sentinel).await.unwrap();
         let (producer, stats) = DhtOldestNodePingProducer::new(table.clone(), input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -813,7 +821,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         let selected = node(1, 1001);
         put(&table, selected);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
 
         let exit = producer
@@ -848,7 +856,7 @@ mod tests {
         for node in selected {
             put(&table, node);
         }
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let run = producer.run_with(pending(), Instant::now, one_tick_then_pending(), |_, _| {});
         tokio::pin!(run);
@@ -883,7 +891,7 @@ mod tests {
         for node in selected {
             put(&table, node);
         }
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run_with(
@@ -927,7 +935,7 @@ mod tests {
         for node in selected {
             put(&table, node);
         }
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run_with(
@@ -978,7 +986,7 @@ mod tests {
         let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
         let sentinel = node(9, 9009);
-        let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(sentinel).await.unwrap();
         let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
         let mut run = Box::pin(producer.run_with(
@@ -1034,6 +1042,7 @@ mod tests {
                 dropped_skipped: u64::MAX,
                 recent_skipped: u64::MAX,
                 queued: u64::MAX,
+                already_asked: 0,
                 input_closed_dropped: u64::MAX,
                 shutdown_dropped: u64::MAX,
             }

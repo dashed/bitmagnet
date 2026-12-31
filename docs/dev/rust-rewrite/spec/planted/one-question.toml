@@ -1,0 +1,175 @@
+# One question at a time for each address, in the lanes of the DHT crawler. The specification is
+# one_question.spock.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[programs.lanes]
+spec = "one_question"
+
+[[bugs]]
+name = "a permit is not given back"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = "        self.of.give_back(self.key, self.lanes);\n", new = "" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "lane 0 has permits for {0}, and {} are there" },
+]
+
+[[bugs]]
+name = "a permit gives back those of the other lanes too"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = "        self.of.give_back(self.key, self.lanes);\n", new = "        self.of.give_back(self.key, u8::MAX);\n" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "has permits for {}, and {0} are there" },
+]
+
+[[bugs]]
+name = "whoever is there already gets another permit"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = "        if has & lanes != 0 {\n", new = "        if has == u8::MAX {\n" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "(0, 1) waits" },
+  { program = "dht", test = "node_lanes::tests::an_ipv4_address_can_be_written_as_ipv6", message = "left: Ok(()) right: Err(AlreadyThere)" },
+  { program = "lanes", driver = "rust_one_question", ends = "diverges", at = "offer" },
+]
+
+[[bugs]]
+name = "every offer is refused"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = "        if has & lanes != 0 {\n", new = "        if lanes != 0 {\n" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "(0, 0) was refused" },
+  { program = "lanes", driver = "rust_one_question", ends = "diverges", at = "offer" },
+]
+
+[[bugs]]
+name = "an offer gets its permit only when there is room"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = """
+        let permit = self.permits.take(key, self.bit)?;
+        let room = self.queue.clone().reserve_owned().await;
+""", new = """
+        let room = self.queue.clone().reserve_owned().await;
+        let permit = self.permits.take(key, self.bit)?;
+""" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "lane 0 has permits for {0}, and {" },
+]
+
+[[bugs]]
+name = "an offer to any lane keeps the permits of the others"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = "        self.of.give_back(self.key, self.lanes & !lane);\n", new = "" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "has permits for {0}, and {} are there" },
+]
+
+[[bugs]]
+name = "an offer to any lane has no permit"
+file = "crates/bitmagnet-dht/src/one_each.rs"
+edits = [
+  { old = ".take(key, with_workers.map(|lane| lane.bit).sum())?;", new = ".take(key, with_workers.map(|_| 0).sum())?;" },
+]
+caught_by = [
+  { program = "dht", test = "one_each::tests::a_lane_has_one_of_each_until_the_work_ends", message = "has permits for {}, and {0} are there" },
+  { program = "dht", test = "dht_discovered_node_scheduler::tests::a_discovered_node_whose_address_is_in_any_lane_is_left_out", message = "left: (2, 0) right: (2, 2)" },
+]
+
+[[bugs]]
+name = "an IPv4 address that is written as IPv6 counts as another one"
+file = "crates/bitmagnet-dht/src/node_lanes.rs"
+edits = [
+  { old = "        NodeAddressKey::V6(ip, _) => ip.to_ipv4_mapped().map_or(key, NodeAddressKey::V4),\n        NodeAddressKey::V4(_) => key,\n", new = "        NodeAddressKey::V6(..) | NodeAddressKey::V4(_) => key,\n" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::an_ipv4_address_can_be_written_as_ipv6", message = "left: Ok(()) right: Err(AlreadyThere)" },
+]
+
+[[bugs]]
+name = "a node that was dropped is not gone"
+file = "crates/bitmagnet-dht/src/node_lanes.rs"
+edits = [
+  { old = "handle.dropped() || lane_key(handle.addr()) != self.key()", new = "lane_key(handle.addr()) != self.key()" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [false, true, false, false] right: [true, true, false, false]" },
+]
+
+[[bugs]]
+name = "a node that has moved is not gone"
+file = "crates/bitmagnet-dht/src/node_lanes.rs"
+edits = [
+  { old = "handle.dropped() || lane_key(handle.addr()) != self.key()", new = "handle.dropped()" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [true, false, false, false] right: [true, true, false, false]" },
+]
+
+[[bugs]]
+name = "the worker for samples asks a node that is gone"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "if work.is_gone() || !work.is_sample_candidate() {", new = "if !work.is_sample_candidate() {" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(SampleInfoHashes, [192.0.2.1:6881, 192.0.2.2:6881])" },
+]
+
+[[bugs]]
+name = "the worker for pings asks a node that is gone"
+file = "crates/bitmagnet-dht/src/dht_discovered_node_ping_worker.rs"
+edits = [
+  { old = "if input.is_gone() {", new = "if false {" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(Ping, [192.0.2.1:6881, 192.0.2.2:6881])" },
+]
+
+[[bugs]]
+name = "the worker for find_node asks a node that is gone"
+file = "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs"
+edits = [
+  { old = "if input.is_gone() {", new = "if false {" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(FindNode, [192.0.2.1:6881, 192.0.2.2:6881])" },
+]
+
+[[bugs]]
+name = "the table offers the same candidates again while they are asked"
+file = "crates/bitmagnet-dht/src/ktable.rs"
+edits = [
+  { old = "            .filter(|handle| !leave_out(handle.addr()))\n", new = "            .filter(|handle| true || !leave_out(handle.addr()))\n" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::the_table_gives_others_for_those_that_are_asked", message = "left: [[1, 2, 3, 4], [3, 4]] right: [[3, 4], [3, 4]]" },
+  { program = "dht", test = "node_lanes::tests::nobody_is_asked_for_samples_twice_at_once", message = "right: (50, 0)" },
+]
+
+[[bugs]]
+name = "the table offers the same old nodes again while they are asked"
+file = "crates/bitmagnet-dht/src/ktable.rs"
+edits = [
+  { old = """
+                    .is_none_or(|responded| responded < cutoff)
+                    && !leave_out(handle.addr())
+""", new = """
+                    .is_none_or(|responded| responded < cutoff)
+                    && (true || leave_out(handle.addr()))
+""" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::the_table_gives_others_for_those_that_are_asked", message = "left: [[3, 4], [1, 2, 3, 4]] right: [[3, 4], [3, 4]]" },
+]

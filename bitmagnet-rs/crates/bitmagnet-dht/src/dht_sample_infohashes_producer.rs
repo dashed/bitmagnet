@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{DhtDiscoveredNodeSampleInfoHashesInput, KTable, KTableNodeHandle};
+use crate::one_each::NotQueued;
+use crate::{DhtDiscoveredNodeRouteInput, KTable, KTableNodeHandle};
 
 const QUERY_LIMIT: NonZeroUsize = NonZeroUsize::new(60).unwrap();
 const ROUND_DELAY: Duration = Duration::from_secs(1);
@@ -24,6 +25,7 @@ struct DhtSampleInfoHashesProducerStatsInner {
     table_queries: AtomicU64,
     selected: AtomicU64,
     queued: AtomicU64,
+    already_asked: AtomicU64,
     input_closed_dropped: AtomicU64,
     shutdown_dropped: AtomicU64,
 }
@@ -37,7 +39,7 @@ pub struct DhtSampleInfoHashesProducerStatsHandle {
 /// One non-transactional snapshot of monotonic sample producer counters.
 ///
 /// After normal exit, `selected` equals the saturating sum of `queued`,
-/// `input_closed_dropped`, and `shutdown_dropped`.
+/// `already_asked`, `input_closed_dropped`, and `shutdown_dropped`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtSampleInfoHashesProducerStats {
     /// Completed synchronous KTable candidate queries.
@@ -46,6 +48,9 @@ pub struct DhtSampleInfoHashesProducerStats {
     pub selected: u64,
     /// Retained handles committed to the shared sample route.
     pub queued: u64,
+    /// Selected occurrences that were left out, because the lane has their
+    /// address already.
+    pub already_asked: u64,
     /// Selected suffix occurrences abandoned because the route closed.
     pub input_closed_dropped: u64,
     /// Selected suffix occurrences abandoned because caller shutdown won.
@@ -62,6 +67,7 @@ impl DhtSampleInfoHashesProducerStatsHandle {
             table_queries: self.inner.table_queries.load(Ordering::Relaxed),
             selected: self.inner.selected.load(Ordering::Relaxed),
             queued: self.inner.queued.load(Ordering::Relaxed),
+            already_asked: self.inner.already_asked.load(Ordering::Relaxed),
             input_closed_dropped: self.inner.input_closed_dropped.load(Ordering::Relaxed),
             shutdown_dropped: self.inner.shutdown_dropped.load(Ordering::Relaxed),
         }
@@ -85,7 +91,7 @@ impl DhtSampleInfoHashesProducerStatsHandle {
 #[must_use = "the producer must be run to feed the shared sample route"]
 pub struct DhtSampleInfoHashesProducer {
     table: KTable,
-    input: DhtDiscoveredNodeSampleInfoHashesInput,
+    input: DhtDiscoveredNodeRouteInput,
     stats: DhtSampleInfoHashesProducerStatsHandle,
 }
 
@@ -93,7 +99,7 @@ impl DhtSampleInfoHashesProducer {
     /// Construct the fixed immediate, limit-sixty, one-second producer.
     pub fn new(
         table: KTable,
-        input: DhtDiscoveredNodeSampleInfoHashesInput,
+        input: DhtDiscoveredNodeRouteInput,
     ) -> (Self, DhtSampleInfoHashesProducerStatsHandle) {
         let stats = DhtSampleInfoHashesProducerStatsHandle::default();
         (
@@ -143,7 +149,12 @@ impl DhtSampleInfoHashesProducer {
                 () = &mut shutdown => return self.finish_shutdown(0),
                 () = self.input.closed() => return self.finish_input_closed(0),
                 handles = async {
-                    self.table.get_nodes_for_sample_infohashes(QUERY_LIMIT, &mut draw)
+                    let already_asked = self.input.already_asked();
+                    self.table.get_nodes_for_sample_infohashes(
+                        QUERY_LIMIT,
+                        already_asked,
+                        &mut draw,
+                    )
                 } => handles,
             };
             increment_saturating(&self.stats.inner.table_queries);
@@ -161,10 +172,13 @@ impl DhtSampleInfoHashesProducer {
                         self.input.send(handle).await
                     } => sent,
                 };
-                if sent.is_err() {
-                    return self.finish_input_closed(remaining);
+                match sent {
+                    Ok(()) => increment_saturating(&self.stats.inner.queued),
+                    Err(NotQueued::AlreadyThere) => {
+                        increment_saturating(&self.stats.inner.already_asked);
+                    }
+                    Err(NotQueued::Closed) => return self.finish_input_closed(remaining),
                 }
-                increment_saturating(&self.stats.inner.queued);
             }
 
             tokio::select! {
@@ -220,10 +234,9 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
+    use crate::node_lanes::{HeldNode, NodeToAsk};
     use crate::{
-        DhtDiscoveredNodeSampleInfoHashesInput, KTableNodeHandle, NodeId, RoutingNode,
-        RoutingPutResult,
+        DhtDiscoveredNodeRouteInput, KTableNodeHandle, NodeId, RoutingNode, RoutingPutResult,
     };
 
     struct PendingDelay {
@@ -260,12 +273,12 @@ mod tests {
         table.node_handle(node.id).unwrap()
     }
 
-    fn assert_retained(work: DhtDiscoveredNodeSampleInfoHashesWork, expected: &KTableNodeHandle) {
-        match work {
-            DhtDiscoveredNodeSampleInfoHashesWork::Retained(actual) => {
-                assert_eq!(&actual, expected);
+    fn assert_retained(work: HeldNode, expected: &KTableNodeHandle) {
+        match &*work {
+            NodeToAsk::Retained(actual) => {
+                assert_eq!(actual, expected);
             }
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(node) => {
+            NodeToAsk::Discovered(node) => {
                 panic!("sample producer projected a retained handle as {node:?}");
             }
         }
@@ -304,7 +317,7 @@ mod tests {
         assert_send_sync::<DhtSampleInfoHashesProducerStats>();
         assert_send_sync::<DhtSampleInfoHashesProducerExit>();
 
-        let (input, _receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, _receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, _stats) = DhtSampleInfoHashesProducer::new(KTable::new(NodeId::ZERO), input);
         assert_send(producer.run(pending()));
     }
@@ -329,6 +342,7 @@ mod tests {
                 table_queries: u64::MAX,
                 selected: u64::MAX,
                 queued: u64::MAX,
+                already_asked: 0,
                 input_closed_dropped: u64::MAX,
                 shutdown_dropped: u64::MAX,
             }
@@ -339,7 +353,7 @@ mod tests {
     async fn ready_shutdown_wins_preclosed_input_before_query() {
         let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 1001));
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
 
@@ -360,14 +374,14 @@ mod tests {
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats::default()
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
     }
 
     #[tokio::test]
     async fn preclosed_input_exits_before_query() {
         let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 1001));
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         receiver.close();
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
 
@@ -388,7 +402,7 @@ mod tests {
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats::default()
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
     }
 
     #[tokio::test]
@@ -397,7 +411,7 @@ mod tests {
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let attempted = Arc::new(Mutex::new(Vec::new()));
         let attempted_for_hook = Arc::clone(&attempted);
@@ -430,9 +444,9 @@ mod tests {
                 selected_dropped: 2
             }
         );
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[0]);
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[1]);
-        assert!(receiver.recv_work().await.is_none());
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[0]);
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[1]);
+        assert!(receiver.recv_held().await.is_none());
         assert_eq!(
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats {
@@ -452,7 +466,7 @@ mod tests {
         let handles = (1..=2)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run_with(
@@ -466,7 +480,7 @@ mod tests {
         tokio::pin!(run);
 
         poll_once_pending(run.as_mut()).await;
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[0]);
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[0]);
         shutdown_tx.send(()).unwrap();
         assert_eq!(
             run.await,
@@ -474,7 +488,7 @@ mod tests {
                 selected_dropped: 1
             }
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
         assert_eq!(
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats {
@@ -494,7 +508,7 @@ mod tests {
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let run = producer.run_with(pending(), |_| pending(), |_| 0, |_, _| {});
         tokio::pin!(run);
@@ -507,9 +521,9 @@ mod tests {
                 selected_dropped: 2
             }
         );
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[0]);
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[1]);
-        assert!(receiver.recv_work().await.is_none());
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[0]);
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[1]);
+        assert!(receiver.recv_held().await.is_none());
         assert_eq!(
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats {
@@ -530,7 +544,7 @@ mod tests {
         let second_node = node(2, 6002);
         let first = retained(&table, first_node);
         let old_second = retained(&table, second_node);
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table.clone(), input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run_with(
@@ -554,9 +568,9 @@ mod tests {
         assert_ne!(old_second, new_second);
         assert!(old_second.dropped());
 
-        assert_retained(receiver.recv_work().await.unwrap(), &first);
+        assert_retained(receiver.recv_held().await.unwrap(), &first);
         poll_once_pending(run.as_mut()).await;
-        assert_retained(receiver.recv_work().await.unwrap(), &old_second);
+        assert_retained(receiver.recv_held().await.unwrap(), &old_second);
         assert_eq!(old_second.routing_node(), second_node);
         assert_eq!(stats.snapshot().queued, 2);
 
@@ -567,7 +581,7 @@ mod tests {
                 selected_dropped: 0
             }
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
         assert_conservation(stats.snapshot());
     }
 
@@ -578,7 +592,7 @@ mod tests {
         for value in 1..=70 {
             retained(&table, node(value, 1000));
         }
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(100);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(100);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let mut run = Box::pin(producer.run(pending()));
         poll_once_pending(run.as_mut()).await;
@@ -586,9 +600,10 @@ mod tests {
         assert_eq!(stats.snapshot().queued, 60);
 
         let mut asked = Vec::new();
-        while let Some(DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle)) =
-            receiver.recv_work().await
-        {
+        while let Some(held) = receiver.recv_held().await {
+            let NodeToAsk::Retained(handle) = &*held else {
+                panic!("sample producer projected a retained handle");
+            };
             asked.push(handle.id());
         }
         assert_eq!(asked.len(), 60);
@@ -602,7 +617,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delayed_first_poll_starts_immediate_query_then_fresh_exact_delay() {
         let table = KTable::new(NodeId::ZERO);
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let run = producer.run(async move {
@@ -628,13 +643,13 @@ mod tests {
                 selected_dropped: 0
             }
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
     }
 
     #[tokio::test]
     async fn empty_round_delay_is_shutdown_cancellation_aware() {
         let table = KTable::new(NodeId::ZERO);
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let polls = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -669,14 +684,14 @@ mod tests {
             }
         );
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
         assert_conservation(stats.snapshot());
     }
 
     #[tokio::test]
     async fn empty_round_delay_is_input_close_cancellation_aware() {
         let table = KTable::new(NodeId::ZERO);
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let polls = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -708,7 +723,7 @@ mod tests {
             }
         );
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
         assert_conservation(stats.snapshot());
     }
 
@@ -716,7 +731,7 @@ mod tests {
     async fn constructing_without_running_spawns_nothing_and_releases_eof() {
         let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 6001));
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
 
         drop(producer);
@@ -724,7 +739,7 @@ mod tests {
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats::default()
         );
-        assert!(receiver.recv_work().await.is_none());
+        assert!(receiver.recv_held().await.is_none());
     }
 
     #[tokio::test]
@@ -733,15 +748,15 @@ mod tests {
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
-        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
+        let (input, mut receiver) = DhtDiscoveredNodeRouteInput::test_channel(2);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let mut run = Box::pin(producer.run_with(pending(), |_| pending(), |_| 0, |_, _| {}));
 
         poll_once_pending(run.as_mut()).await;
         drop(run);
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[0]);
-        assert_retained(receiver.recv_work().await.unwrap(), &handles[1]);
-        assert!(receiver.recv_work().await.is_none());
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[0]);
+        assert_retained(receiver.recv_held().await.unwrap(), &handles[1]);
+        assert!(receiver.recv_held().await.is_none());
         assert_eq!(
             stats.snapshot(),
             DhtSampleInfoHashesProducerStats {
