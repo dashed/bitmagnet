@@ -1,19 +1,13 @@
 //! Which jobs of `process_torrent` a worker claims.
 //!
 //! [`ProcessTorrentAdmission::of`] decides it from the worker's settings, and
-//! [`ProcessTorrentAdmission::claim`] has the statement for it, together with the
-//! value that this statement needs. Neither has I/O. What a statement takes is said
-//! beside it, in `process_torrent_pg.rs`.
+//! [`ProcessTorrentAdmission::claim`] picks the claim kind and optional priority
+//! bound. Neither has I/O. The SQL statements themselves live in `claim.rs`.
 
 #[cfg(kani)]
 mod proofs;
 
 use bitmagnet_job_plan::Consumer;
-
-use crate::process_torrent_pg::{
-    ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
-    ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
-};
 
 /// The settings of a worker that say which jobs it can and may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,13 +47,22 @@ pub enum ProcessTorrentAdmission {
     Sole,
 }
 
-/// The statement of a claim. `$1` is the list of the jobs that it skips.
+/// Which of `claim.rs`'s `process_torrent` statements a claim runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimKind {
+    FlagsOff,
+    FlagsOffOrOn,
+    Organic,
+    Sole,
+}
+
+/// The statement kind of a claim. `$1` is the list of the jobs that it skips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaimSql {
     /// It takes jobs of any priority.
-    OfAnyPriority(&'static str),
+    OfAnyPriority(ClaimKind),
     /// It takes jobs up to this priority, its `$2`.
-    UpTo(&'static str, i32),
+    UpTo(ClaimKind, i32),
 }
 
 impl ProcessTorrentAdmission {
@@ -95,14 +98,10 @@ impl ProcessTorrentAdmission {
 
     pub(crate) const fn claim(self) -> ClaimSql {
         match self {
-            Self::FlagsOff => ClaimSql::OfAnyPriority(ADMITTED_PROCESS_TORRENT_CLAIM_SQL),
-            Self::FlagsOffOrOn => {
-                ClaimSql::OfAnyPriority(ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL)
-            }
-            Self::Organic { max_priority } => {
-                ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, max_priority)
-            }
-            Self::Sole => ClaimSql::OfAnyPriority(SOLE_PROCESS_TORRENT_CLAIM_SQL),
+            Self::FlagsOff => ClaimSql::OfAnyPriority(ClaimKind::FlagsOff),
+            Self::FlagsOffOrOn => ClaimSql::OfAnyPriority(ClaimKind::FlagsOffOrOn),
+            Self::Organic { max_priority } => ClaimSql::UpTo(ClaimKind::Organic, max_priority),
+            Self::Sole => ClaimSql::OfAnyPriority(ClaimKind::Sole),
         }
     }
 }
@@ -118,28 +117,19 @@ mod tests {
         for (admission, claim) in [
             (
                 Admission::FlagsOff,
-                ClaimSql::OfAnyPriority(ADMITTED_PROCESS_TORRENT_CLAIM_SQL),
+                ClaimSql::OfAnyPriority(ClaimKind::FlagsOff),
             ),
             (
                 Admission::FlagsOffOrOn,
-                ClaimSql::OfAnyPriority(ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL),
+                ClaimSql::OfAnyPriority(ClaimKind::FlagsOffOrOn),
             ),
             (
                 Admission::Organic { max_priority: 4 },
-                ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, 4),
+                ClaimSql::UpTo(ClaimKind::Organic, 4),
             ),
-            (
-                Admission::Sole,
-                ClaimSql::OfAnyPriority(SOLE_PROCESS_TORRENT_CLAIM_SQL),
-            ),
+            (Admission::Sole, ClaimSql::OfAnyPriority(ClaimKind::Sole)),
         ] {
             assert_eq!(admission.claim(), claim, "{admission:?}");
-            let (sql, is_bound) = match claim {
-                ClaimSql::OfAnyPriority(sql) => (sql, false),
-                ClaimSql::UpTo(sql, _) => (sql, true),
-            };
-            assert_eq!(sql.contains("$2"), is_bound, "{admission:?}");
-            assert_eq!(sql.contains("priority <= $2"), is_bound, "{admission:?}");
         }
     }
 }

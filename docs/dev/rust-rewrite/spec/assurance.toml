@@ -1604,17 +1604,19 @@ needs = ["[#58](https://github.com/dashed/bitmagnet/issues/58)"]
 
 [[guarantee]]
 id = "queue-one-owner"
+rules = ["queue-one-owner"]
 part = "Queue"
 promise = "Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs"]
 spec = ["docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/queue_standby.spock", "docs/dev/rust-rewrite/spec/expired_jobs.spock"]
 programs = ["bitmagnet-processor"]
-levels = [1, 2, 3]
+levels = [1, 2, 3, 4]
 evidence = ["model both_workers::*", "model queue_ownership::*", "model queue_standby::*", "model expired_jobs::*", "driver both_workers::*", "driver queue_standby::*", "driver expired_jobs::*"]
+by_construction = "Every claim statement on `queue_jobs` is built by `claim_select_sql!` in `claim.rs`, and only `claim.rs` may read `ClaimSql` or run `UPDATE queue_jobs`. `Claimed` owns the open transaction inside a private `Held` whose only exit `Held::end` consumes it by value, and `Claimed::work` consumes `Claimed` by value, so a job cannot be settled or worked twice or settled without claiming (watched by `planted/queue-one-owner.toml`). A handler runs only with a `Started` proof from `Note::commit`."
 bounds = "Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines."
-missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried."
-change = "All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own."
-technique = "One statement with the admission as its parameter. `Held` is used up by the settle."
+missing = "A job whose process dies is not counted as tried."
+change = "Done: all five claim statements share `claim_select_sql!` in `claim.rs`, and `Held`/`Claimed` refuse a second settle at compile time."
+technique = "One claim macro in `claim.rs`, `ClaimSql` gated to `claim.rs`, and linear `Held`/`Claimed` consumed by settlement."
 accept = "`SKIP LOCKED` on jobs is left in one file, and a second settle does not compile."
 priority = "P1"
 target = 4
@@ -1625,7 +1627,6 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 # A purge takes no job to run it. It deletes those that nobody has.
 '(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b' = [
   "bitmagnet-queue/src/claim.rs",
-  "bitmagnet-queue/src/process_torrent_pg.rs",
   "bitmagnet-queue/src/purge.rs",
 ]
 'UPDATE (public\.)?queue_jobs' = ["bitmagnet-queue/src/claim.rs"]
