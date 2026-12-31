@@ -130,7 +130,6 @@ jobs:
       KANI_SHA256: 1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/protoc
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
