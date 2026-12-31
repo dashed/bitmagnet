@@ -69,14 +69,14 @@ AT_ITS_LIMIT = "The job has exceeded the maximum execution time"
 # The jobs that ask changed.py, and so can have such a notice.
 DECIDERS = {"which checks have to run", "which images have changed", "which languages to analyze",
             "which proofs have to run"}
-# The job of a workflow that only publishes what the others have checked. It says nothing about the code, so on the
-# main line nothing has to wait for it, or depends on whether it works. For that all others have to be there and have
-# passed. GitHub doesn't show a job before those have ended that it waits for, so COUNTS has the others. A check that
-# somebody renames into one that publishes is missing there.
+# The jobs of a workflow that only publish what the others have checked. They say nothing about the code, so on the
+# main line nothing has to wait for them, or depends on whether they work. For that all others have to be there and
+# have passed. GitHub doesn't show a job before those have ended that it waits for, so COUNTS has the others. A check
+# that somebody renames into one that publishes is missing there.
 PUBLISHES = {
-    "ghcr.yml": "Publish Docker multi-arch manifest",
-    "rust.yml": "publish digest-authoritative GraphQL API image",
-    "schema-migrator.yml": "publish digest-authoritative schema migrator image",
+    "ghcr.yml": {"Publish Docker multi-arch manifest"},
+    "rust.yml": {"publish digest-authoritative *"},
+    "schema-migrator.yml": {"publish digest-authoritative schema migrator image"},
 }
 COUNTS = {
     "ghcr.yml": {
@@ -116,9 +116,9 @@ COUNTS = {
         "up, down and interrupted on PostgreSQL",
     },
 }
-# Jobs that don't belong to these events.
+# Jobs that don't belong to these events. Matrix publish jobs are skipped before expansion, without ` (*)`.
 ELSEWHERE = {
-    **{job: {"pull_request"} for job in PUBLISHES.values()},
+    **{job.removesuffix(" (*)"): {"pull_request"} for jobs in PUBLISHES.values() for job in jobs},
     "Build distribution binaries": {"pull_request", "push"},  # only for a tag
 }
 # `cargo test` leaves the ignored tests out and passes. So each test job of rust.yml uploads which tests it has run, as
@@ -283,17 +283,21 @@ def judge_end(name, it, good=("success",)):
 
 def spare(name, event):
     """The jobs of a workflow that nothing has to wait for."""
-    return ({PUBLISHES[name]} if event == "push" and name in PUBLISHES else set()) | (
-        {COMPARED} if name == LISTS else set())
+    publish = ({pattern for job in PUBLISHES[name] for pattern in (job, job.removesuffix(" (*)"))}
+               if event == "push" and name in PUBLISHES else set())
+    return publish | ({COMPARED} if name == LISTS else set())
 
 
 def without(jobs, name, event, run, checks):
     """The run without these jobs, if all others are there and have ended. Otherwise the run as it is."""
-    others = [check for check in checks if check["name"] not in jobs]
+    def spared(check_name):
+        return any(fnmatchcase(check_name, job) for job in jobs)
+
+    others = [check for check in checks if not spared(check["name"])]
     called = Counter(check["name"] for check in checks)
     unknown = [check for check in others if not any(fnmatchcase(check["name"], job) for job in COUNTS[name])
                and not may_skip(check, event)]
-    if (any(called[job] > 1 for job in jobs) or unknown
+    if (any(count > 1 for check_name, count in called.items() if spared(check_name)) or unknown
             or not all(any(fnmatchcase(check["name"], job) for check in others) for job in COUNTS[name])
             or any(check["status"] != "completed" for check in others)):
         return run, checks
@@ -302,7 +306,8 @@ def without(jobs, name, event, run, checks):
 
 def may_skip(check, event):
     """Whether this job only does something for another event."""
-    return check["conclusion"] == "skipped" and event in ELSEWHERE.get(check["name"], ())
+    return check["conclusion"] == "skipped" and any(
+        event in events for pattern, events in ELSEWHERE.items() if fnmatchcase(check["name"], pattern))
 
 
 def judge_run(name, event, run, checks, record, verified):

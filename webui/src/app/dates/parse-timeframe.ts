@@ -175,14 +175,12 @@ function parseSpecialTimeFrame(expression: string): TimeFrame {
       startDate.setHours(0, 0, 0, 0);
 
       // End of month
-      endDate.setMonth(endDate.getMonth() + 1);
-      endDate.setDate(0);
+      endDate.setMonth(endDate.getMonth() + 1, 0);
       break;
 
     case "last month":
       // Start of previous month
-      startDate.setMonth(startDate.getMonth() - 1);
-      startDate.setDate(1);
+      startDate.setMonth(startDate.getMonth() - 1, 1);
       startDate.setHours(0, 0, 0, 0);
 
       // End of previous month
