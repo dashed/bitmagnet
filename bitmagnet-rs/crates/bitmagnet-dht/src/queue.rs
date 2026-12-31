@@ -127,31 +127,53 @@ ways_back! {
     Scrape => Maintenance,
 }
 
-const _: () = {
+/// Whether every position in `Position::ALL` has a distinct rank.
+const fn distinct_ranks() -> bool {
     let mut i = 0;
     while i < Position::ALL.len() {
         let mut j = 0;
         while j < i {
-            assert!(
-                Position::ALL[j].rank() != Position::ALL[i].rank(),
-                "two positions have the same rank"
-            );
+            if Position::ALL[j].rank() == Position::ALL[i].rank() {
+                return false;
+            }
             j += 1;
         }
         i += 1;
     }
+    true
+}
+
+/// Whether every edge in `queues` strictly increases [`Position::rank`].
+const fn all_forward(queues: &[(Position, Position)]) -> bool {
     let mut i = 0;
-    while i < QUEUES.len() {
-        let (from, to) = QUEUES[i];
-        assert!(from.rank() < to.rank(), "a queue does not lead forward");
+    while i < queues.len() {
+        let (from, to) = queues[i];
+        if from.rank() >= to.rank() {
+            return false;
+        }
         i += 1;
     }
+    true
+}
+
+/// Whether every edge in `ways_back` strictly decreases [`Position::rank`] and
+/// returns to [`Position::Maintenance`].
+const fn all_ways_back(ways_back: &[(Position, Position)]) -> bool {
     let mut i = 0;
-    while i < WAYS_BACK.len() {
-        let (from, to) = WAYS_BACK[i];
-        assert!(from.rank() > to.rank(), "a way back leads forward");
+    while i < ways_back.len() {
+        let (from, to) = ways_back[i];
+        if from.rank() <= to.rank() || to.rank() != Position::Maintenance.rank() {
+            return false;
+        }
         i += 1;
     }
+    true
+}
+
+const _: () = {
+    assert!(distinct_ranks(), "two positions have the same rank");
+    assert!(all_forward(QUEUES), "a queue does not lead forward");
+    assert!(all_ways_back(WAYS_BACK), "a way back leads forward");
 };
 
 /// Makes the queue in front of the stage `To`.
@@ -365,6 +387,16 @@ pub enum WentBack {
     Closed,
 }
 
+/// Maps the result of delivering a node into a reserved maintenance slot (or
+/// failing to reserve because maintenance is closed) to [`WentBack`].
+fn classify_way_back_delivery(delivery: Result<DhtDiscoveryOffer, ()>) -> WentBack {
+    match delivery {
+        Ok(DhtDiscoveryOffer::Queued) => WentBack::Queued,
+        Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(()) => WentBack::Closed,
+        Ok(DhtDiscoveryOffer::FullDropped) => unreachable!("there was room for the node"),
+    }
+}
+
 impl<From: GivesNodesBack> WayBack<From> {
     #[must_use]
     pub const fn new(sender: DhtDiscoverySender) -> Self {
@@ -384,11 +416,161 @@ impl<From: GivesNodesBack> WayBack<From> {
             () = time_is_up => return WentBack::TooLate,
             room = self.sender.reserve() => room,
         };
-        match room.map(|room| room.deliver(node)) {
-            Ok(DhtDiscoveryOffer::Queued) => WentBack::Queued,
-            Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(_) => WentBack::Closed,
-            Ok(DhtDiscoveryOffer::FullDropped) => unreachable!("there was room for the node"),
+        classify_way_back_delivery(room.map(|room| room.deliver(node)).map_err(|_| ()))
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_position() -> Position {
+        let idx: usize = kani::any();
+        kani::assume(idx < Position::ALL.len());
+        Position::ALL[idx]
+    }
+
+    /// For any arbitrary edge table that passes `all_forward`, every nonempty
+    /// walk strictly increases rank and therefore can never return to its start.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn forward_graph_check_rules_out_every_cycle() {
+        let edges = [
+            (any_position(), any_position()),
+            (any_position(), any_position()),
+            (any_position(), any_position()),
+            (any_position(), any_position()),
+        ];
+        let valid = all_forward(&edges);
+
+        let steps: usize = kani::any();
+        kani::assume(steps >= 1 && steps <= 7);
+
+        let start = any_position();
+        let mut at = start;
+        let mut walk_exists = true;
+        for _ in 0..steps {
+            let pick: usize = kani::any();
+            kani::assume(pick < edges.len());
+            let (from, to) = edges[pick];
+            if from != at {
+                walk_exists = false;
+                break;
+            }
+            at = to;
         }
+
+        if valid && walk_exists {
+            assert!(
+                at.rank() > start.rank(),
+                "a valid forward walk must strictly raise rank"
+            );
+            assert!(at != start, "a valid forward walk cannot form a cycle");
+        }
+
+        kani::cover!(valid && walk_exists && steps == 1);
+        kani::cover!(valid && walk_exists && steps >= 3);
+        kani::cover!(!valid && walk_exists && at == start);
+    }
+
+    /// The compiled `QUEUES` and `WAYS_BACK` tables pass `distinct_ranks`,
+    /// `all_forward`, and `all_ways_back`; every closed walk over declared edges
+    /// must take at least one `WAYS_BACK` edge; and every position reaches
+    /// `PersistSource` along `QUEUES` in bounded steps.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn declared_queues_are_acyclic_and_every_cycle_uses_a_way_back() {
+        assert!(
+            distinct_ranks(),
+            "all declared positions have distinct ranks"
+        );
+        assert!(
+            all_forward(QUEUES),
+            "all declared forward queues raise rank"
+        );
+        assert!(
+            all_ways_back(WAYS_BACK),
+            "all declared ways back lower rank to maintenance"
+        );
+
+        // 1. Every declared position reaches PersistSource along forward QUEUES.
+        let origin = any_position();
+        let mut cur = origin;
+        let mut hops = 0usize;
+        while cur != Position::PersistSource {
+            let mut next = None;
+            let mut i = 0;
+            while i < QUEUES.len() {
+                if QUEUES[i].0 == cur {
+                    next = Some(QUEUES[i].1);
+                    break;
+                }
+                i += 1;
+            }
+            let to = next.expect("every non-final position must have an outgoing forward queue");
+            assert!(to.rank() > cur.rank(), "forward step must raise rank");
+            cur = to;
+            hops += 1;
+            assert!(
+                hops < Position::ALL.len(),
+                "forward path must reach PersistSource in fewer steps than positions"
+            );
+        }
+
+        // 2. Any nonempty closed walk in QUEUES ∪ WAYS_BACK must include a WAYS_BACK edge.
+        let steps: usize = kani::any();
+        kani::assume(steps >= 1 && steps <= 7);
+        let start = any_position();
+        let mut at = start;
+        let mut valid_walk = true;
+        let mut used_way_back = false;
+        let total_edges = QUEUES.len() + WAYS_BACK.len();
+        for _ in 0..steps {
+            let pick: usize = kani::any();
+            kani::assume(pick < total_edges);
+            let (from, to, is_back) = if pick < QUEUES.len() {
+                (QUEUES[pick].0, QUEUES[pick].1, false)
+            } else {
+                let b = pick - QUEUES.len();
+                (WAYS_BACK[b].0, WAYS_BACK[b].1, true)
+            };
+            if from != at {
+                valid_walk = false;
+                break;
+            }
+            at = to;
+            used_way_back |= is_back;
+        }
+        if valid_walk && at == start {
+            assert!(
+                used_way_back,
+                "every cycle in declared crawler edges must pass through a timed way back"
+            );
+        }
+
+        kani::cover!(valid_walk && at == start && used_way_back);
+        kani::cover!(valid_walk && !used_way_back && at == Position::PersistSource);
+        kani::cover!(origin == Position::Maintenance && hops >= 4);
+    }
+
+    /// Every reachable outcome of delivering to a reserved way-back slot maps to
+    /// the exact `WentBack` verdict (`Queued` or `Closed`).
+    #[kani::proof]
+    fn way_back_delivery_maps_every_reachable_outcome() {
+        let kind: u8 = kani::any();
+        kani::assume(kind < 3);
+        let delivery = match kind {
+            0 => Ok(DhtDiscoveryOffer::Queued),
+            1 => Ok(DhtDiscoveryOffer::ReceiverClosed),
+            _ => Err(()),
+        };
+        let verdict = classify_way_back_delivery(delivery);
+        match kind {
+            0 => assert_eq!(verdict, WentBack::Queued, "queued delivery returns Queued"),
+            _ => assert_eq!(verdict, WentBack::Closed, "closed channel returns Closed"),
+        }
+        kani::cover!(verdict == WentBack::Queued);
+        kani::cover!(verdict == WentBack::Closed);
     }
 }
 

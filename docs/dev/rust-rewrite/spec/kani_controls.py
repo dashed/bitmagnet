@@ -36,6 +36,7 @@ RESPONDER = "bitmagnet-dht", "src/dht_responder.rs", "dht_responder::proofs"
 DISPATCH = "bitmagnet-dht", "src/dht_dispatch.rs", "dht_dispatch::proofs"
 REPLY = "bitmagnet-dht", "src/reply.rs", "reply::proofs"
 OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
+QUEUE = "bitmagnet-dht", "src/queue.rs", "queue::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
@@ -67,6 +68,7 @@ PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
 RACER = "bitmagnet-db", "src/racer.rs", "racer::proofs"
 ROUTE = "bitmagnet-service", "src/route.rs", "route::proofs"
+BEST = "bitmagnet-search", "src/best.rs", "best::proofs"
 FOLLOW = "bitmagnet-search", "src/follow.rs", "follow::proofs"
 WRITER = "bitmagnet-search", "src/writer.rs", "writer::proofs"
 
@@ -1196,6 +1198,55 @@ CONTROLS = {
          "fallback reason is preserved",
          ("source: Source::Other { fallback },",
           "source: Source::Other { fallback: None },")),
+    ],
+    QUEUE: [
+        ("all_forward allows equal-rank self loops",
+         "forward_graph_check_rules_out_every_cycle",
+         "a valid forward walk must strictly raise rank",
+         ("if from.rank() >= to.rank() {",
+          "if from.rank() > to.rank() {")),
+        ("all_forward skips checking the last declared edge",
+         "forward_graph_check_rules_out_every_cycle",
+         "a valid forward walk must strictly raise rank",
+         ("    while i < queues.len() {\n        let (from, to) = queues[i];",
+          "    while i + 1 < queues.len() {\n        let (from, to) = queues[i];")),
+        ("a closed maintenance channel is reported as queued",
+         "way_back_delivery_maps_every_reachable_outcome",
+         "closed channel returns Closed",
+         ("Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(()) => WentBack::Closed,",
+          "Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(()) => WentBack::Queued,")),
+        ("a queued way-back delivery is reported as too late",
+         "way_back_delivery_maps_every_reachable_outcome",
+         "queued delivery returns Queued",
+         ("Ok(DhtDiscoveryOffer::Queued) => WentBack::Queued,",
+          "Ok(DhtDiscoveryOffer::Queued) => WentBack::TooLate,")),
+    ],
+    BEST: [
+        ("a limit is applied before IDs are compared",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("    (kept, Some(cutoff))\n}",
+          "    (kept.min(limit), Some(cutoff))\n}")),
+        ("ties at the cutoff rank are dropped",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("if rank_of(&items[idx]) >= cutoff {",
+          "if rank_of(&items[idx]) > cutoff {")),
+        ("ascending order keeps larger values first",
+         "turn_orders_descending_and_ascending_and_is_its_own_inverse",
+         "ascending order puts smaller values first",
+         ("Order::Asc => !value,",
+          "Order::Asc => value,")),
+        ("only the page itself is kept in doubt without ties",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "before must count strictly better documents",
+         ("    let before = items.partition_point(|it| rank_of(it) > first);\n    let end = items.partition_point(|it| rank_of(it) >= last);",
+          "    let before = page.start;\n    let end = items.len().min(page.end);")),
+        ("in_doubt_window drops ties at the end of the page",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "end must include every document tied with page end",
+         ("let end = items.partition_point(|it| rank_of(it) >= last);",
+          "let end = items.partition_point(|it| rank_of(it) > last);")),
     ],
     RESPONDER: [
         ("unknown method is checked before missing arguments",

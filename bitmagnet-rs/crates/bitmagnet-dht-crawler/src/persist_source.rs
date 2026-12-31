@@ -1,6 +1,5 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +11,7 @@ use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Problem, Write
 use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Handoff,
-    Held, Rest, Stage,
+    Held, Rest, Stage, StageStop,
 };
 
 /// Go production's maximum number of raw scrape observations in one batch.
@@ -286,10 +285,7 @@ impl DhtPersistSourceWorker {
     }
 
     /// Run until input EOF or caller shutdown.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtPersistSourceWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, shutdown: StageStop) -> DhtPersistSourceWorkerExit {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
             writes: Arc::clone(&self.stats.writes),
@@ -630,7 +626,7 @@ mod tests {
         let (input, receiver) = dht_persist_source_channel();
         let writer = ScriptWriter::new([]);
         let (worker, stats) = DhtPersistSourceWorker::new(receiver, writer);
-        assert_future_send(worker.run(pending()));
+        assert_future_send(worker.run(crate::stage::test_stage_stop(pending())));
         assert_eq!(stats.snapshot(), DhtPersistSourceWorkerStats::default());
         drop(input);
     }
@@ -662,7 +658,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(
@@ -718,7 +714,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(
@@ -750,7 +746,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(writer.calls().len(), 2);
@@ -768,7 +764,7 @@ mod tests {
         let writer = ScriptWriter::new([Step::Ok, Step::Ok]);
         let (input, receiver) = dht_persist_source_channel();
         let (worker, stats) = DhtPersistSourceWorker::new(receiver, writer.clone());
-        let task = tokio::spawn(worker.run(pending()));
+        let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
         send_all(&input, (0..1_001).map(request)).await;
         drop(input);
 
@@ -801,7 +797,7 @@ mod tests {
         timer_config.batch_interval = Duration::from_secs(60);
         let (worker, stats) =
             DhtPersistSourceWorker::with_config(receiver, writer.clone(), timer_config);
-        let task = tokio::spawn(worker.run(pending()));
+        let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
 
         input.send(request(1)).await.unwrap();
         yield_until(|| stats.snapshot().dequeued == 1).await;
@@ -834,7 +830,9 @@ mod tests {
             DhtPersistSourceWorker::with_config(empty_receiver, empty_writer.clone(), config(3));
         drop(empty_input);
         assert_eq!(
-            empty_worker.run(pending()).await,
+            empty_worker
+                .run(crate::stage::test_stage_stop(pending()))
+                .await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert!(empty_writer.calls().is_empty());
@@ -850,7 +848,7 @@ mod tests {
         send_all(&input, [request(3), request(4)]).await;
         drop(input);
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(writer.calls().len(), 1);
@@ -868,7 +866,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(writer.calls()[0][0].info_hash, id(10));
@@ -901,7 +899,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         assert_eq!(writer.calls()[0][0].info_hash, id(12));
@@ -934,7 +932,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         let calls: Vec<Vec<_>> = writer
@@ -968,7 +966,7 @@ mod tests {
             DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(3));
         send_all(&input, (1..=3).map(request)).await;
         drop(input);
-        worker.run(pending()).await;
+        worker.run(crate::stage::test_stage_stop(pending())).await;
 
         let snapshot = stats.snapshot();
         assert_eq!(
@@ -1005,7 +1003,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         let calls: Vec<Vec<_>> = (writer.calls().iter())
@@ -1114,18 +1112,23 @@ mod tests {
                 send_all(&input, requests.iter().cloned()).await;
                 drop(input);
 
-                let stop = async {
+                let stop_stats = stats.clone();
+                let stop_started = Arc::clone(&started);
+                let stop = async move {
                     match last {
                         Last::Between => {
-                            yield_until(|| stats.snapshot().not_saving_for.is_some()).await
+                            yield_until(|| stop_stats.snapshot().not_saving_for.is_some()).await
                         }
-                        Last::Writing => started.notified().await,
+                        Last::Writing => stop_started.notified().await,
                         _ => pending().await,
                     }
                 };
-                let exit = tokio::time::timeout(Duration::from_secs(30), worker.run(stop))
-                    .await
-                    .expect("the last pair neither finished nor stopped");
+                let exit = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    worker.run(crate::stage::test_stage_stop(stop)),
+                )
+                .await
+                .expect("the last pair neither finished nor stopped");
                 assert_eq!(
                     writer.calls(),
                     calls,
@@ -1158,7 +1161,7 @@ mod tests {
             DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(3));
 
         assert_eq!(
-            worker.run(ready(())).await,
+            worker.run(crate::stage::test_stage_stop(ready(()))).await,
             DhtPersistSourceWorkerExit::Shutdown {
                 queued_dropped: 2,
                 batch_dropped: 0,
@@ -1188,9 +1191,9 @@ mod tests {
 
         assert_eq!(
             worker
-                .run(PendingThenReady {
+                .run(crate::stage::test_stage_stop(PendingThenReady {
                     polls: Arc::clone(&polls),
-                })
+                }))
                 .await,
             DhtPersistSourceWorkerExit::Shutdown {
                 queued_dropped: 2,
@@ -1230,7 +1233,7 @@ mod tests {
         );
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtPersistSourceWorkerExit::InputClosed
         );
         let calls = writer.calls();
@@ -1264,9 +1267,9 @@ mod tests {
         let (worker, stats) =
             DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(5));
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(worker.run(async move {
+        let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_receiver.await;
-        }));
+        })));
         input.send(request(30)).await.unwrap();
         yield_until(|| stats.snapshot().dequeued == 1).await;
         send_all(&input, [request(31), request(32), request(33)]).await;
@@ -1299,9 +1302,9 @@ mod tests {
         let (worker, stats) =
             DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(2));
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(worker.run(async move {
+        let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_receiver.await;
-        }));
+        })));
         let first = request(40);
         let mut duplicate = request(40);
         duplicate.seeders_bloom = bloom(0xff);
@@ -1394,18 +1397,23 @@ mod tests {
             send_all(&input, requests.iter().cloned()).await;
             drop(input);
 
-            let stop = async {
+            let stop_stats = stats.clone();
+            let stop_started = Arc::clone(&started);
+            let stop = async move {
                 match at {
                     Stop::Waiting => {
-                        yield_until(|| stats.snapshot().not_saving_for.is_some()).await
+                        yield_until(|| stop_stats.snapshot().not_saving_for.is_some()).await
                     }
-                    Stop::Writing => started.notified().await,
+                    Stop::Writing => stop_started.notified().await,
                     Stop::Never => pending().await,
                 }
             };
-            let exit = tokio::time::timeout(Duration::from_secs(30), worker.run(stop))
-                .await
-                .expect("the split neither finished nor stopped");
+            let exit = tokio::time::timeout(
+                Duration::from_secs(30),
+                worker.run(crate::stage::test_stage_stop(stop)),
+            )
+            .await
+            .expect("the split neither finished nor stopped");
             assert_eq!(writer.calls(), calls, "parts at {at:?}");
             let wanted = match at {
                 Stop::Never => DhtPersistSourceWorkerExit::InputClosed,
@@ -1435,9 +1443,9 @@ mod tests {
 
         assert_eq!(
             worker
-                .run(async move {
+                .run(crate::stage::test_stage_stop(async move {
                     let _ = shutdown_receiver.await;
-                })
+                }))
                 .await,
             DhtPersistSourceWorkerExit::Shutdown {
                 queued_dropped: 0,

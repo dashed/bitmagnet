@@ -1,0 +1,8 @@
+% Only the crawler's pipeline supervisor creates the stop that a stage takes.
+%
+% Every stage runs through stage.rs and takes a StageStop, never an arbitrary future.
+% The supervisor mints those stops from its single stop clock; test_stage_stop is for
+% isolated stage tests and forbidden in every production file.
+door("bitmagnet_dht_crawler::stage::SupervisorStop", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
+door("bitmagnet_dht_crawler::stage::test_stage_stop", "nobody").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
