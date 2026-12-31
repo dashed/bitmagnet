@@ -200,16 +200,13 @@ impl Harness {
     }
 
     fn assert_invariants(&self, producer_except: Option<(usize, &[usize])>) -> Result<(), Refusal> {
-        for lane in 0..LANES.len() {
+        for (lane, &lane_name) in LANE_NAMES.iter().enumerate() {
             let permits = self.permits_in_lane(lane);
             let occupied = self.occupied_in_lane(lane);
             if permits != occupied {
                 return Err(Refusal::new(
                     "permit-occupancy bijection broken",
-                    format!(
-                        "lane {}: permits={permits:?}, occupied={occupied:?}",
-                        LANE_NAMES[lane]
-                    ),
+                    format!("lane {lane_name}: permits={permits:?}, occupied={occupied:?}"),
                 ));
             }
             for (addr_idx, addr_name) in ADDR_NAMES.iter().enumerate() {
@@ -226,10 +223,7 @@ impl Harness {
                 if q + a + w > 1 {
                     return Err(Refusal::new(
                         "per-lane address mutual exclusion broken",
-                        format!(
-                            "lane {} addr {addr_name}: q={q}, a={a}, w={w}",
-                            LANE_NAMES[lane]
-                        ),
+                        format!("lane {lane_name} addr {addr_name}: q={q}, a={a}, w={w}"),
                     ));
                 }
             }
@@ -237,13 +231,13 @@ impl Harness {
                 if !self.queued[lane].is_empty() {
                     return Err(Refusal::new(
                         "stopped lane still has queued items",
-                        format!("lane {}: {:?}", LANE_NAMES[lane], self.queued[lane]),
+                        format!("lane {lane_name}: {:?}", self.queued[lane]),
                     ));
                 }
                 if self.waiting.iter().any(|w| w.lanes.contains(&lane)) {
                     return Err(Refusal::new(
                         "stopped lane still has waiting offers",
-                        format!("lane {}", LANE_NAMES[lane]),
+                        format!("lane {lane_name}"),
                     ));
                 }
                 let asking_set: Vec<usize> = {
@@ -253,10 +247,7 @@ impl Harness {
                 if permits != asking_set {
                     return Err(Refusal::new(
                         "stopped lane kept non-asking permits",
-                        format!(
-                            "lane {}: permits={permits:?}, asking={asking_set:?}",
-                            LANE_NAMES[lane]
-                        ),
+                        format!("lane {lane_name}: permits={permits:?}, asking={asking_set:?}"),
                     ));
                 }
             }
@@ -283,8 +274,8 @@ impl Harness {
         let mut queued = serde_json::Map::new();
         let mut asking = serde_json::Map::new();
         let mut stopped = serde_json::Map::new();
-        for lane in 0..LANES.len() {
-            let name = LANE_NAMES[lane].to_owned();
+        for (lane, &lane_name) in LANE_NAMES.iter().enumerate() {
+            let name = lane_name.to_owned();
             permits.insert(
                 name.clone(),
                 json!(self
