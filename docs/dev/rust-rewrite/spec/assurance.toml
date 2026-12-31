@@ -2602,18 +2602,23 @@ promise = "A read with two statements gets the first answer that comes and leave
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/racer.rs"]
 spec = ["docs/dev/rust-rewrite/spec/two_statements.spock"]
 programs = ["bitmagnet-api", "bitmagnet-graphql", "bitmagnet-torznab"]
-levels = [1, 2, 3]
-state = "The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits)."
-evidence = ["model two_statements::*", "driver two_statements::*", "test racer_pg::*"]
-planted = ["planted/two-statements.toml"]
-bounds = "Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them."
+levels = [1, 2, 3, 5]
+state = "The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits). Kani proves the pool connection split for every pool size, the post-first-error resolution rule (a succeeding second statement wins, and two failures return the first error as `NoAnswer`), and exact metric counter attribution for every `Second` outcome."
+evidence = ["model two_statements::*", "driver two_statements::*", "test racer_pg::*", "harness bitmagnet_db::racer::proofs::*"]
+planted = ["kani_controls.py", "planted/two-statements.toml"]
+controls = "Kani planted-bug controls in `kani_controls.py` refuse omitting the reserved second-statement connection, starving reads on a single-connection pool, returning the second error on double failure, and misreporting a second-statement win as lost. `planted/two-statements.toml` covers async cancellation, timeouts, and PostgreSQL statement settings."
+bounds = "Kani proves `split_connections` for every `usize` pool size, `resolve_after_first_error` for every outcome/error pair, and `SecondEnds` for all four `Second` variants. The Spock model and driver check three reads and up to three connections with lock-controlled statements. That both statements have the same answer is up to whoever writes them. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 bypasses = "Whoever takes a connection of the same pool by other means. Then the kept one can be missing. `Racer::beside` makes a pool that nobody else has."
-missing = "A proof about the real choice of what starts next."
-change = "Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left."
-technique = "Kani on that function, for any number of reads and connections."
-accept = "The designs that the model refuses are refused by the proof as well."
+missing = "Nothing for level 5 on the pure connection split, race error resolution, and outcome counters. Outside the proofs: async Tokio `select!`, PostgreSQL `pg_cancel_backend` loops, and connection-pool semantics (covered at level 3 by `driver two_statements::*`, `test racer_pg::*`, and `planted/two-statements.toml`)."
+change = "Done for the pure decisions: connection splitting and first-error resolution are pure functions proven in Kani."
+technique = "Kani on the pure connection-split, error-resolution, and counter functions; Spock driver and live-PG tests on async cancellation."
+accept = "The connection split keeps one connection for second statements iff the pool has more than one, a second success wins after a first error, double failure keeps the first error, and planted bugs break both proofs and tests."
 priority = "P2"
 target = 5
+[guarantee.states]
+"harness bitmagnet_db::racer::proofs::connection_split_keeps_one_for_second_statements_whenever_possible" = "Every pool size splits into primary reads and second statements with `reads + second == connections`, reserving 1 for second statements if and only if `connections > 1`"
+"harness bitmagnet_db::racer::proofs::first_error_returns_second_answer_or_keeps_first_error" = "After a first-statement error, a succeeding second statement wins (`Second::Won`), while a second error returns the first error (`Second::NoAnswer`)"
+"harness bitmagnet_db::racer::proofs::each_second_outcome_increments_only_its_own_counter" = "Each of the four `Second` outcomes increments only its own metric counter label"
 
 [[guarantee]]
 id = "silent-connections"

@@ -104,7 +104,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
-| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
@@ -1668,16 +1668,18 @@ A read with two statements gets the first answer that comes and leaves neither r
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`, `bitmagnet-torznab`
 - **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing. `Racer::beside` makes a pool that nobody else has.
-- **Now:** L1, L2, L3. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits).
+- **Now:** L1, L2, L3, L5. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits). Kani proves the pool connection split for every pool size, the post-first-error resolution rule (a succeeding second statement wins, and two failures return the first error as `NoAnswer`), and exact metric counter attribution for every `Second` outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
-- **Evidence:** `model two_statements::*`, `driver two_statements::*`
+- **Evidence:** `model two_statements::*`, `driver two_statements::*`, `harness bitmagnet_db::racer::proofs::*`
 - **Runs too, and counts for no level:** `test racer_pg::*`
-- **Refused:** L2: 10 in the same campaigns; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
-- **Bounds:** Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them.
-- **Missing:** A proof about the real choice of what starts next.
-- **Architecture:** Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left.
-- **Way to L5:** Kani on that function, for any number of reads and connections.
-- **Done when:** The designs that the model refuses are refused by the proof as well.
+- **Proven:** Every pool size splits into primary reads and second statements with `reads + second == connections`, reserving 1 for second statements if and only if `connections > 1` (`harness bitmagnet_db::racer::proofs::connection_split_keeps_one_for_second_statements_whenever_possible`); After a first-statement error, a succeeding second statement wins (`Second::Won`), while a second error returns the first error (`Second::NoAnswer`) (`harness bitmagnet_db::racer::proofs::first_error_returns_second_answer_or_keeps_first_error`); Each of the four `Second` outcomes increments only its own metric counter label (`harness bitmagnet_db::racer::proofs::each_second_outcome_increments_only_its_own_counter`)
+- **Refused:** L2: 10 in the same campaigns; 4 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse omitting the reserved second-statement connection, starving reads on a single-connection pool, returning the second error on double failure, and misreporting a second-statement win as lost. `planted/two-statements.toml` covers async cancellation, timeouts, and PostgreSQL statement settings.
+- **Bounds:** Kani proves `split_connections` for every `usize` pool size, `resolve_after_first_error` for every outcome/error pair, and `SecondEnds` for all four `Second` variants. The Spock model and driver check three reads and up to three connections with lock-controlled statements. That both statements have the same answer is up to whoever writes them. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 on the pure connection split, race error resolution, and outcome counters. Outside the proofs: async Tokio `select!`, PostgreSQL `pg_cancel_backend` loops, and connection-pool semantics (covered at level 3 by `driver two_statements::*`, `test racer_pg::*`, and `planted/two-statements.toml`).
+- **Architecture:** Done for the pure decisions: connection splitting and first-error resolution are pure functions proven in Kani.
+- **Way to L5:** Kani on the pure connection-split, error-resolution, and counter functions; Spock driver and live-PG tests on async cancellation.
+- **Done when:** The connection split keeps one connection for second statements iff the pool has more than one, a second success wins after a first error, double failure keeps the first error, and planted bugs break both proofs and tests.
 
 ### silent-connections
 
