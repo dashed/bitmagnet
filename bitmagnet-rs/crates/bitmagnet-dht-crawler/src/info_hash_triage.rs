@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+#[cfg(test)]
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use crate::persist_torrent::keeps_file_list;
 use crate::questions::Questions;
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
-    Handoff, Held, NextQueue, Rest, Stage,
+    Handoff, Held, NextQueue, Rest, Stage, StageStop,
 };
 use crate::DhtLookupError;
 
@@ -390,10 +391,7 @@ impl DhtInfoHashTriageWorker {
 
     /// Runs until nobody can send it a hash any more, or until `shutdown` resolves: then the
     /// time is up, and it drops what it has.
-    pub async fn run<F>(self, shutdown: F) -> DhtInfoHashTriageWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(self, shutdown: StageStop) -> DhtInfoHashTriageWorkerExit {
         let Self {
             mut input,
             triage,
@@ -418,7 +416,7 @@ impl DhtInfoHashTriageWorker {
     #[cfg(test)]
     async fn run_with<F, O>(mut self, shutdown: F, before_send: O) -> DhtInfoHashTriageWorkerExit
     where
-        F: Future<Output = ()>,
+        F: Future<Output = ()> + Send + 'static,
         O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync + 'static,
     {
         let sent = Counter::default();
@@ -426,7 +424,7 @@ impl DhtInfoHashTriageWorker {
             sent.one();
             before_send(sent.as_usize(), route, request);
         }));
-        self.run(shutdown).await
+        self.run(stage::test_stage_stop(shutdown)).await
     }
 }
 

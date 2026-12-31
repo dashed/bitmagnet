@@ -214,7 +214,13 @@ async fn a_second_mark_preserves_a_row_saved_after_the_lookup() -> Result<()> {
                 Arc::new(earlier),
             );
             let (worker, stats) = drive.worker_with(pool, vec![request], other_names).await?;
-            let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+            let exit = tokio::time::timeout(
+                TIMEOUT,
+                worker.run(bitmagnet_dht_crawler::test_stage_stop(
+                    std::future::pending(),
+                )),
+            )
+            .await?;
             assert_eq!(exit, DhtPersistTorrentWorkerExit::InputClosed);
             let stats = stats.snapshot();
             assert_eq!(stats.blocked_dropped, 1);
@@ -497,7 +503,13 @@ impl Drive {
         };
         input.send(request).await?;
         drop(input);
-        tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+        tokio::time::timeout(
+            TIMEOUT,
+            worker.run(bitmagnet_dht_crawler::test_stage_stop(
+                std::future::pending(),
+            )),
+        )
+        .await?;
         if asked_for.try_recv().is_ok() {
             self.waiting.push(hash);
         }
@@ -524,7 +536,13 @@ impl Drive {
     /// The save gets one batch, and ends.
     async fn save(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
         let (worker, _) = self.worker(&self.database.crawler_pool, batch).await?;
-        let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+        let exit = tokio::time::timeout(
+            TIMEOUT,
+            worker.run(bitmagnet_dht_crawler::test_stage_stop(
+                std::future::pending(),
+            )),
+        )
+        .await?;
         ensure!(exit == DhtPersistTorrentWorkerExit::InputClosed, "{exit:?}");
         Ok(())
     }
@@ -533,12 +551,16 @@ impl Drive {
     /// batch that the database doesn't refuse is lost in no other way.
     async fn loses(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
         let (worker, stats) = self.worker(&self.gone, batch).await?;
-        let it_waits = async {
+        let it_waits = async move {
             while stats.snapshot().not_saving_for.is_none() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         };
-        let exit = tokio::time::timeout(TIMEOUT, worker.run(it_waits)).await?;
+        let exit = tokio::time::timeout(
+            TIMEOUT,
+            worker.run(bitmagnet_dht_crawler::test_stage_stop(it_waits)),
+        )
+        .await?;
         ensure!(
             exit != DhtPersistTorrentWorkerExit::InputClosed,
             "nothing was lost"

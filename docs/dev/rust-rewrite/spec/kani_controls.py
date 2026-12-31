@@ -32,6 +32,9 @@ RATE = "bitmagnet-dht", "src/rate_limit/rate.rs", "rate_limit::rate::proofs"
 LIMITS = "bitmagnet-dht", "src/rate_limit.rs", "rate_limit::rate::proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
+RESPONDER = "bitmagnet-dht", "src/dht_responder.rs", "dht_responder::proofs"
+DISPATCH = "bitmagnet-dht", "src/dht_dispatch.rs", "dht_dispatch::proofs"
+REPLY = "bitmagnet-dht", "src/reply.rs", "reply::proofs"
 OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
@@ -64,6 +67,7 @@ PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
 RACER = "bitmagnet-db", "src/racer.rs", "racer::proofs"
 ROUTE = "bitmagnet-service", "src/route.rs", "route::proofs"
+BEST = "bitmagnet-search", "src/best.rs", "best::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1191,6 +1195,73 @@ CONTROLS = {
          "fallback reason is preserved",
          ("source: Source::Other { fallback },",
           "source: Source::Other { fallback: None },")),
+    ],
+    BEST: [
+        ("a limit is applied before IDs are compared",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("    (kept, Some(cutoff))\n}",
+          "    (kept.min(limit), Some(cutoff))\n}")),
+        ("ties at the cutoff rank are dropped",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("if rank_of(&items[idx]) >= cutoff {",
+          "if rank_of(&items[idx]) > cutoff {")),
+        ("ascending order keeps larger values first",
+         "turn_orders_descending_and_ascending_and_is_its_own_inverse",
+         "ascending order puts smaller values first",
+         ("Order::Asc => !value,",
+          "Order::Asc => value,")),
+        ("only the page itself is kept in doubt without ties",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "before must count strictly better documents",
+         ("    let before = items.partition_point(|it| rank_of(it) > first);\n    let end = items.partition_point(|it| rank_of(it) >= last);",
+          "    let before = page.start;\n    let end = items.len().min(page.end);")),
+        ("in_doubt_window drops ties at the end of the page",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "end must include every document tied with page end",
+         ("let end = items.partition_point(|it| rank_of(it) >= last);",
+          "let end = items.partition_point(|it| rank_of(it) > last);")),
+    ],
+    RESPONDER: [
+        ("unknown method is checked before missing arguments",
+         "missing_args_and_unknown_methods_never_panic_or_mutate_table",
+         "missing arguments takes precedence over every method",
+         ("let args = message.args.as_ref().ok_or_else(missing_arguments)?;",
+          "if !matches!(message.query.as_bytes(), b\"ping\" | b\"find_node\" | b\"get_peers\" | b\"announce_peer\" | b\"sample_infohashes\") { return Err(method_unknown()); }\n        let args = message.args.as_ref().ok_or_else(missing_arguments)?;")),
+        ("an invalid announce token still writes to the table",
+         "announce_peer_requires_matching_token_and_records_exact_endpoint",
+         "invalid token never mutates table",
+         ("if args.token != expected_token {\n            return Err(invalid_token());\n        }",
+          "if args.token != expected_token {\n            self.table.batch_command(&[KTableCommand::PutHash { id: info_hash, peers: vec![] }]);\n            return Err(invalid_token());\n        }")),
+        ("implied_port uses the explicit port instead of the source port",
+         "announce_peer_requires_matching_token_and_records_exact_endpoint",
+         "valid announce records authorized hash and exact endpoint",
+         ("let port = if args.implied_port {\n            source.port()\n        } else {\n            args.port.map_or(source.port(), |port| port as u16)\n        };",
+          "let port = args.port.map_or(source.port(), |port| port as u16);")),
+        ("get_peers omits the announce token",
+         "get_peers_found_returns_peers_with_issued_token",
+         "get_peers response carries issued token",
+         ("response.token = Some(issue_token(self.local_id, info_hash, args.id, source));",
+          "let _ = issue_token(self.local_id, info_hash, args.id, source);")),
+    ],
+    DISPATCH: [
+        ("a protocol error still triggers discovery",
+         "dispatch_protocol_error_composes_error_without_discovery",
+         "protocol error never triggers discovery",
+         ("Err(DhtResponderError::Protocol(error)) => {\n            DhtDispatchOutcome::Reply(compose_error(source, request, error))\n        }",
+          "Err(DhtResponderError::Protocol(error)) => {\n            on_success(RoutingNode { id: crate::Id20::ZERO, addr: source });\n            DhtDispatchOutcome::Reply(compose_error(source, request, error))\n        }")),
+        ("a native IPv6 local failure sends a success envelope",
+         "dispatch_local_failure_composes_server_error_without_discovery",
+         "dispatch outcome class must match responder outcome",
+         ("Err(cause @ DhtResponderError::NativeIpv6Node(_)) => DhtDispatchOutcome::LocalFailure {\n            reply: compose_error(source, request, generic_server_error()),\n            cause,\n        },",
+          "Err(DhtResponderError::NativeIpv6Node(_)) => DhtDispatchOutcome::Reply(\n            compose_error(source, request, generic_server_error()),\n        ),")),
+    ],
+    REPLY: [
+        ("too_many_requests sends server error 202 instead of 201",
+         "too_many_requests_reply_is_total_and_exact",
+         "error code is 201",
+         ("code: TOO_MANY_REQUESTS,", "code: SERVER_ERROR,")),
     ],
 }
 

@@ -907,6 +907,8 @@ model index_follow::driven_late                                           invari
 
 model path_pages::pages                     ok in only 24 states
 model path_pages::pages_of_two              ok in only 16 states
+model path_pages::pages_through_many_changes         ok
+model path_pages::pages_of_two_through_many_changes  ok
 model path_pages::bug_by_place_repeats      invariant State::no_torrent_is_there_twice
 model path_pages::bug_by_place_skips        invariant State::every_torrent_is_there
 model path_pages::bug_by_last_update        invariant State::no_torrent_is_there_twice
@@ -2899,6 +2901,19 @@ harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
 
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_local_failure_composes_server_error_without_discovery  2 covers
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_protocol_error_composes_error_without_discovery        2 covers
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_success_composes_response_and_offers_discovery         2 covers
+
+harness bitmagnet_dht::dht_responder::proofs::announce_peer_requires_matching_token_and_records_exact_endpoint  6 covers
+harness bitmagnet_dht::dht_responder::proofs::find_node_projects_nodes_or_returns_ipv6_error                    5 covers
+harness bitmagnet_dht::dht_responder::proofs::get_peers_closest_nodes_projects_or_returns_ipv6_error            3 covers
+harness bitmagnet_dht::dht_responder::proofs::get_peers_found_returns_peers_with_issued_token                   3 covers
+harness bitmagnet_dht::dht_responder::proofs::missing_args_and_unknown_methods_never_panic_or_mutate_table      5 covers
+harness bitmagnet_dht::dht_responder::proofs::sample_infohashes_projects_nodes_or_returns_ipv6_error            3 covers
+
+harness bitmagnet_dht::reply::proofs::too_many_requests_reply_is_total_and_exact  2 covers
+
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
 
@@ -3064,6 +3079,11 @@ harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day
 harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost  8 covers
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
+
+harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff         3 covers
+harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_window_for_page             3 covers
+harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse    4 covers
+harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff                   2 covers
 
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers

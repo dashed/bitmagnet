@@ -61,10 +61,15 @@ async fn save(database: &Database, torrent: &DhtPersistTorrentRequest) -> Result
         },
     );
     input.send(torrent.clone()).await.expect("a request");
-    first_try(worker.run(std::future::pending()), || {
-        let stats = stats.snapshot();
-        (stats.projected_persisted + stats.writer_busy > 0).then_some(stats.writer_busy == 0)
-    })
+    first_try(
+        worker.run(bitmagnet_dht_crawler::test_stage_stop(
+            std::future::pending(),
+        )),
+        || {
+            let stats = stats.snapshot();
+            (stats.projected_persisted + stats.writer_busy > 0).then_some(stats.writer_busy == 0)
+        },
+    )
     .await
 }
 
@@ -84,10 +89,15 @@ async fn save_source(
     input.send(source).await.expect("a request");
     // So that it doesn't wait for more of them.
     drop(input);
-    first_try(worker.run(std::future::pending()), || {
-        let stats = stats.snapshot();
-        (stats.sources_persisted + stats.writer_busy > 0).then_some(stats.writer_busy == 0)
-    })
+    first_try(
+        worker.run(bitmagnet_dht_crawler::test_stage_stop(
+            std::future::pending(),
+        )),
+        || {
+            let stats = stats.snapshot();
+            (stats.sources_persisted + stats.writer_busy > 0).then_some(stats.writer_busy == 0)
+        },
+    )
     .await
 }
 

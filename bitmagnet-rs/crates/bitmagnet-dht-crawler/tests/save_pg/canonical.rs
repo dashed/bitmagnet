@@ -91,7 +91,11 @@ async fn save(db: &Database, batch: Vec<DhtPersistTorrentRequest>) -> Vec<(Strin
         input.send(request).await.unwrap();
     }
     drop(input);
-    let exit = worker.run(std::future::pending()).await;
+    let exit = worker
+        .run(bitmagnet_dht_crawler::test_stage_stop(
+            std::future::pending(),
+        ))
+        .await;
     assert_eq!(exit, DhtPersistTorrentWorkerExit::InputClosed);
     let counts = stats.snapshot();
     assert_eq!(counts.dequeued, 104);

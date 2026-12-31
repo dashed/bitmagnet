@@ -22,7 +22,7 @@ use crate::refusals::MetadataCounts;
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
-    NextQueue, Rest, Singles,
+    NextQueue, Rest, Singles, StageStop,
 };
 use crate::{
     DhtMetaInfoRefusals, DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -517,10 +517,7 @@ impl DhtRequestMetaInfoWorker {
 
     /// Run until route EOF or caller shutdown (unit tests without a shared [`Lookups`] table).
     #[cfg(test)]
-    pub(crate) async fn run<F>(self, shutdown: F) -> DhtRequestMetaInfoWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub(crate) async fn run(self, shutdown: StageStop) -> DhtRequestMetaInfoWorkerExit {
         self.telling(Lookups::ignored()).run(shutdown).await
     }
 }
@@ -545,10 +542,7 @@ impl DhtRequestMetaInfoWorkerWithLookups {
     /// The input is not polled at capacity. EOF joins all accepted tasks.
     /// Shutdown closes and drains input, aborts and joins every task, then
     /// resumes the first child panic if one was observed.
-    pub(crate) async fn run<F>(mut self, shutdown: F) -> DhtRequestMetaInfoWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub(crate) async fn run(mut self, shutdown: StageStop) -> DhtRequestMetaInfoWorkerExit {
         let stage = Reported::new(
             MetaInfoStage {
                 persist_torrent: NextQueue::new(self.worker.persist_torrent.clone()),
@@ -1216,7 +1210,7 @@ mod tests {
         input.send(request(1, peers)).await.unwrap();
         drop(input);
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         let snapshot = stats.snapshot();
@@ -1267,7 +1261,7 @@ mod tests {
         input.send(request(1, peers)).await.unwrap();
         drop(input);
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         let stats = stats.snapshot();
@@ -1305,7 +1299,7 @@ mod tests {
 
             let started = Instant::now();
             assert_eq!(
-                worker.run(pending()).await,
+                worker.run(crate::stage::test_stage_stop(pending())).await,
                 DhtRequestMetaInfoWorkerExit::InputClosed
             );
             let case = format!("{peers} peers of {seconds} seconds");
@@ -1338,7 +1332,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         assert_eq!(calls.load(TestOrdering::Relaxed), 3);
@@ -1386,7 +1380,7 @@ mod tests {
             input.send(request).await.unwrap();
         }
         drop(input);
-        worker.run(pending()).await;
+        worker.run(crate::stage::test_stage_stop(pending())).await;
 
         assert!(output.try_recv().is_ok());
         let goes_on = |hash| goes_on(request(hash, vec![]).info_hash);
@@ -1441,7 +1435,7 @@ mod tests {
             let peers = vec![addr(1), addr(2), addr(3)];
             input.send(request(1, peers)).await.unwrap();
             drop(input);
-            worker.run(pending()).await;
+            worker.run(crate::stage::test_stage_stop(pending())).await;
 
             assert!(output.try_recv().is_err(), "{error:?}");
             let blocked = if is_blocked { vec![id(1)] } else { vec![] };
@@ -1476,7 +1470,7 @@ mod tests {
             .await
             .unwrap();
         drop(input);
-        worker.run(pending()).await;
+        worker.run(crate::stage::test_stage_stop(pending())).await;
 
         assert!(output.try_recv().is_ok(), "the second peer has the torrent");
         let snapshot = stats.snapshot();
@@ -1569,9 +1563,10 @@ mod tests {
             let peers = answers.iter().copied().map(addr).collect();
             input.send(request(1, peers)).await.unwrap();
             if result == "stopped" {
-                let stop = yield_until(|| count.load(TestOrdering::Relaxed) == calls);
+                let stop_count = Arc::clone(&count);
+                let stop = yield_until(move || stop_count.load(TestOrdering::Relaxed) == calls);
                 assert!(matches!(
-                    worker.run(stop).await,
+                    worker.run(crate::stage::test_stage_stop(stop)).await,
                     DhtRequestMetaInfoWorkerExit::Shutdown { .. }
                 ));
                 assert!(registry.gather().is_empty(), "an interrupted lookup");
@@ -1579,7 +1574,7 @@ mod tests {
             }
             drop(input);
             assert_eq!(
-                worker.run(pending()).await,
+                worker.run(crate::stage::test_stage_stop(pending())).await,
                 DhtRequestMetaInfoWorkerExit::InputClosed
             );
             assert_eq!(count.load(TestOrdering::Relaxed), calls, "{answers:?}");
@@ -1611,7 +1606,7 @@ mod tests {
                 .unwrap();
         }
         drop(input);
-        worker.run(pending()).await;
+        worker.run(crate::stage::test_stage_stop(pending())).await;
 
         let registry = prometheus::Registry::new();
         registry.register(Box::new(stats.peers_asked())).unwrap();
@@ -1648,7 +1643,7 @@ mod tests {
         let run = tokio::spawn(
             worker
                 .telling(Lookups::heard_by(tried.clone()))
-                .run(pending()),
+                .run(crate::stage::test_stage_stop(pending())),
         );
         for (turn, peer) in [(1, 2), (2, 3)] {
             assert!(sample(), "the hash needs a turn before peer {peer}");
@@ -1740,7 +1735,7 @@ mod tests {
             drop(input);
             worker
                 .telling(Lookups::heard_by(tried.clone()))
-                .run(pending())
+                .run(crate::stage::test_stage_stop(pending()))
                 .await;
 
             let ends = tried.counts().lookups.into_iter();
@@ -1833,7 +1828,7 @@ mod tests {
             let began = Instant::now();
             worker
                 .telling(Lookups::heard_by(tried.clone()))
-                .run(pending())
+                .run(crate::stage::test_stage_stop(pending()))
                 .await;
 
             let case = format!("{peers:?}");
@@ -1898,7 +1893,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         assert_eq!(
@@ -1943,7 +1938,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         let mut actual = blocks.lock().unwrap().clone();
@@ -1979,7 +1974,7 @@ mod tests {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         let snapshot = stats.snapshot();
@@ -2012,7 +2007,7 @@ mod tests {
             input.send(request(value, vec![addr(value)])).await.unwrap();
         }
         drop(input);
-        let run = tokio::spawn(worker.run(pending()));
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
         yield_until(|| calls.load(TestOrdering::Relaxed) == 2).await;
         assert_eq!(stats.snapshot().dequeued, 2);
         permits.add_permits(1);
@@ -2045,7 +2040,7 @@ mod tests {
         input.send(request(2, vec![addr(2)])).await.unwrap();
 
         assert_eq!(
-            worker.run(ready(())).await,
+            worker.run(crate::stage::test_stage_stop(ready(()))).await,
             DhtRequestMetaInfoWorkerExit::Shutdown {
                 queued_dropped: 2,
                 tasks_cancelled: 0,
@@ -2085,9 +2080,9 @@ mod tests {
             .await
             .unwrap();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let run = tokio::spawn(worker.run(async move {
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_rx.await;
-        }));
+        })));
         started_rx.await.unwrap();
         shutdown_tx.send(()).unwrap();
 
@@ -2121,7 +2116,11 @@ mod tests {
         let peers = vec![addr(1), addr(2)];
         input.send(request(1, peers)).await.unwrap();
         drop(input);
-        let run = tokio::spawn(worker.searching(search).run(pending()));
+        let run = tokio::spawn(
+            worker
+                .searching(search)
+                .run(crate::stage::test_stage_stop(pending())),
+        );
         yield_until(|| stats.snapshot().request_attempts_started == 1).await;
         search_end.end();
 
@@ -2169,9 +2168,9 @@ mod tests {
         }
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let run = tokio::spawn(worker.run(async move {
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_rx.await;
-        }));
+        })));
         yield_until(|| {
             calls.load(TestOrdering::Relaxed) == 4 && stats.snapshot().request_attempts_started == 5
         })
@@ -2239,9 +2238,9 @@ mod tests {
             .await
             .unwrap();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let run = tokio::spawn(worker.run(async move {
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_rx.await;
-        }));
+        })));
         started_rx.await.unwrap();
         assert_eq!(stats.metadata_policy().map(|n| n.get()), [0, 1]);
         shutdown_tx.send(()).unwrap();
@@ -2283,9 +2282,9 @@ mod tests {
         }
         input.send(request(1, vec![addr(1)])).await.unwrap();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let run = tokio::spawn(worker.run(async move {
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = shutdown_rx.await;
-        }));
+        })));
         yield_until(|| stats.snapshot().request_attempts_succeeded == 1).await;
         tokio::task::yield_now().await;
         shutdown_tx.send(()).unwrap();
@@ -2351,7 +2350,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            worker.run(PendingThenReady(false)).await,
+            worker
+                .run(crate::stage::test_stage_stop(PendingThenReady(false)))
+                .await,
             DhtRequestMetaInfoWorkerExit::Shutdown {
                 queued_dropped: 0,
                 tasks_cancelled: 1,
@@ -2400,7 +2401,9 @@ mod tests {
         input.send(request(2, vec![addr(2)])).await.unwrap();
         drop(input);
 
-        let error = tokio::spawn(worker.run(pending())).await.unwrap_err();
+        let error = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())))
+            .await
+            .unwrap_err();
         assert!(error.is_panic());
         assert_eq!(
             error.into_panic().downcast_ref::<&str>(),
@@ -2435,7 +2438,7 @@ mod tests {
             successful_blocker(),
         );
         input.send(request(1, vec![addr(1)])).await.unwrap();
-        let run = tokio::spawn(worker.run(pending()));
+        let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
         yield_until(|| started.load(Ordering::SeqCst)).await;
         run.abort();
         assert!(run.await.unwrap_err().is_cancelled());
@@ -2519,7 +2522,7 @@ mod tests {
         let (input, worker, stats, ..) = worker(1, requester, successful_blocker());
         input.send(request(7, answer.values)).await.unwrap();
         drop(input);
-        let exit = worker.run(pending()).await;
+        let exit = worker.run(crate::stage::test_stage_stop(pending())).await;
         assert_eq!(exit, DhtRequestMetaInfoWorkerExit::InputClosed);
 
         let mut asked = asked.lock().unwrap().clone();

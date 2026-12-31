@@ -123,7 +123,7 @@ pub use routes::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtPersistSourceRequest,
     DhtPersistTorrentInput, DhtPersistTorrentRequest,
 };
-pub use stage::DhtCrawlerStagePlaces;
+pub use stage::{test_stage_stop, DhtCrawlerStagePlaces, StageStop};
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{
