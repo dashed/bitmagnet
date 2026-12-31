@@ -2899,6 +2899,19 @@ harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
 
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_local_failure_composes_server_error_without_discovery  2 covers
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_protocol_error_composes_error_without_discovery        2 covers
+harness bitmagnet_dht::dht_dispatch::proofs::dispatch_success_composes_response_and_offers_discovery         2 covers
+
+harness bitmagnet_dht::dht_responder::proofs::announce_peer_requires_matching_token_and_records_exact_endpoint  6 covers
+harness bitmagnet_dht::dht_responder::proofs::find_node_projects_nodes_or_returns_ipv6_error                    5 covers
+harness bitmagnet_dht::dht_responder::proofs::get_peers_closest_nodes_projects_or_returns_ipv6_error            3 covers
+harness bitmagnet_dht::dht_responder::proofs::get_peers_found_returns_peers_with_issued_token                   3 covers
+harness bitmagnet_dht::dht_responder::proofs::missing_args_and_unknown_methods_never_panic_or_mutate_table      5 covers
+harness bitmagnet_dht::dht_responder::proofs::sample_infohashes_projects_nodes_or_returns_ipv6_error            3 covers
+
+harness bitmagnet_dht::reply::proofs::too_many_requests_reply_is_total_and_exact  2 covers
+
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
 
@@ -3083,13 +3096,3 @@ driver webui_question::bug_goes_on_forever_for_real                 works  diver
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled at State::time_is_up
 driver webui_question::bug_the_last_answer_wins                     works  diverges at State::deny in has_error
 driver webui_question::bug_refuses_everything                       works  refused_enabled at State::load
-harness bitmagnet_dht::dht_dispatch::proofs::dispatch_local_failure_composes_server_error_without_discovery 2 covers   # 434 checks, 20 s
-harness bitmagnet_dht::dht_dispatch::proofs::dispatch_protocol_error_composes_error_without_discovery 2 covers   # 409 checks, 9 s
-harness bitmagnet_dht::dht_dispatch::proofs::dispatch_success_composes_response_and_offers_discovery 2 covers   # 417 checks, 13 s
-harness bitmagnet_dht::dht_responder::proofs::announce_peer_requires_matching_token_and_records_exact_endpoint 6 covers   # 1460 checks, 36 s
-harness bitmagnet_dht::dht_responder::proofs::find_node_projects_nodes_or_returns_ipv6_error 5 covers   # 1544 checks, 30 s
-harness bitmagnet_dht::dht_responder::proofs::get_peers_closest_nodes_projects_or_returns_ipv6_error 3 covers   # 1542 checks, 65 s
-harness bitmagnet_dht::dht_responder::proofs::get_peers_found_returns_peers_with_issued_token 3 covers   # 1539 checks, 21 s
-harness bitmagnet_dht::dht_responder::proofs::missing_args_and_unknown_methods_never_panic_or_mutate_table 5 covers   # 1343 checks, 46 s
-harness bitmagnet_dht::dht_responder::proofs::sample_infohashes_projects_nodes_or_returns_ipv6_error 3 covers   # 1537 checks, 19 s
-harness bitmagnet_dht::reply::proofs::too_many_requests_reply_is_total_and_exact 2 covers   # 397 checks, 18 s
