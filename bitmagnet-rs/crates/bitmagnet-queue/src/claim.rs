@@ -37,7 +37,7 @@ use sqlx::{PgPool, Postgres, Row};
 use tokio::time::Instant;
 
 use self::held::Held;
-use crate::admission::ClaimSql;
+use crate::admission::{ClaimKind, ClaimSql};
 use crate::backoff::Jitter;
 use crate::batch_handler::PlannedBatch;
 use crate::error_text::ErrorText;
@@ -194,17 +194,175 @@ pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its dea
 /// long as the lock is held.
 const LOCK: Duration = Duration::from_secs(30);
 
+/// Builds every `FOR UPDATE SKIP LOCKED` claim statement on `queue_jobs` with
+/// Go's exact select list, claim order, and row lock.
+macro_rules! claim_select_sql {
+    ($filter:expr) => {
+        concat!(
+            "SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, \
+             retries::bigint AS retries, max_retries::bigint AS max_retries, priority, \
+             deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \
+             FROM queue_jobs \
+             WHERE ",
+            $filter,
+            " ORDER BY (status = 'retry'), priority, run_after \
+             FOR UPDATE SKIP LOCKED \
+             LIMIT 1",
+        )
+    };
+}
+
 /// Go's claim: the next due job of one queue.
-const NEXT_CLAIM_SQL: &str = "\
-SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, \
-       retries::bigint AS retries, max_retries::bigint AS max_retries, priority, \
-       deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \
-FROM queue_jobs \
-WHERE queue = $1 AND status IN ('pending','retry') \
-  AND run_after <= clock_timestamp() \
-ORDER BY (status = 'retry'), priority, run_after \
-FOR UPDATE SKIP LOCKED \
-LIMIT 1";
+const NEXT_CLAIM_SQL: &str = claim_select_sql!(
+    "queue = $1 AND status IN ('pending','retry') AND run_after <= clock_timestamp()"
+);
+
+/// Go's claim with the fixed supported-subset admission predicate.
+///
+/// The queue name is hardcoded rather than bound so this statement can never be
+/// pointed at another queue's payload shape. `$1` is the exclusion list.
+///
+/// Admission is one jsonb containment rather than four `->` comparisons, with
+/// the top-level key allow-list nested under it in a `CASE`. That accepts
+/// exactly the payloads whose `ClassifierWorkflow` is the string `default`,
+/// whose `ClassifierFlags` object holds the three flags as JSON `false`, and
+/// which carry no other top-level key. Written as separate `AND`ed payload
+/// comparisons, the planner multiplies their default selectivities to about
+/// zero rows and then prefers a sequential scan that detoasts and sorts every
+/// pending payload on each claim (28 ms with 1,224 pending jobs).
+///
+/// The `queue`, `status`, and admission conjuncts are, verbatim, the predicate
+/// of migration 00035's partial `queue_jobs_admitted_process_torrent_claim_idx`,
+/// keyed in this `ORDER BY`. The planner uses a partial index only when it can
+/// prove the query implies the index predicate, so the two must change
+/// together. Organic payloads are never in that index, so a claim reads only
+/// admitted rows however large the organic backlog is. On Go's
+/// `queue_jobs_claim_idx` it would step over every organic row ahead of the
+/// first admitted one, and read the whole backlog when none is admitted.
+///
+/// Public only so the migration-backed plan test can `EXPLAIN` it.
+pub const ADMITTED_PROCESS_TORRENT_CLAIM_SQL: &str = claim_select_sql!(
+    "queue = 'process_torrent' AND status IN ('pending','retry') \
+     AND run_after <= clock_timestamp() \
+     AND CASE WHEN payload @> '{\"ClassifierWorkflow\":\"default\",\"ClassifierFlags\":\
+{\"local_search_enabled\":false,\"apis_enabled\":false,\"tmdb_enabled\":false}}'::jsonb \
+     THEN payload - 'ClassifyMode' - 'ClassifierWorkflow' - 'ClassifierFlags' \
+     - 'InfoHashes' = '{}'::jsonb \
+     ELSE false END \
+     AND id <> ALL($1::text[])"
+);
+
+/// [`ADMITTED_PROCESS_TORRENT_CLAIM_SQL`], also admitting the explicit flags-on
+/// payload: `ClassifierWorkflow` the string `default` and the three attach flags
+/// all JSON `true`.
+///
+/// The two containments are `OR`ed inside the `CASE` condition, so the top-level
+/// key allow-list still applies to both and stays nested, for the selectivity
+/// reason above. One claim over both shapes keeps Go's claim order across them.
+///
+/// The `queue`, `status`, and admission conjuncts are, verbatim, the predicate
+/// of migration 00036's partial
+/// `queue_jobs_admitted_flags_on_process_torrent_claim_idx`, keyed in this
+/// `ORDER BY`; the two must change together. Used only by a worker started with
+/// the flags-on switch, which requires that migration.
+///
+/// Public only so the migration-backed plan test can `EXPLAIN` it.
+pub const ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL: &str = claim_select_sql!(
+    "queue = 'process_torrent' AND status IN ('pending','retry') \
+     AND run_after <= clock_timestamp() \
+     AND CASE WHEN payload @> '{\"ClassifierWorkflow\":\"default\",\"ClassifierFlags\":\
+{\"local_search_enabled\":false,\"apis_enabled\":false,\"tmdb_enabled\":false}}'::jsonb \
+     OR payload @> '{\"ClassifierWorkflow\":\"default\",\"ClassifierFlags\":\
+{\"local_search_enabled\":true,\"apis_enabled\":true,\"tmdb_enabled\":true}}'::jsonb \
+     THEN payload - 'ClassifyMode' - 'ClassifierWorkflow' - 'ClassifierFlags' \
+     - 'InfoHashes' = '{}'::jsonb \
+     ELSE false END \
+     AND id <> ALL($1::text[])"
+);
+
+/// The organic admission predicate over a `payload` column: Go's
+/// `MessageParams` exactly as its producers write it, with a workflow that
+/// resolves to `default` and only the three attach flags.
+///
+/// - **Keys.** Only `MessageParams`' four exact names. Go's decoder also binds
+///   case-insensitive matches (`classifierFlags`), which serde ignores.
+/// - **ClassifierWorkflow:** absent, `""` or `"default"`.
+/// - **ClassifyMode:** absent, `0` or `1`. It is compared as jsonb text,
+///   not with jsonb's numeric equality, which would also admit `1.0`, a
+///   value neither Go's `int` nor serde's `i32` decodes.
+/// - **InfoHashes:** an array of 1 to 100 (the loader's bound) lowercase
+///   40-digit hex strings, a strict subset of what both decoders accept.
+/// - **ClassifierFlags:** absent, or an object holding only
+///   `local_search_enabled`, `apis_enabled` and `tmdb_enabled`, each a JSON
+///   boolean. An absent flag takes the core default, `true`.
+/// - **Nulls.** A JSON `null` anywhere is rejected; no producer writes one,
+///   since `message.go` uses `omitempty`.
+///
+/// It is a `CASE`, not `AND`ed conditions. The `WHEN`s run in order, so
+/// `jsonb -` (an error on a scalar) and the array functions only see the
+/// type a previous `WHEN` established; PostgreSQL may reorder `AND`ed quals.
+/// And an absent key makes its `WHEN` NULL, which is not taken, where a
+/// negated `AND` operand would make the whole predicate NULL. `-` binds more
+/// tightly than `->`, so `->` operands of `-` are parenthesized.
+macro_rules! organic_payload_predicate {
+    () => {
+        "CASE \
+WHEN jsonb_typeof(payload) <> 'object' THEN false \
+WHEN payload - 'ClassifyMode' - 'ClassifierWorkflow' - 'ClassifierFlags' - 'InfoHashes' \
+<> '{}'::jsonb THEN false \
+WHEN payload->'ClassifierWorkflow' NOT IN ('\"\"'::jsonb, '\"default\"'::jsonb) THEN false \
+WHEN (payload->'ClassifyMode')::text NOT IN ('0', '1') THEN false \
+WHEN jsonb_typeof(payload->'InfoHashes') IS DISTINCT FROM 'array' THEN false \
+WHEN jsonb_array_length(payload->'InfoHashes') NOT BETWEEN 1 AND 100 THEN false \
+WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(payload->'InfoHashes') AS h(value) \
+WHERE jsonb_typeof(h.value) <> 'string' OR (h.value #>> '{}') !~ '^[0-9a-f]{40}$') THEN false \
+WHEN jsonb_typeof(payload->'ClassifierFlags') <> 'object' THEN false \
+WHEN (payload->'ClassifierFlags') - 'local_search_enabled' - 'apis_enabled' - 'tmdb_enabled' \
+<> '{}'::jsonb THEN false \
+WHEN EXISTS (SELECT 1 FROM jsonb_each(payload->'ClassifierFlags') AS f(key, value) \
+WHERE jsonb_typeof(f.value) <> 'boolean') THEN false \
+ELSE true END"
+    };
+}
+
+/// The organic admission predicate as a value, so a test can evaluate it over
+/// a table's `payload` column.
+pub const ORGANIC_PAYLOAD_PREDICATE: &str = organic_payload_predicate!();
+
+/// Go's claim over organic payloads ([`ORGANIC_PAYLOAD_PREDICATE`]) with
+/// `priority <= $2`. `$1` is the exclusion list.
+///
+/// The select list, `ORDER BY` and locking are those of
+/// [`ADMITTED_PROCESS_TORRENT_CLAIM_SQL`]. There is no partial index:
+/// PostgreSQL allows no subquery in an index predicate. The claim runs on
+/// Go's `queue_jobs_claim_idx`, whose key order is the `ORDER BY`. The bound
+/// is checked on its index tuples, so a higher-priority backlog is stepped
+/// over without a heap fetch; the payload predicate reads the heap only for
+/// rows within the bound.
+///
+/// Public only so the migration-backed plan test can `EXPLAIN` it.
+pub const ORGANIC_PROCESS_TORRENT_CLAIM_SQL: &str = claim_select_sql!(concat!(
+    "queue = 'process_torrent' AND status IN ('pending','retry') \
+     AND run_after <= clock_timestamp() \
+     AND priority <= $2 \
+     AND ",
+    organic_payload_predicate!(),
+    " AND id <> ALL($1::text[])"
+));
+
+/// Go's own claim, whatever the payload and the priority. `$1` is the
+/// exclusion list.
+///
+/// It is [`ORGANIC_PROCESS_TORRENT_CLAIM_SQL`] without the payload predicate
+/// and the priority bound, so it runs on `queue_jobs_claim_idx` the same way
+/// and never reads a payload to choose a row.
+///
+/// Public only so the migration-backed plan test can `EXPLAIN` it.
+pub const SOLE_PROCESS_TORRENT_CLAIM_SQL: &str = claim_select_sql!(
+    "queue = 'process_torrent' AND status IN ('pending','retry') \
+     AND run_after <= clock_timestamp() \
+     AND id <> ALL($1::text[])"
+);
 
 /// The statements that settle a claimed job.
 ///
@@ -299,12 +457,25 @@ impl<'a> Claim<'a> {
                 excluded_ids,
             } => {
                 let claim = match admission.claim() {
-                    ClaimSql::OfAnyPriority(sql) => sqlx::query(sql).bind(excluded_ids),
-                    ClaimSql::UpTo(sql, last) => sqlx::query(sql).bind(excluded_ids).bind(last),
+                    ClaimSql::OfAnyPriority(kind) => {
+                        sqlx::query(process_torrent_claim_sql(kind)).bind(excluded_ids)
+                    }
+                    ClaimSql::UpTo(kind, last) => sqlx::query(process_torrent_claim_sql(kind))
+                        .bind(excluded_ids)
+                        .bind(last),
                 };
                 (claim, &SETTLE_PROCESS_TORRENT)
             }
         }
+    }
+}
+
+const fn process_torrent_claim_sql(kind: ClaimKind) -> &'static str {
+    match kind {
+        ClaimKind::FlagsOff => ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
+        ClaimKind::FlagsOffOrOn => ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
+        ClaimKind::Organic => ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
+        ClaimKind::Sole => SOLE_PROCESS_TORRENT_CLAIM_SQL,
     }
 }
 
@@ -588,4 +759,71 @@ where
     answer.unwrap_or_else(|payload| {
         JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The explicit claims repeat migrations 00035 and 00036's index
+    /// predicates, and the organic admission must never move them.
+    #[test]
+    fn the_explicit_claims_are_pinned_byte_for_byte() {
+        assert_eq!(
+            ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
+            r#"SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, retries::bigint AS retries, max_retries::bigint AS max_retries, priority, deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded FROM queue_jobs WHERE queue = 'process_torrent' AND status IN ('pending','retry') AND run_after <= clock_timestamp() AND CASE WHEN payload @> '{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false}}'::jsonb THEN payload - 'ClassifyMode' - 'ClassifierWorkflow' - 'ClassifierFlags' - 'InfoHashes' = '{}'::jsonb ELSE false END AND id <> ALL($1::text[]) ORDER BY (status = 'retry'), priority, run_after FOR UPDATE SKIP LOCKED LIMIT 1"#
+        );
+        assert_eq!(
+            ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
+            r#"SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, retries::bigint AS retries, max_retries::bigint AS max_retries, priority, deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded FROM queue_jobs WHERE queue = 'process_torrent' AND status IN ('pending','retry') AND run_after <= clock_timestamp() AND CASE WHEN payload @> '{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":false,"apis_enabled":false,"tmdb_enabled":false}}'::jsonb OR payload @> '{"ClassifierWorkflow":"default","ClassifierFlags":{"local_search_enabled":true,"apis_enabled":true,"tmdb_enabled":true}}'::jsonb THEN payload - 'ClassifyMode' - 'ClassifierWorkflow' - 'ClassifierFlags' - 'InfoHashes' = '{}'::jsonb ELSE false END AND id <> ALL($1::text[]) ORDER BY (status = 'retry'), priority, run_after FOR UPDATE SKIP LOCKED LIMIT 1"#
+        );
+    }
+
+    #[test]
+    fn the_organic_claim_keeps_the_admitted_select_list_order_and_locking() {
+        let (head, _) = ADMITTED_PROCESS_TORRENT_CLAIM_SQL
+            .split_once(" AND CASE ")
+            .expect("the admitted claim's admission conjunct");
+        let (_, tail) = ADMITTED_PROCESS_TORRENT_CLAIM_SQL
+            .split_once(" AND id <> ALL(")
+            .expect("the admitted claim's exclusion conjunct");
+        assert_eq!(
+            ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
+            format!(
+                "{head} AND priority <= $2 AND {ORGANIC_PAYLOAD_PREDICATE} AND id <> ALL({tail}"
+            )
+        );
+    }
+
+    /// The sole claim is the organic one without its payload predicate and
+    /// its bound: the same select list, exclusion, order and locking.
+    #[test]
+    fn the_sole_claim_is_the_organic_claim_without_its_predicate_and_bound() {
+        assert_eq!(
+            SOLE_PROCESS_TORRENT_CLAIM_SQL,
+            ORGANIC_PROCESS_TORRENT_CLAIM_SQL
+                .replacen(&format!(" AND {ORGANIC_PAYLOAD_PREDICATE}"), "", 1)
+                .replacen(" AND priority <= $2", "", 1)
+        );
+        assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("payload @>"));
+        assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("CASE"));
+    }
+
+    #[test]
+    fn each_admission_binds_priority_iff_its_sql_has_a_priority_bound() {
+        use ProcessTorrentAdmission as Admission;
+        for admission in [
+            Admission::FlagsOff,
+            Admission::FlagsOffOrOn,
+            Admission::Organic { max_priority: 4 },
+            Admission::Sole,
+        ] {
+            let (sql, is_bound) = match admission.claim() {
+                ClaimSql::OfAnyPriority(kind) => (process_torrent_claim_sql(kind), false),
+                ClaimSql::UpTo(kind, _) => (process_torrent_claim_sql(kind), true),
+            };
+            assert_eq!(sql.contains("$2"), is_bound, "{admission:?}");
+            assert_eq!(sql.contains("priority <= $2"), is_bound, "{admission:?}");
+        }
+    }
 }

@@ -27,7 +27,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | --- | --- | --- | --- | --- |
 | DHT messages | [Every packet from the network becomes a message that keeps the rules, or an error](#dht-decoder) | L5 | L5 | P0 |
 | DHT messages | [Addresses, nodes and IDs are read from and written to exactly the bytes that BEP 5 and BEP 32 name](#compact-values) | L5 | L5 | P0 |
-| DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
@@ -67,7 +67,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
-| Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
+| Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | L3 | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
@@ -162,20 +162,24 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 
 No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor/step.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor/step.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_responder.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_dispatch.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/reply.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** Semguard's rule [`dht-loop`](../../../bitmagnet-rs/.semguard/rules/dht-loop.dl)
-- **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
-- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. What ends the loop, how long it waits after a failed receive, and who gets one of its places is proven, for everything that can happen.
+- **Ways around it:** A panic in a buggy task still ends the loop on purpose. `announce_token.rs` (MD5/hex/IP formatting), `krpc.rs` (wire encoding), and `KTable` locking remain outside Kani and are covered by unit/parity tests.
+- **Now:** L1, L2, L3, L5. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. What ends the loop, how long it waits after a failed receive, who gets one of its places, how every inbound query is decided without panicking, how dispatch composes replies without panicking, and how overload refusals are built are all proven in Kani alongside `dht-decoder`.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
-- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::*`, `harness bitmagnet_dht::failed_receive::proofs::*`
-- **Refused:** L2: 13 in the same campaigns; L3: 3 in the same campaigns
-- **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases.
-- **Missing:** Proofs that the responder and the decoder never panic.
-- **Architecture:** Done: `step.rs` decides what the loop does next, without a socket, a task or a clock.
-- **Way to L5:** Kani. The steps and the waits are done. The panics belong to `dht-decoder` and to the responder.
-- **Done when:** The harnesses run in CI. A loop that ends at a datagram, one that never gives up, a wait of nothing and a place that is never free again are each refused.
-- **Depends on:** [#221](https://github.com/dashed/bitmagnet/issues/221), dht-decoder
+- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::*`, `harness bitmagnet_dht::failed_receive::proofs::*`, `harness bitmagnet_dht::dht_responder::proofs::*`, `harness bitmagnet_dht::dht_dispatch::proofs::*`, `harness bitmagnet_dht::reply::proofs::*`
+- **Proven:** No datagram or reply ever ends the loop; every ending carries its exact cause (stop, fault, or five consecutive receive failures) (`harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::neither_a_datagram_nor_a_reply_ends_the_loop`); The socket is declared gone if and only if the last five receives failed in a row, regardless of intervening events (`harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone`); A query takes a concurrency place only if available and admitted, releases it once, and never calls admission when no place is available (`harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::each_place_is_for_one_answer_or_given_back_at_once`); Failed-receive waits double from 100 ms to 800 ms and end at the fifth failure without arithmetic panic (`harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last`); The four waits before giving up on a failed socket sum to exactly 1,500 ms (`harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure`); Missing arguments return protocol error 203 before method dispatch, ping returns local_id, unknown methods return 204, and none panics or mutates the table (`harness bitmagnet_dht::dht_responder::proofs::missing_args_and_unknown_methods_never_panic_or_mutate_table`); find_node validates target, projects IPv4 and IPv4-mapped IPv6 nodes, returns typed NativeIpv6Node errors instead of panicking, and never mutates the table (`harness bitmagnet_dht::dht_responder::proofs::find_node_projects_nodes_or_returns_ipv6_error`); sample_infohashes preserves interval, count, and samples, projects IPv4 and IPv4-mapped IPv6 nodes or returns typed NativeIpv6Node errors, and never mutates the table (`harness bitmagnet_dht::dht_responder::proofs::sample_infohashes_projects_nodes_or_returns_ipv6_error`); get_peers validates info_hash, returns found peers with the issued token, and never mutates the table (`harness bitmagnet_dht::dht_responder::proofs::get_peers_found_returns_peers_with_issued_token`); get_peers projects closest IPv4 and IPv4-mapped IPv6 nodes with the issued token, returns NativeIpv6Node on native IPv6, and never mutates the table (`harness bitmagnet_dht::dht_responder::proofs::get_peers_closest_nodes_projects_or_returns_ipv6_error`); announce_peer rejects missing hashes or mismatched tokens with zero table writes, and on match records exactly one PutHash for the authorized hash and implied/explicit port without panicking (`harness bitmagnet_dht::dht_responder::proofs::announce_peer_requires_matching_token_and_records_exact_endpoint`); Responder success composes a y=r response envelope, clears request fields, and offers discovery for the exact requester node without panicking (`harness bitmagnet_dht::dht_dispatch::proofs::dispatch_success_composes_response_and_offers_discovery`); Protocol errors compose a y=r error envelope, clear request fields, and never trigger discovery (`harness bitmagnet_dht::dht_dispatch::proofs::dispatch_protocol_error_composes_error_without_discovery`); Native IPv6 local failures retain their typed cause, compose a generic 202 server error reply, and never trigger discovery (`harness bitmagnet_dht::dht_dispatch::proofs::dispatch_local_failure_composes_server_error_without_discovery`); Overload refusal envelopes preserve destination and transaction_id, clear request fields, and return code 201 without panicking (`harness bitmagnet_dht::reply::proofs::too_many_requests_reply_is_total_and_exact`)
+- **Not proven:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`: Drives the Tokio select loop, socket receiver, semaphore permits, and reply/refusal senders according to `step.rs` and `failed_receive.rs`. Covered at level 3 by `driver dht_loop::*`, Semguard `rule dht-loop`, and `planted/paths.toml`, with explicit assumptions below.
+- **Assumed:** The async supervisor loop routes every receive/answer/stop event through `step::Memory::after`, keeps reply send failures non-fatal, and releases each query permit on completion (`bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs::DhtConcurrentSupervisor`, watched by `driver dht_loop::dht_loop`, `driver dht_loop::dht_loop_replies_fail`, `rule dht-loop`, `planted/paths.toml: a refusal that cannot be sent ends all refusals`, `planted/paths.toml: a reply that cannot be sent is not counted`, `planted/paths.toml: a reply keeps its place after its end`)
+- **Refused:** L2: 13 in the same campaigns; L3: 3 in the same campaigns; 19 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** CI plants bugs in `step.rs`, `failed_receive.rs`, `dht_responder.rs`, `dht_dispatch.rs`, and `reply.rs` via `kani_controls.py` and requires the corresponding Kani proofs to refuse each; `dht_concurrent_supervisor.rs` loop assumptions are watched by `driver dht_loop::*`, `rule dht-loop`, and `planted/paths.toml`.
+- **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Kani proofs on `dht_responder.rs`, `dht_dispatch.rs`, and `reply.rs` cover arbitrary IPv4/IPv6 endpoints, all query methods, optional/zero IDs, arbitrary i64 ports, token match/mismatch, and 0-or-1 table entries; `dht-decoder` separately proves inbound decoding never panics.
+- **Missing:** Nothing for level 5 on loop steps, failure waits, responder decisions, dispatch composition, and refusal envelopes. Async Tokio task/socket wiring in `dht_concurrent_supervisor.rs` is listed under `unproven` and `assumes` and checked by the driver; MD5 token derivation (`announce_token.rs`) and wire encoding (`krpc.rs`) remain tested at level 3.
+- **Architecture:** Done: `step.rs`, `failed_receive.rs`, `dht_responder.rs`, `dht_dispatch.rs`, and `reply.rs` separate pure decisions from sockets, clocks, MD5 hashing, and Tokio tasks.
+- **Way to L5:** Kani on loop transitions, failure backoff, responder query/effect decisions, dispatch envelope composition, and overload refusal construction, paired with Spock driver coverage on the async supervisor.
+- **Done when:** The harnesses run in CI. A loop that ends at a datagram, one that never gives up, a wait of nothing, a place that is never free again, wrong argument precedence, writes on invalid announce tokens, wrong port selection, discovery on error, swapped response classes, and wrong overload codes are each refused.
+- **Depends on:** [#221](https://github.com/dashed/bitmagnet/issues/221)
 
 ### dht-routing-tree
 
@@ -965,17 +969,17 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/process_torrent_pg.rs`, `bitmagnet-queue/src/purge.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
+- **Choke points:** Semguard's rule [`queue-one-owner`](../../../bitmagnet-rs/.semguard/rules/queue-one-owner.dl); `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/purge.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/both_workers.spock`, `docs/dev/rust-rewrite/spec/queue_ownership.spock`, `docs/dev/rust-rewrite/spec/queue_standby.spock`, `docs/dev/rust-rewrite/spec/expired_jobs.spock`
 - **Evidence:** `model both_workers::*`, `model queue_ownership::*`, `model queue_standby::*`, `model expired_jobs::*`, `driver both_workers::*`, `driver expired_jobs::*`
 - **Evidence from elsewhere:** `driver queue_standby::*`: Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust
 - **Refused:** L2: 15 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines.
-- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried.
-- **Architecture:** All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own.
-- **Way to L4:** One statement with the admission as its parameter. `Held` is used up by the settle.
+- **Missing:** A job whose process dies is not counted as tried.
+- **Architecture:** Done: all five claim statements share `claim_select_sql!` in `claim.rs`, and `Held`/`Claimed` refuse a second settle at compile time.
+- **Way to L4:** One claim macro in `claim.rs`, `ClaimSql` gated to `claim.rs`, and linear `Held`/`Claimed` consumed by settlement.
 - **Done when:** `SKIP LOCKED` on jobs is left in one file, and a second settle does not compile.
 - **Depends on:** [#53](https://github.com/dashed/bitmagnet/issues/53)
 
@@ -1978,11 +1982,9 @@ Still open:
 - `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`: What an answer to a ping changes, and how the worker ends: [#224](https://github.com/dashed/bitmagnet/issues/224).
 - `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`: To which of the workers a discovered node goes, and what is dropped if there is no room: [#224](https://github.com/dashed/bitmagnet/issues/224).
 - `bitmagnet-dht/src/dht_discovery.rs`: What happens with a discovered node if nobody has room for it: [#224](https://github.com/dashed/bitmagnet/issues/224).
-- `bitmagnet-dht/src/dht_dispatch.rs`: Which message is a query, and which reply belongs to which question: [#221](https://github.com/dashed/bitmagnet/issues/221).
 - `bitmagnet-dht/src/dht_info_hash_deduper.rs`: Which sampled hashes count as known already. That the cells of the filter are right is `filter-cells`: [#224](https://github.com/dashed/bitmagnet/issues/224).
 - `bitmagnet-dht/src/dht_oldest_node_find_producer.rs`: Which old nodes are asked for other nodes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
 - `bitmagnet-dht/src/dht_oldest_node_ping_producer.rs`: Which old nodes are asked whether they are still there, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
-- `bitmagnet-dht/src/dht_responder.rs`: What each query is answered, and what it changes in the tables: [#221](https://github.com/dashed/bitmagnet/issues/221).
 - `bitmagnet-dht/src/dht_runtime.rs`: How a question to a node ends, and what is still waited for at the end: [#220](https://github.com/dashed/bitmagnet/issues/220).
 - `bitmagnet-dht/src/dht_runtime_health.rs`: When the DHT counts as working: [#232](https://github.com/dashed/bitmagnet/issues/232).
 - `bitmagnet-dht/src/dht_sample_infohashes_producer.rs`: Which nodes are asked for a sample of hashes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).

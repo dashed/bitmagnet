@@ -176,15 +176,41 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         source: SocketAddr,
         message: &KrpcMessage,
     ) -> Result<MessageReturn, DhtResponderError> {
+        self.respond_with_requester(source, message)
+            .map(|(response, _)| response)
+    }
+
+    pub(crate) fn respond_with_requester(
+        &self,
+        source: SocketAddr,
+        message: &KrpcMessage,
+    ) -> Result<(MessageReturn, Id20), DhtResponderError> {
+        self.respond_with_token(
+            source,
+            message,
+            |local_id, info_hash, requester_id, source| {
+                self.announce_token
+                    .issue(local_id, info_hash, requester_id, source)
+            },
+        )
+    }
+
+    fn respond_with_token(
+        &self,
+        source: SocketAddr,
+        message: &KrpcMessage,
+        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
+    ) -> Result<(MessageReturn, Id20), DhtResponderError> {
         let args = message.args.as_ref().ok_or_else(missing_arguments)?;
-        match message.query.as_bytes() {
+        let response = match message.query.as_bytes() {
             b"ping" => Ok(empty_return(self.local_id)),
             b"find_node" => self.respond_find_node(args),
-            b"get_peers" => self.respond_get_peers(source, args),
-            b"announce_peer" => self.respond_announce_peer(source, args),
+            b"get_peers" => self.respond_get_peers(source, args, issue_token),
+            b"announce_peer" => self.respond_announce_peer(source, args, issue_token),
             b"sample_infohashes" => self.respond_sample_infohashes(),
             _ => Err(method_unknown()),
-        }
+        }?;
+        Ok((response, args.id))
     }
 
     fn respond_find_node(&self, args: &MessageArgs) -> Result<MessageReturn, DhtResponderError> {
@@ -200,26 +226,23 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         args: &MessageArgs,
+        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
     ) -> Result<MessageReturn, DhtResponderError> {
         let info_hash = required_id(args.info_hash)?;
         let mut response = empty_return(self.local_id);
         match self.table.get_hash_or_closest_nodes(info_hash) {
             DhtResponderLookup::Found { peers } => {
-                response.values = Some(
-                    peers
-                        .into_iter()
-                        .map(|peer| compact_addr(peer.addr))
-                        .collect(),
-                );
+                let mut values = Vec::with_capacity(peers.len());
+                for peer in peers {
+                    values.push(compact_addr(peer.addr));
+                }
+                response.values = Some(values);
             }
             DhtResponderLookup::ClosestNodes(nodes) => {
                 response.nodes = project_nodes(nodes)?;
             }
         }
-        response.token = Some(
-            self.announce_token
-                .issue(self.local_id, info_hash, args.id, source),
-        );
+        response.token = Some(issue_token(self.local_id, info_hash, args.id, source));
         Ok(response)
     }
 
@@ -227,11 +250,10 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         args: &MessageArgs,
+        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
     ) -> Result<MessageReturn, DhtResponderError> {
         let info_hash = required_id(args.info_hash)?;
-        let expected_token = self
-            .announce_token
-            .issue(self.local_id, info_hash, args.id, source);
+        let expected_token = issue_token(self.local_id, info_hash, args.id, source);
         if args.token != expected_token {
             return Err(invalid_token());
         }
@@ -272,11 +294,11 @@ fn project_nodes(nodes: Vec<RoutingNode>) -> Result<Option<Vec<CompactNode>>, Dh
     if nodes.is_empty() {
         return Ok(None);
     }
-    nodes
-        .into_iter()
-        .map(compact_ipv4_node)
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
+    let mut projected = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        projected.push(compact_ipv4_node(node)?);
+    }
+    Ok(Some(projected))
 }
 
 fn compact_ipv4_node(node: RoutingNode) -> Result<CompactNode, DhtResponderError> {
@@ -346,6 +368,671 @@ fn empty_return(id: Id20) -> MessageReturn {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use std::cell::Cell;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+
+    use super::*;
+
+    struct ProofTable<
+        const HAS_NODE: bool,
+        const HAS_PEER: bool = false,
+        const HAS_SAMPLE: bool = false,
+    > {
+        origin: Id20,
+        node: RoutingNode,
+        found_peer: KTableHashPeer,
+        lookup_is_found: bool,
+        sample_hash: Id20,
+        total_hashes: i64,
+        closest_calls: Cell<usize>,
+        lookup_calls: Cell<usize>,
+        batch_calls: Cell<usize>,
+        last_put_hash: Cell<Option<(Id20, SocketAddr)>>,
+    }
+
+    // SAFETY: Kani proofs run single-threaded; DhtResponderTable requires Sync.
+    unsafe impl<const N: bool, const P: bool, const S: bool> Sync for ProofTable<N, P, S> {}
+
+    impl<const N: bool, const P: bool, const S: bool> ProofTable<N, P, S> {
+        fn new(origin: Id20) -> Self {
+            Self {
+                origin,
+                node: RoutingNode {
+                    id: Id20::ZERO,
+                    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                },
+                found_peer: KTableHashPeer {
+                    addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                },
+                lookup_is_found: false,
+                sample_hash: Id20::ZERO,
+                total_hashes: 0,
+                closest_calls: Cell::new(0),
+                lookup_calls: Cell::new(0),
+                batch_calls: Cell::new(0),
+                last_put_hash: Cell::new(None),
+            }
+        }
+    }
+
+    impl<const HAS_NODE: bool, const HAS_PEER: bool, const HAS_SAMPLE: bool> DhtResponderTable
+        for ProofTable<HAS_NODE, HAS_PEER, HAS_SAMPLE>
+    {
+        fn origin(&self) -> Id20 {
+            self.origin
+        }
+
+        fn closest_nodes(&self, _id: Id20) -> Vec<RoutingNode> {
+            self.closest_calls.set(self.closest_calls.get() + 1);
+            if HAS_NODE {
+                vec![self.node]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn get_hash_or_closest_nodes(&self, _id: Id20) -> DhtResponderLookup {
+            self.lookup_calls.set(self.lookup_calls.get() + 1);
+            if self.lookup_is_found {
+                DhtResponderLookup::Found {
+                    peers: if HAS_PEER {
+                        vec![self.found_peer]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            } else {
+                DhtResponderLookup::ClosestNodes(if HAS_NODE {
+                    vec![self.node]
+                } else {
+                    Vec::new()
+                })
+            }
+        }
+
+        fn batch_command(&self, commands: &[KTableCommand]) {
+            self.batch_calls.set(self.batch_calls.get() + 1);
+            if let [KTableCommand::PutHash { id, peers }] = commands {
+                if let [peer] = peers.as_slice() {
+                    self.last_put_hash.set(Some((*id, peer.addr)));
+                }
+            }
+        }
+
+        fn sample_hashes_and_nodes(&self) -> DhtResponderSample {
+            DhtResponderSample {
+                hashes: if HAS_SAMPLE {
+                    vec![self.sample_hash]
+                } else {
+                    Vec::new()
+                },
+                nodes: if HAS_NODE {
+                    vec![self.node]
+                } else {
+                    Vec::new()
+                },
+                total_hashes: self.total_hashes,
+            }
+        }
+    }
+
+    fn any_id() -> Id20 {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = kani::any();
+        bytes[19] = kani::any();
+        Id20::from(bytes)
+    }
+
+    fn any_source_addr(is_v6: bool) -> SocketAddr {
+        if !is_v6 {
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any()),
+                kani::any(),
+            ))
+        } else {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(
+                    kani::any(),
+                    kani::any(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    kani::any(),
+                    kani::any(),
+                ),
+                kani::any(),
+                kani::any(),
+                kani::any(),
+            ))
+        }
+    }
+
+    fn any_present_node(kind: u8) -> RoutingNode {
+        match kind {
+            0 => RoutingNode {
+                id: any_id(),
+                addr: SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any()),
+                    kani::any(),
+                )),
+            },
+            1 => RoutingNode {
+                id: any_id(),
+                addr: SocketAddr::V6(SocketAddrV6::new(
+                    Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any())
+                        .to_ipv6_mapped(),
+                    kani::any(),
+                    kani::any(),
+                    kani::any(),
+                )),
+            },
+            _ => {
+                let first: u16 = kani::any_where(|&s: &u16| s != 0);
+                RoutingNode {
+                    id: any_id(),
+                    addr: SocketAddr::V6(SocketAddrV6::new(
+                        Ipv6Addr::new(first, kani::any(), 0, 0, 0, 0, kani::any(), kani::any()),
+                        kani::any(),
+                        kani::any(),
+                        kani::any(),
+                    )),
+                }
+            }
+        }
+    }
+
+    fn optional_id_for_kind(kind: u8) -> Option<Id20> {
+        match kind {
+            0 => None,
+            1 => Some(Id20::ZERO),
+            _ => {
+                let id = any_id();
+                kani::assume(id != Id20::ZERO);
+                Some(id)
+            }
+        }
+    }
+
+    fn is_protocol_err(err: &DhtResponderError, code: i64, msg: &[u8]) -> bool {
+        matches!(
+            err,
+            DhtResponderError::Protocol(error)
+                if error.code == code && error.message.as_bytes() == msg
+        )
+    }
+
+    fn base_args(requester_id: Id20) -> MessageArgs {
+        MessageArgs {
+            id: requester_id,
+            info_hash: None,
+            target: None,
+            token: ByteString::default(),
+            port: None,
+            implied_port: false,
+            want: None,
+            no_seed: 0,
+            scrape: 0,
+        }
+    }
+
+    fn query_message(query: &[u8], args: Option<MessageArgs>) -> KrpcMessage {
+        KrpcMessage {
+            transaction_id: ByteString::default(),
+            message_type: ByteString::new(b"q".to_vec()),
+            query: ByteString::new(query.to_vec()),
+            args,
+            response: None,
+            error: None,
+            observed_addr: None,
+            read_only: false,
+            client_id: ByteString::default(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn missing_args_and_unknown_methods_never_panic_or_mutate_table() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let source = any_source_addr(kani::any());
+        let responder =
+            DhtResponder::with_token_secret(ProofTable::<false>::new(local_id), [0; 20], 10);
+
+        let method: u8 = kani::any_where(|&m: &u8| m < 7);
+        let query: &[u8] = match method {
+            0 => b"ping",
+            1 => b"find_node",
+            2 => b"get_peers",
+            3 => b"announce_peer",
+            4 => b"sample_infohashes",
+            5 => b"",
+            _ => b"vote",
+        };
+        let has_args: bool = kani::any();
+        kani::assume(!has_args || method == 0 || method >= 5);
+
+        let args = has_args.then(|| base_args(requester_id));
+        let message = query_message(query, args);
+        let mut token_called = false;
+        let result = responder.respond_with_token(source, &message, |_, _, _, _| {
+            token_called = true;
+            ByteString::default()
+        });
+
+        assert!(
+            responder.table.batch_calls.get() == 0,
+            "missing args, ping, and unknown methods never mutate the table"
+        );
+        assert!(!token_called, "no token is issued");
+        if !has_args {
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, PROTOCOL_ERROR, b"missing arguments")),
+                "missing arguments takes precedence over every method"
+            );
+            kani::cover!(method == 0, "missing args on ping");
+            kani::cover!(method == 6, "missing args on unknown method");
+        } else if method == 0 {
+            let Ok((response, got_requester)) = &result else {
+                panic!("ping returns local id and requester id");
+            };
+            assert!(*got_requester == requester_id, "requester id preserved");
+            assert!(response.id == local_id, "ping returns local id");
+            assert!(response.nodes.is_none(), "ping returns no nodes");
+            assert!(response.values.is_none(), "ping returns no values");
+            assert!(response.token.is_none(), "ping returns no token");
+            kani::cover!(true, "ping succeeds");
+        } else {
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, METHOD_UNKNOWN, b"method Unknown")),
+                "unknown methods return protocol error 204"
+            );
+            kani::cover!(method == 5, "empty method unknown");
+            kani::cover!(method == 6, "non-empty method unknown");
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+
+    fn expected_node_projection(node: RoutingNode) -> Result<CompactNode, RoutingNode> {
+        match node.addr {
+            SocketAddr::V4(addr) => Ok(CompactNode {
+                id: node.id,
+                addr: CompactAddr {
+                    ip: IpAddr::V4(*addr.ip()),
+                    port: addr.port(),
+                },
+            }),
+            SocketAddr::V6(addr) => match addr.ip().to_ipv4_mapped() {
+                Some(ip) => Ok(CompactNode {
+                    id: node.id,
+                    addr: CompactAddr {
+                        ip: IpAddr::V4(ip),
+                        port: addr.port(),
+                    },
+                }),
+                None => Err(node),
+            },
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn find_node_projects_nodes_or_returns_ipv6_error() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let source = any_source_addr(false);
+        let target_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let node_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let node = any_present_node(node_kind);
+
+        let mut table = ProofTable::<true>::new(local_id);
+        table.node = node;
+        let responder = DhtResponder::with_token_secret(table, [0; 20], 10);
+
+        let mut args = base_args(requester_id);
+        args.target = optional_id_for_kind(target_kind);
+        let message = query_message(b"find_node", Some(args));
+        let result = responder.respond_with_token(source, &message, |_, _, _, _| {
+            unreachable!("find_node never issues announce tokens")
+        });
+
+        assert!(
+            responder.table.batch_calls.get() == 0,
+            "find_node never mutates the table"
+        );
+        if target_kind < 2 {
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, PROTOCOL_ERROR, b"missing arguments")),
+                "missing or zero target fails before table lookup"
+            );
+            assert!(
+                responder.table.closest_calls.get() == 0,
+                "table is not queried on invalid target"
+            );
+            kani::cover!(target_kind == 0, "find_node missing target");
+            kani::cover!(target_kind == 1, "find_node zero target");
+        } else {
+            match (&result, expected_node_projection(node)) {
+                (Ok((response, got_requester)), Ok(expected)) => {
+                    assert!(*got_requester == requester_id, "requester id preserved");
+                    assert!(response.id == local_id, "local id preserved");
+                    assert!(response.interval.is_none(), "find_node has no interval");
+                    assert!(response.samples.is_none(), "find_node has no samples");
+                    let Some([actual]) = response.nodes.as_deref() else {
+                        panic!("projected nodes match");
+                    };
+                    assert!(*actual == expected, "projected node matches");
+                    kani::cover!(node_kind == 0, "find_node ipv4");
+                    kani::cover!(node_kind == 1, "find_node ipv4-mapped ipv6");
+                }
+                (Err(DhtResponderError::NativeIpv6Node(actual)), Err(expected)) => {
+                    assert!(*actual == expected, "native IPv6 node returns typed error");
+                    kani::cover!(node_kind == 2, "find_node native ipv6 error");
+                }
+                _ => panic!("projection outcome must match node address family"),
+            }
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn sample_infohashes_projects_nodes_or_returns_ipv6_error() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let source = any_source_addr(false);
+        let interval: i64 = kani::any();
+        let total_hashes: i64 = kani::any();
+        let node_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let node = any_present_node(node_kind);
+        let sample_hash = any_id();
+
+        let mut table = ProofTable::<true, false, true>::new(local_id);
+        table.node = node;
+        table.sample_hash = sample_hash;
+        table.total_hashes = total_hashes;
+        let responder = DhtResponder::with_token_secret(table, [0; 20], interval);
+
+        let message = query_message(b"sample_infohashes", Some(base_args(requester_id)));
+        let result = responder.respond_with_token(source, &message, |_, _, _, _| {
+            unreachable!("sample_infohashes never issues announce tokens")
+        });
+
+        assert!(
+            responder.table.batch_calls.get() == 0,
+            "sample_infohashes never mutates the table"
+        );
+        match (&result, expected_node_projection(node)) {
+            (Ok((response, got_requester)), Ok(expected)) => {
+                assert!(*got_requester == requester_id, "requester id preserved");
+                assert!(response.id == local_id, "local id preserved");
+                assert!(response.interval == Some(interval), "interval preserved");
+                assert!(response.num == Some(total_hashes), "num preserved");
+                let Some([actual]) = response.nodes.as_deref() else {
+                    panic!("projected nodes match");
+                };
+                assert!(*actual == expected, "projected node matches");
+                let Some([actual_sample]) = response.samples.as_deref() else {
+                    panic!("samples preserved");
+                };
+                assert!(*actual_sample == sample_hash, "sample hash preserved");
+                kani::cover!(node_kind == 0, "sample ipv4");
+                kani::cover!(node_kind == 1, "sample ipv4-mapped ipv6");
+            }
+            (Err(DhtResponderError::NativeIpv6Node(actual)), Err(expected)) => {
+                assert!(*actual == expected, "native IPv6 node returns typed error");
+                kani::cover!(node_kind == 2, "sample_infohashes native ipv6 error");
+            }
+            _ => panic!("projection outcome must match node address family"),
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn get_peers_found_returns_peers_with_issued_token() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let source = any_source_addr(kani::any());
+        let hash_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let peer = KTableHashPeer {
+            addr: any_source_addr(kani::any()),
+        };
+
+        let mut table = ProofTable::<false, true>::new(local_id);
+        table.lookup_is_found = true;
+        table.found_peer = peer;
+        let responder = DhtResponder::with_token_secret(table, [0; 20], 10);
+
+        let mut args = base_args(requester_id);
+        let info_hash = optional_id_for_kind(hash_kind);
+        args.info_hash = info_hash;
+        let message = query_message(b"get_peers", Some(args));
+        let token_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let mut issued_for = None;
+
+        let result = responder.respond_with_token(source, &message, |l, ih, req, src| {
+            issued_for = Some((l, ih, req, src));
+            ByteString::new(token_bytes.to_vec())
+        });
+
+        assert!(
+            responder.table.batch_calls.get() == 0,
+            "get_peers never mutates the table"
+        );
+        if hash_kind < 2 {
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, PROTOCOL_ERROR, b"missing arguments")),
+                "missing or zero info_hash returns missing arguments"
+            );
+            assert!(responder.table.lookup_calls.get() == 0, "no table lookup");
+            assert!(issued_for.is_none(), "no token issued on invalid info_hash");
+            kani::cover!(hash_kind == 0, "get_peers missing info_hash");
+            kani::cover!(hash_kind == 1, "get_peers zero info_hash");
+        } else {
+            let valid_hash = info_hash.unwrap();
+            let Ok((response, got_requester)) = &result else {
+                panic!("valid get_peers lookup must succeed");
+            };
+            assert!(*got_requester == requester_id, "requester id preserved");
+            assert!(response.id == local_id, "local id preserved");
+            assert!(
+                issued_for == Some((local_id, valid_hash, requester_id, source)),
+                "token issued for exact query inputs"
+            );
+            assert!(
+                response
+                    .token
+                    .as_ref()
+                    .is_some_and(|t| t.as_bytes() == token_bytes.as_slice()),
+                "get_peers response carries issued token"
+            );
+            assert!(response.nodes.is_none(), "found peers omits closest nodes");
+            let Some([actual]) = response.values.as_deref() else {
+                panic!("found peers projected into values");
+            };
+            assert!(
+                actual.ip == peer.addr.ip() && actual.port == peer.addr.port(),
+                "found peers projected into values"
+            );
+            kani::cover!(true, "get_peers found peer");
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn get_peers_closest_nodes_projects_or_returns_ipv6_error() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let source = any_source_addr(false);
+        let node_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let node = any_present_node(node_kind);
+
+        let mut table = ProofTable::<true, false>::new(local_id);
+        table.lookup_is_found = false;
+        table.node = node;
+        let responder = DhtResponder::with_token_secret(table, [0; 20], 10);
+
+        let mut args = base_args(requester_id);
+        let valid_hash = optional_id_for_kind(2).unwrap();
+        args.info_hash = Some(valid_hash);
+        let message = query_message(b"get_peers", Some(args));
+        let token_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let mut issued_for = None;
+
+        let result = responder.respond_with_token(source, &message, |l, ih, req, src| {
+            issued_for = Some((l, ih, req, src));
+            ByteString::new(token_bytes.to_vec())
+        });
+
+        assert!(
+            responder.table.batch_calls.get() == 0,
+            "get_peers never mutates the table"
+        );
+        match (&result, expected_node_projection(node)) {
+            (Ok((response, got_requester)), Ok(expected)) => {
+                assert!(*got_requester == requester_id, "requester id preserved");
+                assert!(response.id == local_id, "local id preserved");
+                assert!(response.values.is_none(), "closest nodes omits values");
+                assert!(
+                    issued_for == Some((local_id, valid_hash, requester_id, source)),
+                    "token issued for exact query inputs"
+                );
+                assert!(
+                    response
+                        .token
+                        .as_ref()
+                        .is_some_and(|t| t.as_bytes() == token_bytes.as_slice()),
+                    "get_peers response carries issued token"
+                );
+                let Some([actual]) = response.nodes.as_deref() else {
+                    panic!("closest nodes projected");
+                };
+                assert!(*actual == expected, "closest node matches projection");
+                kani::cover!(node_kind == 0, "get_peers closest node ipv4");
+                kani::cover!(node_kind == 1, "get_peers closest node ipv4-mapped");
+            }
+            (Err(DhtResponderError::NativeIpv6Node(actual)), Err(expected)) => {
+                assert!(
+                    *actual == expected,
+                    "native IPv6 closest node returns typed error"
+                );
+                kani::cover!(node_kind == 2, "get_peers native ipv6 node error");
+            }
+            _ => panic!("get_peers closest nodes outcome must match projection"),
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn announce_peer_requires_matching_token_and_records_exact_endpoint() {
+        let local_id = any_id();
+        let requester_id = any_id();
+        let is_v6: bool = kani::any();
+        let source = any_source_addr(is_v6);
+        let hash_kind: u8 = kani::any_where(|&k: &u8| k < 3);
+        let info_hash = optional_id_for_kind(hash_kind);
+        let expected_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let token_matches: bool = kani::any();
+        let supplied_bytes = if token_matches {
+            expected_bytes
+        } else {
+            let other = [kani::any::<u8>(), kani::any::<u8>()];
+            kani::assume(other != expected_bytes);
+            other
+        };
+        let implied_port: bool = kani::any();
+        let port: Option<i64> = kani::any::<bool>().then(kani::any);
+
+        let responder =
+            DhtResponder::with_token_secret(ProofTable::<false>::new(local_id), [0; 20], 10);
+        let mut args = base_args(requester_id);
+        args.info_hash = info_hash;
+        args.token = ByteString::new(supplied_bytes.to_vec());
+        args.implied_port = implied_port;
+        args.port = port;
+        let message = query_message(b"announce_peer", Some(args));
+
+        let result = responder.respond_with_token(source, &message, |_, _, _, _| {
+            ByteString::new(expected_bytes.to_vec())
+        });
+
+        if hash_kind < 2 {
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, PROTOCOL_ERROR, b"missing arguments")),
+                "missing or zero info_hash rejected"
+            );
+            assert!(
+                responder.table.batch_calls.get() == 0,
+                "rejected announce never mutates table"
+            );
+            kani::cover!(hash_kind == 0, "announce missing info_hash");
+        } else if !token_matches {
+            assert!(
+                responder.table.batch_calls.get() == 0,
+                "invalid token never mutates table"
+            );
+            assert!(
+                matches!(&result, Err(err) if is_protocol_err(err, PROTOCOL_ERROR, b"invalid token")),
+                "invalid token rejected"
+            );
+            kani::cover!(true, "announce invalid token");
+        } else {
+            let valid_hash = info_hash.unwrap();
+            let Ok((response, got_requester)) = &result else {
+                panic!("valid announce succeeds with empty return");
+            };
+            assert!(*got_requester == requester_id, "requester id preserved");
+            assert!(response.id == local_id, "local id preserved");
+            assert!(
+                responder.table.batch_calls.get() == 1,
+                "valid announce writes exactly one batch command"
+            );
+            let expected_port = if implied_port {
+                source.port()
+            } else {
+                port.map_or(source.port(), |p| p as u16)
+            };
+            let expected_addr = match source {
+                SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), expected_port)),
+                SocketAddr::V6(v6) => {
+                    SocketAddr::V6(SocketAddrV6::new(*v6.ip(), expected_port, 0, v6.scope_id()))
+                }
+            };
+            assert!(
+                responder.table.last_put_hash.get() == Some((valid_hash, expected_addr)),
+                "valid announce records authorized hash and exact endpoint"
+            );
+            kani::cover!(
+                implied_port && port.is_some_and(|p| (p as u16) != source.port()),
+                "implied_port overrides explicit port"
+            );
+            kani::cover!(
+                !implied_port && port.is_some_and(|p| p < 0),
+                "negative explicit port truncates without panic"
+            );
+            kani::cover!(
+                !implied_port && port.is_none(),
+                "omitted explicit port falls back to source port"
+            );
+            kani::cover!(
+                matches!(source, SocketAddr::V6(v6) if v6.scope_id() != 0),
+                "ipv6 scope id preserved"
+            );
+        }
+        std::mem::forget(result);
+        std::mem::forget(message);
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
