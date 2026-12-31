@@ -63,6 +63,7 @@ REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
 RACER = "bitmagnet-db", "src/racer.rs", "racer::proofs"
+BEST = "bitmagnet-search", "src/best.rs", "best::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1168,6 +1169,33 @@ CONTROLS = {
          "a successful second statement wins after a first error",
          ("Ok(answer) => (Ok(answer), Second::Won),",
           "Ok(answer) => (Ok(answer), Second::Lost),")),
+    ],
+    BEST: [
+        ("a limit is applied before IDs are compared",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("    (kept, Some(cutoff))\n}",
+          "    (kept.min(limit), Some(cutoff))\n}")),
+        ("ties at the cutoff rank are dropped",
+         "compact_best_retains_top_limit_and_every_tie_at_cutoff",
+         "every document at or above the cutoff must be kept before IDs are compared",
+         ("if rank_of(&items[idx]) >= cutoff {",
+          "if rank_of(&items[idx]) > cutoff {")),
+        ("ascending order keeps larger values first",
+         "turn_orders_descending_and_ascending_and_is_its_own_inverse",
+         "ascending order puts smaller values first",
+         ("Order::Asc => !value,",
+          "Order::Asc => value,")),
+        ("only the page itself is kept in doubt without ties",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "before must count strictly better documents",
+         ("    let before = items.partition_point(|it| rank_of(it) > first);\n    let end = items.partition_point(|it| rank_of(it) >= last);",
+          "    let before = page.start;\n    let end = items.len().min(page.end);")),
+        ("in_doubt_window drops ties at the end of the page",
+         "in_doubt_window_isolates_exact_tie_window_for_page",
+         "end must include every document tied with page end",
+         ("let end = items.partition_point(|it| rank_of(it) >= last);",
+          "let end = items.partition_point(|it| rank_of(it) > last);")),
     ],
 }
 

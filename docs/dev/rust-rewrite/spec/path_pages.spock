@@ -226,6 +226,16 @@ model pages_of_two {
     const PAGE = 2;
 }
 
+model pages_through_many_changes {
+    ..pages;
+    const CHANGES = 20;
+}
+
+model pages_of_two_through_many_changes {
+    ..pages_of_two;
+    const CHANGES = 30;
+}
+
 model bug_by_place_repeats {
     ..pages;
     const DESIGN = ByPlace;
