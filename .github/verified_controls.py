@@ -5,6 +5,7 @@ import py_compile
 import re
 import tempfile
 from contextlib import redirect_stdout
+from fnmatch import fnmatchcase
 from io import BytesIO, StringIO
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -420,6 +421,31 @@ def control_judge():
         jobs = verified.spare("ghcr.yml", "push")
         if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
             yield f"only the images {jobs} are there: expected {expected}"
+    # Multiple publish legs (or a matrix publish job) may wait or fail on a push, and skip on a PR.
+    saved = verified.COUNTS, verified.PUBLISHES, verified.ELSEWHERE
+    try:
+        verified.COUNTS = {"rust.yml": {"clippy", "test"}}
+        verified.PUBLISHES = {"rust.yml": {"publish digest-authoritative images (*)"}}
+        verified.ELSEWHERE = {"publish digest-authoritative images": {"pull_request"}}
+        base_checks = [{"name": name, "status": "completed", "conclusion": "success"} for name in ("clippy", "test")]
+        spared = verified.spare("rust.yml", "push")
+        for expected, extra in (
+                (True, [{"name": "publish digest-authoritative images (graphql)", "status": "queued", "conclusion": None},
+                        {"name": "publish digest-authoritative images (dht-crawler)", "status": "completed", "conclusion": "failure"}]),
+                (True, [{"name": "publish digest-authoritative images", "status": "completed", "conclusion": "skipped"}]),
+                (False, [{"name": "publish digest-authoritative images (graphql)", "status": "queued", "conclusion": None},
+                         {"name": "publish digest-authoritative images (graphql)", "status": "completed", "conclusion": "failure"}]),
+                (False, [{"name": "publish digest-authoritative images (graphql)", "status": "queued", "conclusion": None},
+                         {"name": "unexpected", "status": "completed", "conclusion": "success"}])):
+            got = verified.without(spared, "rust.yml", "push", run, base_checks + extra)[0]["status"] == "completed"
+            if got != expected:
+                yield f"matrix publish checks {extra}: expected {expected}"
+        if not verified.may_skip({"name": "publish digest-authoritative images", "conclusion": "skipped"}, "pull_request"):
+            yield "skipped matrix publish job was rejected on pull_request"
+        if verified.may_skip({"name": "publish digest-authoritative images", "conclusion": "skipped"}, "push"):
+            yield "skipped matrix publish job was allowed on push by ELSEWHERE"
+    finally:
+        verified.COUNTS, verified.PUBLISHES, verified.ELSEWHERE = saved
 
 
 def control_started_by_hand():
@@ -1356,18 +1382,24 @@ def control_workflows():
                 asks.add(called[job[1]])
             if re.search(r"github\.(event_name|ref)\b", condition(part)):
                 elsewhere.add(called[job[1]])
+            in_a_matrix = "\n    strategy:" in part and "${{" not in called[job[1]]
             if "docker buildx imagetools " in part:
-                publishes[path.name] = called[job[1]]
+                publishes.setdefault(path.name, set()).add(called[job[1]] + " (*)" * in_a_matrix)
             else:
-                in_a_matrix = "\n    strategy:" in part and "${{" not in called[job[1]]
                 counts.setdefault(path.name, set()).add(called[job[1]] + " (*)" * in_a_matrix)
         if re.search(r"(?m)^  (push|pull_request):", text) and any(
                 verified.filters(text, event) is not None for event in ("push", "pull_request")):
             listed.add(re.search(r'(?m)^name: "?(.+?)"?$', text)[1])
     if asks != verified.DECIDERS:
         yield f"DECIDERS is not what asks changed.py: {asks ^ verified.DECIDERS}"
-    if publishes != verified.PUBLISHES:
-        yield f"PUBLISHES is not what publishes an image: {publishes.items() ^ verified.PUBLISHES.items()}"
+    if publishes.keys() != verified.PUBLISHES.keys():
+        yield f"PUBLISHES is not about the same workflows: {publishes.keys() ^ verified.PUBLISHES.keys()}"
+    for name, jobs in verified.PUBLISHES.items():
+        there = publishes.get(name, set())
+        missing = {job for job in there if not any(fnmatchcase(job, pattern) for pattern in jobs)}
+        unused = {pattern for pattern in jobs if not any(fnmatchcase(job, pattern) for job in there)}
+        if missing or unused:
+            yield f"PUBLISHES[{name!r}] does not match what publishes an image: missing={missing}, unused={unused}"
     if verified.COUNTS.keys() != verified.PUBLISHES.keys():
         yield "COUNTS and PUBLISHES are not about the same workflows"
     for name, jobs in verified.COUNTS.items():
@@ -1377,8 +1409,10 @@ def control_workflows():
                    "something. A job that only publishes an image belongs into PUBLISHES")
         for job in sorted(jobs - there):
             yield f'{name} no longer has the job "{job}". Take it out of COUNTS["{name}"] in .github/verified.py'
-    if elsewhere != verified.ELSEWHERE.keys():
-        yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
+    missing_elsewhere = {job for job in elsewhere if not any(fnmatchcase(job, pattern) for pattern in verified.ELSEWHERE)}
+    unused_elsewhere = {pattern for pattern in verified.ELSEWHERE if not any(fnmatchcase(job, pattern) for job in elsewhere)}
+    if missing_elsewhere or unused_elsewhere:
+        yield f"ELSEWHERE is not what depends on the event: missing={missing_elsewhere}, unused={unused_elsewhere}"
     yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
     yield from wrong_jobs_by_hand(*((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND))
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
@@ -1520,7 +1554,7 @@ def wrong_jobs_by_hand(starts, needed):
     can, parts = jobs_by_hand(needed), jobs_of(needed)
     for job, name in names(needed).items():
         part = parts[job]
-        if name == verified.PUBLISHES[verified.LISTS]:
+        if any(fnmatchcase(name, pattern.removesuffix(" (*)")) for pattern in verified.PUBLISHES[verified.LISTS]):
             if condition(part) != ("success() && github.repository == 'dashed/bitmagnet' && "
                                    f"github.event_name == 'push' && github.ref == 'refs/heads/{verified.MAIN}'"):
                 yield f"rust.yml: {job} must only publish a successful push to the main line"
