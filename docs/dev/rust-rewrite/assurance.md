@@ -96,7 +96,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
-| Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
+| Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | L1, L2, L3 | L3 | P1 |
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
@@ -1541,15 +1541,18 @@ What the manifest names is complete and on disk, whenever the power fails.
 
 Folding layers of the file search never changes an answer, and a deleted torrent never comes back.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/layers.rs`, `bitmagnet-rs/crates/bitmagnet-parquet/src/small_fold.rs`
 - **Programs:** `bitmagnet-parquet`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases. The histories of `parquet-publish` compare folded files with PostgreSQL too, but a small merge does the work of DuckDB there.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Missing:** The algebra of layers, and generated histories against it.
-- **Architecture:** The rule for which layer wins stands in one place, for the tool and for the search.
-- **Way to L3:** Lean: laying layers over each other is associative, and folding any run of them changes nothing. The definition also runs, beside the real SQL.
+- **Now:** L1, L2, L3. `parquet_layers.spock` specifies and model-checks the base/delta/tombstone layer algebra and fold invariance, `layers::eval_layers` owns the canonical evaluation shared by `small_fold::merge`, and `generated parquet_layers` verifies that unfolded, folded, and base-merged Parquet files all agree with the algebra.
+- **Specification:** `docs/dev/rust-rewrite/spec/parquet_layers.spock`
+- **Evidence:** `model parquet_layers::*`, `generated parquet_layers`
+- **Refused:** L2: 3 in the same campaigns; 3 bugs planted in the code by [`planted/parquet-layers.toml`](spec/planted/parquet-layers.toml), when somebody starts them
+- **About the controls:** Three broken models in `parquet_layers.spock` (`bug_fold_drops_tombstones`, `bug_older_layer_wins`, `bug_delete_does_not_hide_older`) fail the expected-view invariant, and three planted bugs in `layers.rs` / `small_fold.rs` (`planted/parquet-layers.toml`) are caught by `generated parquet_layers`.
+- **Bounds:** The Spock model explores all combinations of 2 torrents, 2 versions, and up to 4 layers (base + deltas, with adjacent folds). The Ephyra campaign runs 48 generated histories of 4–10 operations (inserts, recrawls, deletes, reinserts after delete, segment folds, and base merges) over 4 torrents and 3 file-set versions on real Parquet files.
+- **Missing:** Nothing for level 3 on in-memory layer folding. External DuckDB SQL merge parity stays covered by the ignored Docker `merge_memory` integration test.
+- **Architecture:** Done: extracted canonical `layers::eval_layers`, specified `parquet_layers.spock`, and added Ephyra generated histories against real Parquet files (`generated parquet_layers`) with 3 planted controls.
+- **Way to L3:** Spock model checking of layer algebra + Ephyra generated histories comparing the pure algebra against real unfolded, folded, and merged Parquet files.
 - **Done when:** Generated layers give the same answer from the definition, the unfolded and the folded files.
 - **Depends on:** parquet-publish, [#101](https://github.com/dashed/bitmagnet/issues/101)
 

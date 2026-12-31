@@ -1,0 +1,34 @@
+# Planted bugs in Parquet layer evaluation and folding caught by generated parquet_layers histories.
+
+[programs.parquet]
+cargo = "-p bitmagnet-parquet --lib"
+
+[[bugs]]
+name = "eval_layers does not remove tombstoned torrents from older layers"
+file = "crates/bitmagnet-parquet/src/layers.rs"
+edits = [
+  { old = "                    torrents.remove(&hash);\n", new = "" },
+]
+caught_by = [
+  { program = "parquet", test = "layers::histories::generated_layers_match_unfolded_folded_and_merged_files", property = "parquet_layers", message = "diverged from algebra" },
+]
+
+[[bugs]]
+name = "eval_layers applies layers newest-first instead of oldest-first"
+file = "crates/bitmagnet-parquet/src/layers.rs"
+edits = [
+  { old = "    for layer in layers {\n", new = "    for layer in layers.iter().rev() {\n" },
+]
+caught_by = [
+  { program = "parquet", test = "layers::histories::generated_layers_match_unfolded_folded_and_merged_files", property = "parquet_layers", message = "diverged from algebra" },
+]
+
+[[bugs]]
+name = "folding segments drops tombstones for deleted torrents"
+file = "crates/bitmagnet-parquet/src/small_fold.rs"
+edits = [
+  { old = "    if is_segment {\n        for hash in &changed {\n            sinks.push_deleted(hash)?;\n        }\n    }\n", new = "    let _ = &changed;\n" },
+]
+caught_by = [
+  { program = "parquet", test = "layers::histories::generated_layers_match_unfolded_folded_and_merged_files", property = "parquet_layers", message = "diverged from algebra" },
+]
