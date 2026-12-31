@@ -1607,6 +1607,10 @@ jobs:
           (cd "$RUNNER_TEMP/before/bitmagnet-rs" && cargo build -p bitmagnet-parquet)
           echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/before/bitmagnet-rs/target/debug/bitmagnet-parquet" \
             >> "$GITHUB_ENV"
+      - name: Compare generated Parquet layer histories with the layer algebra
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: cargo test --manifest-path bitmagnet-rs/Cargo.toml -p bitmagnet-parquet --lib layers::histories
       # The real program, on a disk that loses what was not synced.
       - name: Run the Parquet store's failures and histories on PostgreSQL
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
