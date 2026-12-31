@@ -71,28 +71,253 @@ impl<T: DhtResponderTable> DhtDispatcher<T> {
     /// total under that routing precondition.
     #[must_use]
     pub fn dispatch(&self, source: SocketAddr, request: &KrpcMessage) -> DhtDispatchOutcome {
-        match self.responder.respond(source, request) {
-            Ok(response) => {
-                if let Some(discovery) = &self.discovery {
-                    let args = request
-                        .args
-                        .as_ref()
-                        .expect("a successful DHT response requires request arguments");
-                    let _offer = discovery.offer(RoutingNode {
-                        id: args.id,
-                        addr: source,
-                    });
-                }
-                DhtDispatchOutcome::Reply(compose_response(source, request, response))
+        let outcome = self.responder.respond_with_requester(source, request);
+        compose_outcome(source, request, outcome, |node| {
+            if let Some(discovery) = &self.discovery {
+                let _offer = discovery.offer(node);
             }
-            Err(DhtResponderError::Protocol(error)) => {
-                DhtDispatchOutcome::Reply(compose_error(source, request, error))
-            }
-            Err(cause @ DhtResponderError::NativeIpv6Node(_)) => DhtDispatchOutcome::LocalFailure {
-                reply: compose_error(source, request, generic_server_error()),
-                cause,
-            },
+        })
+    }
+}
+
+fn compose_outcome(
+    source: SocketAddr,
+    request: &KrpcMessage,
+    outcome: Result<(crate::MessageReturn, crate::Id20), DhtResponderError>,
+    on_success: impl FnOnce(RoutingNode),
+) -> DhtDispatchOutcome {
+    match outcome {
+        Ok((response, requester_id)) => {
+            on_success(RoutingNode {
+                id: requester_id,
+                addr: source,
+            });
+            DhtDispatchOutcome::Reply(compose_response(source, request, response))
         }
+        Err(DhtResponderError::Protocol(error)) => {
+            DhtDispatchOutcome::Reply(compose_error(source, request, error))
+        }
+        Err(cause @ DhtResponderError::NativeIpv6Node(_)) => DhtDispatchOutcome::LocalFailure {
+            reply: compose_error(source, request, generic_server_error()),
+            cause,
+        },
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    use super::*;
+    use crate::{ByteString, Id20, KrpcError, MessageReturn};
+
+    fn any_source(is_v6: bool) -> SocketAddr {
+        if !is_v6 {
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any()),
+                kani::any(),
+            ))
+        } else {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(
+                    kani::any(),
+                    kani::any(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    kani::any(),
+                    kani::any(),
+                ),
+                kani::any(),
+                kani::any(),
+                kani::any(),
+            ))
+        }
+    }
+
+    fn any_id() -> Id20 {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = kani::any();
+        bytes[19] = kani::any();
+        Id20::from(bytes)
+    }
+
+    fn base_request(tx_bytes: [u8; 2]) -> KrpcMessage {
+        KrpcMessage {
+            transaction_id: ByteString::new(tx_bytes.to_vec()),
+            message_type: ByteString::new(b"q".to_vec()),
+            query: ByteString::new(b"p".to_vec()),
+            args: None,
+            response: None,
+            error: None,
+            observed_addr: None,
+            read_only: kani::any(),
+            client_id: ByteString::new(b"B".to_vec()),
+        }
+    }
+
+    fn assert_common_envelope(reply: &DhtReply, source: SocketAddr, tx_bytes: &[u8; 2]) {
+        assert!(
+            reply.destination == source,
+            "reply destination matches source"
+        );
+        assert!(
+            reply.message.transaction_id.as_bytes() == tx_bytes.as_slice(),
+            "transaction id preserved"
+        );
+        assert!(
+            reply.message.message_type.as_bytes() == b"r",
+            "reply envelope uses y=r"
+        );
+        assert!(reply.message.query.is_empty(), "request query cleared");
+        assert!(reply.message.args.is_none(), "request args cleared");
+        assert!(
+            reply.message.observed_addr.is_none(),
+            "observed_addr cleared"
+        );
+        assert!(!reply.message.read_only, "read_only cleared");
+        assert!(reply.message.client_id.is_empty(), "client_id cleared");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn dispatch_success_composes_response_and_offers_discovery() {
+        let is_v6: bool = kani::any();
+        let source = any_source(is_v6);
+        let tx_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let request = base_request(tx_bytes);
+        let requester_id = any_id();
+        let local_id = any_id();
+        let outcome = Ok((
+            MessageReturn {
+                id: local_id,
+                nodes: None,
+                nodes6: None,
+                token: None,
+                values: None,
+                interval: None,
+                num: None,
+                samples: None,
+                seeders_bloom: None,
+                peers_bloom: None,
+            },
+            requester_id,
+        ));
+
+        let mut offered = None;
+        let dispatched = compose_outcome(source, &request, outcome, |node| {
+            offered = Some(node);
+        });
+        assert_common_envelope(dispatched.reply(), source, &tx_bytes);
+        let DhtDispatchOutcome::Reply(reply) = &dispatched else {
+            panic!("dispatch outcome class must match responder outcome");
+        };
+        assert!(
+            offered
+                == Some(RoutingNode {
+                    id: requester_id,
+                    addr: source
+                }),
+            "discovery offered on responder success"
+        );
+        assert!(
+            reply
+                .message
+                .response
+                .as_ref()
+                .is_some_and(|r| r.id == local_id),
+            "success carries response body"
+        );
+        assert!(reply.message.error.is_none(), "success has no error body");
+        kani::cover!(!is_v6, "responder success ipv4");
+        kani::cover!(is_v6, "responder success ipv6");
+        std::mem::forget(dispatched);
+        std::mem::forget(request);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn dispatch_protocol_error_composes_error_without_discovery() {
+        let is_v6: bool = kani::any();
+        let source = any_source(is_v6);
+        let tx_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let request = base_request(tx_bytes);
+        let err_code: i64 = kani::any();
+        let outcome = Err(DhtResponderError::Protocol(KrpcError {
+            code: err_code,
+            message: ByteString::new(b"err".to_vec()),
+        }));
+
+        let mut offered = None;
+        let dispatched = compose_outcome(source, &request, outcome, |node| {
+            offered = Some(node);
+        });
+        assert_common_envelope(dispatched.reply(), source, &tx_bytes);
+        let DhtDispatchOutcome::Reply(reply) = &dispatched else {
+            panic!("dispatch outcome class must match responder outcome");
+        };
+        assert!(offered.is_none(), "protocol error never triggers discovery");
+        assert!(
+            reply.message.response.is_none(),
+            "error has no response body"
+        );
+        assert!(
+            reply
+                .message
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == err_code),
+            "protocol error preserved"
+        );
+        kani::cover!(!is_v6, "protocol error ipv4");
+        kani::cover!(is_v6, "protocol error ipv6");
+        std::mem::forget(dispatched);
+        std::mem::forget(request);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn dispatch_local_failure_composes_server_error_without_discovery() {
+        let is_v6: bool = kani::any();
+        let source = any_source(is_v6);
+        let tx_bytes = [kani::any::<u8>(), kani::any::<u8>()];
+        let request = base_request(tx_bytes);
+        let native_node = RoutingNode {
+            id: any_id(),
+            addr: source,
+        };
+        let outcome = Err(DhtResponderError::NativeIpv6Node(native_node));
+
+        let mut offered = None;
+        let dispatched = compose_outcome(source, &request, outcome, |node| {
+            offered = Some(node);
+        });
+        assert_common_envelope(dispatched.reply(), source, &tx_bytes);
+        let DhtDispatchOutcome::LocalFailure { reply, cause } = &dispatched else {
+            panic!("dispatch outcome class must match responder outcome");
+        };
+        assert!(offered.is_none(), "local failure never triggers discovery");
+        assert!(
+            matches!(cause, DhtResponderError::NativeIpv6Node(node) if *node == native_node),
+            "local failure cause retained"
+        );
+        assert!(
+            reply.message.response.is_none(),
+            "local failure has no response body"
+        );
+        assert!(
+            reply
+                .message
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == 202 && e.message.as_bytes() == b"server error"),
+            "local failure sends generic server error 202"
+        );
+        kani::cover!(!is_v6, "local failure ipv4");
+        kani::cover!(is_v6, "local failure ipv6");
+        std::mem::forget(dispatched);
+        std::mem::forget(request);
     }
 }
 

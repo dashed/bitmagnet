@@ -91,6 +91,76 @@ pub(crate) fn generic_server_error() -> KrpcError {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn too_many_requests_reply_is_total_and_exact() {
+        let is_v6: bool = kani::any();
+        let destination = if !is_v6 {
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(kani::any(), kani::any(), kani::any(), kani::any()),
+                kani::any(),
+            ))
+        } else {
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(
+                    kani::any(),
+                    kani::any(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    kani::any(),
+                    kani::any(),
+                ),
+                kani::any(),
+                kani::any(),
+                kani::any(),
+            ))
+        };
+        let len: usize = kani::any_where(|&l: &usize| l <= 3);
+        let raw = [kani::any::<u8>(), kani::any::<u8>(), kani::any::<u8>()];
+        let tx = ByteString::new(raw[..len].to_vec());
+
+        let reply = DhtReply::too_many_requests(destination, tx);
+
+        assert!(reply.destination == destination, "destination preserved");
+        assert!(
+            reply.message.transaction_id.as_bytes() == &raw[..len],
+            "transaction id preserved"
+        );
+        assert!(
+            reply.message.message_type.as_bytes() == b"r",
+            "uses y=r envelope"
+        );
+        assert!(reply.message.response.is_none(), "no response body");
+        assert!(reply.message.query.is_empty(), "query cleared");
+        assert!(reply.message.args.is_none(), "args cleared");
+        assert!(
+            reply.message.observed_addr.is_none(),
+            "observed_addr cleared"
+        );
+        assert!(!reply.message.read_only, "read_only cleared");
+        assert!(reply.message.client_id.is_empty(), "client_id cleared");
+        let Some(error) = reply.message.error.as_ref() else {
+            panic!("too_many_requests must carry error body");
+        };
+        assert!(error.code == TOO_MANY_REQUESTS, "error code is 201");
+        assert!(
+            error.message.as_bytes() == b"too many requests",
+            "error message is exact"
+        );
+        kani::cover!(!is_v6 && len == 0, "ipv4 empty tx");
+        kani::cover!(is_v6 && len == 3, "ipv6 3-byte tx");
+        std::mem::forget(reply);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
