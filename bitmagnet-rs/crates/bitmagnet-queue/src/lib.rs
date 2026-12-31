@@ -43,7 +43,10 @@ pub mod worker;
 pub use admission::{Abilities, ProcessTorrentAdmission};
 pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchReport, PlannedBatch};
-pub use claim::Claim;
+pub use claim::{
+    Claim, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
+    ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
+};
 pub use cleanup::Cleanup;
 pub use cover::{AfterCommit, NotCovered};
 pub use error_text::without_url_queries;
@@ -59,11 +62,7 @@ pub use message::{
 };
 pub use pg::{ConsumeOutcome, DequeuedJob, QueuePgError, QueueStore, PROCESS_TORRENT_SHADOW};
 pub use plan_verdict::verdict_of;
-pub use process_torrent_pg::{
-    AdmittedConsumeOutcome, JobVerdict, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
-    ADMITTED_PROCESS_TORRENT_CLAIM_SQL, ORGANIC_PAYLOAD_PREDICATE,
-    ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
-};
+pub use process_torrent_pg::{AdmittedConsumeOutcome, JobVerdict};
 pub use producer_pg::{
     ensure_jobs_after_commit, ensure_jobs_due_now, ensure_jobs_statement,
     insert_job_idempotent_with_executor, insert_job_once, insert_jobs_strict_with_executor,

@@ -1,0 +1,67 @@
+# Compile-time controls for queue-one-owner: a claimed job cannot be settled or worked twice,
+# a held transaction cannot be forged outside mod held, and a handler cannot run without a
+# committed start note.
+
+[programs.queue]
+cargo = "-p bitmagnet-queue --lib"
+
+[[bugs]]
+name = "a claimed job is settled twice"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "        let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));\n", new = """
+        let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));
+        let _again = held.end(|_| {}, Plan::Ready(Settlement::Unchanged, ErrorText::new(""), Instead::Nothing), None);
+""" },
+]
+caught_by = [
+  { program = "queue", refused = "use of moved value: `held`" },
+]
+
+[[bugs]]
+name = "a claimed job is worked twice"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = """
+        claimed
+            .work(self.pool, handler, settles, stop.time_is_up())
+            .await
+""", new = """
+        let first = claimed
+            .work(self.pool, handler, settles, stop.time_is_up())
+            .await;
+        let _ = claimed.work(self.pool, |_| async { JobVerdict::Complete }, |_| {}, std::future::pending()).await;
+        first
+""" },
+]
+caught_by = [
+  { program = "queue", refused = "use of moved value: `claimed`" },
+]
+
+[[bugs]]
+name = "a held transaction is forged without claiming"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "        Ok(Some(Self {\n            held: Held::new(claim, settle, &job),", new = """
+        let _forged = Held {
+            claim,
+            settle,
+            id: job.id.clone(),
+            fingerprint: job.fingerprint.clone(),
+        };
+        Ok(Some(Self {
+            held: _forged,""" },
+]
+caught_by = [
+  { program = "queue", refused = "fields `claim`, `settle`, `id` and `fingerprint` of struct `Held` are private" },
+]
+
+[[bugs]]
+name = "a handler runs without a committed start note"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "            let started = note.commit(pool).await?;\n", new = "            let started = Started { _note: &note };\n" },
+]
+caught_by = [
+  { program = "queue", refused = "field `_note` of struct `Started` is private" },
+]
