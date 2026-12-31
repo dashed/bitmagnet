@@ -65,6 +65,7 @@ TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
+RACER = "bitmagnet-db", "src/racer.rs", "racer::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -795,6 +796,10 @@ CONTROLS = {
          ("for waiting in &mut self.waiting {",
           "let owns = self.waiting.contains(&Some(id));\n        for waiting in &mut self.waiting {"),
          ("if *waiting == Some(id) {", "if owns {")),
+        ("a second holder waits instead of returning no room",
+         "two_shares_never_exceed_the_limit_or_deadlock_waiting",
+         "two holders of the same kind never wait together",
+         ("if self.waiting[kind].is_some_and(|other| other != id) {", "if false {")),
     ],
     TRIAGE: [
         ("a missing row never reaches peers", "each_row_has_the_right_route",
@@ -1146,6 +1151,26 @@ CONTROLS = {
          "only_an_unanswered_commit_is_unknown", "statement failure is never unknown",
          ("BoundedError::Database(_) | BoundedError::TimedOut => Self::Failed,",
           "BoundedError::Database(_) => Self::Failed,\n            BoundedError::TimedOut => Self::Unknown,")),
+    ],
+    RACER: [
+        ("no connection is kept for second statements",
+         "connection_split_keeps_one_for_second_statements_whenever_possible",
+         "a multi-connection pool keeps one for second statements and the rest for reads",
+         ("let kept = usize::from(connections > 1);", "let kept = 0;")),
+        ("a single connection is reserved for second statements leaving none for reads",
+         "connection_split_keeps_one_for_second_statements_whenever_possible",
+         "a single-connection or empty pool keeps no connection for second statements",
+         ("let kept = usize::from(connections > 1);", "let kept = usize::from(connections >= 1);")),
+        ("both failures return the second error instead of the first",
+         "first_error_returns_second_answer_or_keeps_first_error",
+         "when both fail the first error is returned and reported as no answer",
+         ("Err(_) => (Err(first_error), Second::NoAnswer),",
+          "Err(second_error) => (Err(second_error), Second::NoAnswer),")),
+        ("second win after first error is reported as lost",
+         "first_error_returns_second_answer_or_keeps_first_error",
+         "a successful second statement wins after a first error",
+         ("Ok(answer) => (Ok(answer), Second::Won),",
+          "Ok(answer) => (Ok(answer), Second::Lost),")),
     ],
     RESPONDER: [
         ("unknown method is checked before missing arguments",

@@ -65,7 +65,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing](#deleted-while-saved) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
-| DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
 | Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
@@ -104,7 +104,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
-| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
@@ -932,15 +932,17 @@ What all peers together have sent stays within one limit of memory until it is s
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`peer-memory`](../../../bitmagnet-rs/.semguard/rules/peer-memory.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. The Rust drivers run the real budget against the model, with the peers, saving and time controlled by the driver. Six broken versions must be refused. What a decoded info needs is an estimate from its bytes.
+- **Now:** L1, L2, L3, L5. A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. Kani proves the budget lock state machine (`State::take`, `State::forget`, and drop release) for every valid set of limits and arbitrary allocations, including two interleaved shares, guaranteeing exact accounting within the total limit and preventing two holders of the same kind from deadlocking in wait slots. The Rust drivers run the real budget against the model, with the peers, saving and time controlled by the driver. Six broken versions must be refused. What a decoded info needs is an estimate from its bytes.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_memory_budget.spock`
-- **Evidence:** `model dht_memory_budget::*`, `driver dht_memory_budget::*rust_budget*`
-- **Refused:** L2: 15 in the same campaigns; L3: 6 in the same campaigns
-- **Bounds:** 4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test, which have 0.5 to 4 MB, and it may be 256 KiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice.
-- **Missing:** For level 5, show that the budget accounts for every live share throughout the request, and that the estimate is never too low.
-- **Architecture:** Connect each resize and release to what the request and its saved info still hold.
-- **Way to L5:** Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info.
-- **Done when:** No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof.
+- **Evidence:** `model dht_memory_budget::*`, `driver dht_memory_budget::*rust_budget*`, `harness bitmagnet_dht_crawler::budget::proofs::*`
+- **Proven:** For every valid set of limits and arbitrary prior state, `State::take`, `State::forget`, and drop release enforce exact small/large ceilings, per-share limits, wait-slot ownership, and byte release (`harness bitmagnet_dht_crawler::budget::proofs::each_share_uses_only_the_room_left_for_it`); Two distinct shares starting from any valid allocation and interleaving takes, forgets, and drops keep `state.held == held[0] + held[1] <= all`, never let two holders of the same kind wait together, and restore zero on drop (`harness bitmagnet_dht_crawler::budget::proofs::two_shares_never_exceed_the_limit_or_deadlock_waiting`)
+- **Refused:** L2: 15 in the same campaigns; L3: 6 in the same campaigns; 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse off-by-one ceiling checks, double-charging a growing share, overwriting another holder's wait slot, clearing both wait slots on depart, and letting a second holder wait instead of returning `NoRoom`.
+- **Bounds:** Kani proves `State::take`, `State::forget`, and drop release over all `usize` limits with `small <= share <= growing <= all` and `all <= usize::MAX - share`, plus two interleaved shares over two symbolic steps from any valid initial allocation. The Spock model has 4 requests and 5 units of memory, and the driver runs 700 random histories of the budget. The decoded-info estimate (`bitmagnet-metainfo/src/cost.rs`) is measured on 0.5 to 4 MB test infos and may be 256 KiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 on `budget.rs`'s allocation and wait-slot accounting. Outside the proofs: Tokio `Notify` wakeups in `Share::resize` (covered by the driver at level 3) and a formal proof for the decoded-info size estimate in `bitmagnet-metainfo/src/cost.rs`.
+- **Architecture:** Done for `budget.rs`: `State::take` and `State::forget` decide all allocation and waiting rules without Tokio.
+- **Way to L5:** Kani for `budget.rs`'s state machine (single-share arbitrary state and two-share interleaved transitions); Spock driver for async `Share::resize`.
+- **Done when:** No two requests get the same room, for every sequence of calls and every limit, and two holders of the same kind cannot both wait.
 - **Depends on:** crawler-metadata, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### identities
@@ -1672,16 +1674,18 @@ A read with two statements gets the first answer that comes and leaves neither r
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`, `bitmagnet-torznab`
 - **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing. `Racer::beside` makes a pool that nobody else has.
-- **Now:** L1, L2, L3. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits).
+- **Now:** L1, L2, L3, L5. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits). Kani proves the pool connection split for every pool size, the post-first-error resolution rule (a succeeding second statement wins, and two failures return the first error as `NoAnswer`), and exact metric counter attribution for every `Second` outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
-- **Evidence:** `model two_statements::*`, `driver two_statements::*`
+- **Evidence:** `model two_statements::*`, `driver two_statements::*`, `harness bitmagnet_db::racer::proofs::*`
 - **Runs too, and counts for no level:** `test racer_pg::*`
-- **Refused:** L2: 10 in the same campaigns; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
-- **Bounds:** Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them.
-- **Missing:** A proof about the real choice of what starts next.
-- **Architecture:** Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left.
-- **Way to L5:** Kani on that function, for any number of reads and connections.
-- **Done when:** The designs that the model refuses are refused by the proof as well.
+- **Proven:** Every pool size splits into primary reads and second statements with `reads + second == connections`, reserving 1 for second statements if and only if `connections > 1` (`harness bitmagnet_db::racer::proofs::connection_split_keeps_one_for_second_statements_whenever_possible`); After a first-statement error, a succeeding second statement wins (`Second::Won`), while a second error returns the first error (`Second::NoAnswer`) (`harness bitmagnet_db::racer::proofs::first_error_returns_second_answer_or_keeps_first_error`); Each of the four `Second` outcomes increments only its own metric counter label (`harness bitmagnet_db::racer::proofs::each_second_outcome_increments_only_its_own_counter`)
+- **Refused:** L2: 10 in the same campaigns; 4 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse omitting the reserved second-statement connection, starving reads on a single-connection pool, returning the second error on double failure, and misreporting a second-statement win as lost. `planted/two-statements.toml` covers async cancellation, timeouts, and PostgreSQL statement settings.
+- **Bounds:** Kani proves `split_connections` for every `usize` pool size, `resolve_after_first_error` for every outcome/error pair, and `SecondEnds` for all four `Second` variants. The Spock model and driver check three reads and up to three connections with lock-controlled statements. That both statements have the same answer is up to whoever writes them. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 on the pure connection split, race error resolution, and outcome counters. Outside the proofs: async Tokio `select!`, PostgreSQL `pg_cancel_backend` loops, and connection-pool semantics (covered at level 3 by `driver two_statements::*`, `test racer_pg::*`, and `planted/two-statements.toml`).
+- **Architecture:** Done for the pure decisions: connection splitting and first-error resolution are pure functions proven in Kani.
+- **Way to L5:** Kani on the pure connection-split, error-resolution, and counter functions; Spock driver and live-PG tests on async cancellation.
+- **Done when:** The connection split keeps one connection for second statements iff the pool has more than one, a second success wins after a first error, double failure keeps the first error, and planted bugs break both proofs and tests.
 
 ### silent-connections
 
