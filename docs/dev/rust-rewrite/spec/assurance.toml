@@ -2793,16 +2793,29 @@ promise = "Whatever moment of a job PostgreSQL falls silent at, the poll ends, n
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs", "bitmagnet-rs/crates/bitmagnet-db/src/bounded/resting.rs"]
 spec = ["docs/dev/rust-rewrite/spec/silent_claims.spock"]
 programs = ["bitmagnet-processor", "bitmagnet-queue"]
-levels = [1, 2, 3]
-evidence = ["model silent_claims::*", "driver silent_claims::*", "test worker_pg::resting::*"]
-planted = ["planted/silent-claims.toml"]
-bounds = "One worker with three connections, three jobs, and six cases for a poll. PostgreSQL either answers throughout or falls silent on all connections at one of five points. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that."
-missing = "The `process_torrent_batch` worker is not driven through a silence. It has the same claim."
-change = "What a poll does after each answer or silence is decided by a function without I/O."
-technique = "Lean or Aeneas on that function."
-accept = "A design that keeps the claim's connection after a silence is refused by the proof."
+levels = [1, 2, 3, 5]
+evidence = [
+    "model silent_claims::*",
+    "driver silent_claims::*",
+    "test worker_pg::resting::*",
+    "harness bitmagnet_db::bounded::resting::proofs::*",
+    "harness bitmagnet_queue::claim::proofs::*",
+]
+planted = ["planted/silent-claims.toml", "kani_controls.py"]
+controls = "Six Kani controls in `kani_controls.py` (`RESTING` and `CLAIM_SILENCE`) mutate `go_on_fate`, `rollback_fate`, `drop_fate`, and `claim_work_disposition` across both owners; all six are refuted for the predicted assertion, alongside the seven planted bugs in `planted/silent-claims.toml`."
+bounds = "Spock and driven runs test one worker with three connections, three jobs, and six cases for a poll (silence at one of five points). Kani proves connection disposal in `resting.rs` and post-poll note/done/connection disposition in `claim.rs` across all boolean outcome combinations."
+state = "Kani proves `resting.rs` never returns a timed-out or silent connection to the pool and always spawns a bounded rollback or closes on drop, and proves `claim.rs` never keeps a claim connection after a poll, takes back the start note whenever `held.end` does not succeed, and reports done only after a committed terminal settlement."
+missing = "The `process_torrent_batch` worker is not driven through a silence (it shares `Claimed` and `Resting`), and async socket/PostgreSQL I/O remains covered by `driver silent_claims::*` and `worker_pg::resting::*`."
+change = "Done: extracted pure connection-disposal and post-poll disposition functions in `resting.rs` and `claim.rs` and proved them with Kani."
+technique = "Zero-stub Kani proofs and controls on `resting.rs` and `claim.rs` paired with Spock model/driver and PostgreSQL resting tests."
+accept = "A design that keeps the claim's connection after a silence or reports done without a committed settlement is refused by the proof."
 priority = "P2"
 target = 5
+[guarantee.states]
+"harness bitmagnet_db::bounded::resting::proofs::resting_go_on_and_rollback_never_return_silent_connection_to_pool" = "A timed-out or silent `go_on` or `roll_back` always closes the connection instead of returning it to the pool."
+"harness bitmagnet_db::bounded::resting::proofs::resting_drop_closes_or_spawns_bounded_rollback_for_every_held_connection" = "Dropping a `Resting` transaction with a held connection always spawns a bounded rollback in a Tokio runtime or closes it immediately without one."
+"harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done" = "Whenever `held.end` fails, times out, or hits silence, the start note is taken back and the worker never says done."
+"harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement" = "A finished poll never keeps the claim connection and reports done only after the handler ran and `held.end` committed a terminal settlement."
 [guarantee.only_in]
 '\.rest\(\)' = ["bitmagnet-queue/src/claim.rs"]
 
