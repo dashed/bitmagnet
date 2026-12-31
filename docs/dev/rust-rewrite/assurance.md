@@ -33,7 +33,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3, L4, L5 | L5 | P1 |
 | DHT messages | [Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped](#dht-limits) | L1, L2, L3, L5 | L5 | P2 |
-| DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
+| DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2, L3 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
 | DHT crawler | [The stage decision keeps a successful result, gives up a stopped question and distinguishes a busy address from an unanswered request and an empty get-peers answer](#node-question-end) | L5 | L5 | P1 |
@@ -286,14 +286,15 @@ Requests that wait for a busy address leave the places of the workers to the oth
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** none known
-- **Now:** L1, L2. The longest wait belongs to the limiter, so no caller can leave it out.
+- **Now:** L1, L2, L3. The longest wait belongs to the limiter, so no caller can leave it out, and `dht_busy_address.spock` drives the real `DhtOutboundRateLimiter` under a paused Tokio clock.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_busy_address.spock`
-- **Evidence:** `model dht_busy_address::*`
-- **Refused:** L2: 3 in the same campaigns
-- **Bounds:** 7 places, 2 busy addresses, and one tick for each request. The limit is for each address.
-- **Missing:** The model doesn't drive the Rust requester.
-- **Architecture:** None yet.
-- **Way to L3:** Drive the requester with the model.
+- **Evidence:** `model dht_busy_address::*`, `driver dht_busy_address::*`
+- **Refused:** L2: 3 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/dht-busy-address.toml`](spec/planted/dht-busy-address.toml), when somebody starts them
+- **About the controls:** Planted bugs in `DhtOutboundRateLimiter::reserve` (ignoring `longest_wait`, refusing too early) are in `planted/dht-busy-address.toml`, plus intentional driver controls `bug_real_dht_busy_address_waits_without_limit` and `bug_real_dht_busy_address_refuses_everybody` in `dht_busy_address.spock`.
+- **Bounds:** 7 places, 2 busy addresses, `LONGEST = 2` (1 turn/s under a paused Tokio clock), driven for 200 seeds of 40 steps against `DhtOutboundRateLimiter`.
+- **Missing:** Nothing for level 3. Full crawler concurrency integration with peer-wire workers stays tested separately in `crawler-limits`.
+- **Architecture:** Done: added Spock stdio driver (`rate_limit/drive.rs`, `drive-dht-busy-address.sh`) driving `DhtOutboundRateLimiter` against `dht_busy_address.spock`, with positive runs and negative controls.
+- **Way to L3:** Drive the real `DhtOutboundRateLimiter` with `spock test`.
 - **Done when:** It runs in CI, and a limiter without a longest wait is refused.
 
 ## DHT crawler
