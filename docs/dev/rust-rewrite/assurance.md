@@ -92,7 +92,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
-| Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | none | L3 | P2 |
+| Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
@@ -1450,18 +1450,17 @@ A write to a cell of the filter changes no other cell, a cell never goes below z
 
 The parsers and the classifier answer as Go's do.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-release/src/title.rs`, `bitmagnet-rs/crates/bitmagnet-model/src/enums.rs`, `bitmagnet-rs/crates/bitmagnet-fts/src/tokenizer.rs`, `bitmagnet-rs/crates/bitmagnet-fts/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-textmatch/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-textmatch/src/levenshtein.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** none. Both give the same answer to every generated input, and CI compares them. **That gives no level 3 yet**, because nothing shows that the comparison notices a parser that is wrong.
-- **Evidence:** none that gives a level
-- **Runs too, and counts for no level:** `generated classification`, `generated video_content`, `generated file_extension`, `generated title_*`, `generated best_title_match`, `generated search_query`, `generated search_tokens`
-- **Refused:** nothing yet
-- **About the controls:** Three bugs that the comparison once found in the Rust code, see [#23](https://github.com/dashed/bitmagnet/pull/23). They are fixed, so nothing shows it today.
+- **Now:** L3. Both give the same answer to every generated input, and CI compares them. Planted bugs in the classifier and each parser are caught by the Go-parity properties.
+- **Evidence:** `generated classification`, `generated video_content`, `generated file_extension`, `generated title_normalization`, `generated title_distance`, `generated best_title_match`, `generated search_query`, `generated search_tokens`
+- **Refused:** 8 bugs planted in the code by [`planted/parsers.toml`](spec/planted/parsers.toml), when somebody starts them
+- **About the controls:** Eight planted bugs in `planted/parsers.toml` (covering classification, video content parsing, file extension extraction, tokenization, tsquery translation, title normalization, Levenshtein distance, and best-match threshold) are each refused by the Go-parity tests, alongside three historical bugs fixed in [#23](https://github.com/dashed/bitmagnet/pull/23).
 - **Bounds:** 20,000 generated inputs for each. A fault that both have is not found.
-- **Missing:** A list of bugs planted in the parsers and the classifier that the comparison has to notice. Here Go is the specification.
+- **Missing:** Nothing for level 3. Here Go is the specification; a fault shared by both Go and Rust is outside parity testing.
 - **Architecture:** None.
-- **Way to L3:** A list in `planted/` for this comparison.
+- **Way to L3:** A list in `planted/parsers.toml` verified against the Go live oracle.
 - **Done when:** The comparison notices each bug of that list.
 - **Depends on:** [#57](https://github.com/dashed/bitmagnet/issues/57)
 
