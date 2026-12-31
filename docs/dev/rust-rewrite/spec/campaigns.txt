@@ -1255,6 +1255,10 @@ driver dht_addresses::bug_real_dht_addresses_keeps_who_is_refused  works  diverg
 driver dht_addresses::bug_real_dht_addresses_refuses_everybody     works  diverges at State::connect in sent
 driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverges at State::is_asked in replies
 
+driver dht_busy_address::real_dht_busy_address                         works  ok in 200 runs, 3 of 3 actions
+driver dht_busy_address::bug_real_dht_busy_address_waits_without_limit works  diverges at State::request_for_a_busy_address in waiting
+driver dht_busy_address::bug_real_dht_busy_address_refuses_everybody   works  diverges at State::request_for_a_busy_address in waiting
+
 driver dht_table::real_dht_table                                 works  ok in 200 runs, 4 of 4 actions
 driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs, 4 of 4 actions
 driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs, 4 of 4 actions

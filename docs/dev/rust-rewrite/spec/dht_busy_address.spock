@@ -163,3 +163,28 @@ model bug_refuses_everybody {
     const REFUSES_EVERYBODY = true;
     expect = invariant(State::who_is_refused_came_too_late);
 }
+
+// The real DhtOutboundRateLimiter driven under a paused Tokio clock.
+test real_dht_busy_address {
+    model = busy_addresses;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-dht-busy-address.sh";
+    // LONGEST of the model (in seconds, with 1 turn/second).
+    args = ["2"];
+    seeds = 200;
+    steps = 40;
+}
+
+// Broken on purpose, so these must diverge.
+test bug_real_dht_busy_address_waits_without_limit {
+    ..real_dht_busy_address;
+    args = ["2", "no-limit"];
+    expect = diverges;
+}
+
+test bug_real_dht_busy_address_refuses_everybody {
+    ..real_dht_busy_address;
+    args = ["2", "refuses-everybody"];
+    expect = diverges;
+}
