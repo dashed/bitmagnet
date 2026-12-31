@@ -721,8 +721,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish-graphql:
-    name: publish digest-authoritative GraphQL API image
+  publish-images:
+    name: publish digest-authoritative images
     if: >-
       success() &&
       github.repository == 'dashed/bitmagnet' &&
@@ -730,6 +730,9 @@ jobs:
       github.ref == 'refs/heads/alberto/my-fork'
     needs:
       - docker-graphql
+      - docker-process-torrent-batch
+      - docker-process-torrent-worker
+      - docker-dht-crawler
       - clippy
       - test
       - live-go-parity
@@ -744,54 +747,64 @@ jobs:
       - lean
       - crawler-network
       - crawler-silence
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - graphql
+          - process-torrent-batch
+          - process-torrent-worker
+          - dht-crawler
     runs-on: ubuntu-latest
     timeout-minutes: 10 # the longest took 1.0
     permissions:
       packages: write
     env:
-      IMAGE_REPOSITORY: ghcr.io/dashed/bitmagnet-graphql
-      BUILD_ARTIFACT_NAME: ${{ needs.docker-graphql.outputs.artifact-name }}
-      BUILDER_ATTEMPT: ${{ needs.docker-graphql.outputs.builder-attempt }}
-      SOURCE_COMMIT: ${{ needs.docker-graphql.outputs.source-commit }}
-      SOURCE_TREE: ${{ needs.docker-graphql.outputs.source-tree }}
-      EXPECTED_ARCHIVE_SHA256: ${{ needs.docker-graphql.outputs.archive-sha256 }}
-      EXPECTED_IMAGE_ID: ${{ needs.docker-graphql.outputs.image-id }}
+      IMAGE_KEY: ${{ matrix.image }}
+      IMAGE_REPOSITORY: ghcr.io/dashed/bitmagnet-${{ matrix.image }}
+      BUILD_ARTIFACT_NAME: ${{ needs[format('docker-{0}', matrix.image)].outputs.artifact-name }}
+      BUILDER_ATTEMPT: ${{ needs[format('docker-{0}', matrix.image)].outputs.builder-attempt }}
+      SOURCE_COMMIT: ${{ needs[format('docker-{0}', matrix.image)].outputs.source-commit }}
+      SOURCE_TREE: ${{ needs[format('docker-{0}', matrix.image)].outputs.source-tree }}
+      EXPECTED_ARCHIVE_SHA256: ${{ needs[format('docker-{0}', matrix.image)].outputs.archive-sha256 }}
+      EXPECTED_IMAGE_ID: ${{ needs[format('docker-{0}', matrix.image)].outputs.image-id }}
     steps:
       - name: Download verified image artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           # Use the builder's output verbatim. A failed-job retry increments the
           # publisher attempt without rerunning a successful builder.
-          name: ${{ needs.docker-graphql.outputs.artifact-name }}
-          path: ${{ runner.temp }}/bitmagnet-graphql-image
+          name: ${{ needs[format('docker-{0}', matrix.image)].outputs.artifact-name }}
+          path: ${{ runner.temp }}/bitmagnet-${{ matrix.image }}-image
       - name: Verify and load exact smoked image
-        working-directory: ${{ runner.temp }}/bitmagnet-graphql-image
+        working-directory: ${{ runner.temp }}/bitmagnet-${{ matrix.image }}-image
         run: |
           test "$SOURCE_COMMIT" = "$GITHUB_SHA"
           printf '%s' "$BUILDER_ATTEMPT" | grep -Eq '^[1-9][0-9]*$'
           test "$BUILD_ARTIFACT_NAME" \
-            = "graphql-image-${SOURCE_COMMIT}-attempt-${BUILDER_ATTEMPT}"
+            = "${IMAGE_KEY}-image-${SOURCE_COMMIT}-attempt-${BUILDER_ATTEMPT}"
           printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           printf '%s' "$SOURCE_TREE" | grep -Eq '^[0-9a-f]{40}$'
           printf '%s' "$EXPECTED_ARCHIVE_SHA256" | grep -Eq '^[0-9a-f]{64}$'
           printf '%s' "$EXPECTED_IMAGE_ID" | grep -Eq '^sha256:[0-9a-f]{64}$'
-          printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA256" "bitmagnet-graphql.tar" \
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA256" "bitmagnet-${IMAGE_KEY}.tar" \
             | sha256sum --check --strict -
           jq -e \
+            --arg schema "bitmagnet.${IMAGE_KEY}-image-build/v1" \
             --arg commit "$SOURCE_COMMIT" \
             --arg tree "$SOURCE_TREE" \
             --arg imageId "$EXPECTED_IMAGE_ID" \
             --arg archiveSha256 "$EXPECTED_ARCHIVE_SHA256" \
             --argjson builderAttempt "$BUILDER_ATTEMPT" \
-            '.schema == "bitmagnet.graphql-image-build/v1" and
+            '.schema == $schema and
              .sourceCommit == $commit and
              .sourceTree == $tree and
              .imageId == $imageId and
              .archiveSha256 == $archiveSha256 and
              .builderAttempt == $builderAttempt' \
             build-receipt.json
-          docker image load --input bitmagnet-graphql.tar
-          test "$(docker image inspect --format '{{.Id}}' bitmagnet-graphql:ci)" \
+          docker image load --input "bitmagnet-${IMAGE_KEY}.tar"
+          test "$(docker image inspect --format '{{.Id}}' "bitmagnet-${IMAGE_KEY}:ci")" \
             = "$EXPECTED_IMAGE_ID"
       - name: Login to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -801,7 +814,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish and verify immutable digest
         id: publish
-        working-directory: ${{ runner.temp }}/bitmagnet-graphql-image
+        working-directory: ${{ runner.temp }}/bitmagnet-${{ matrix.image }}-image
         run: |
           image_ref="$IMAGE_REPOSITORY:$SOURCE_COMMIT"
           tag_state=pushed
@@ -815,7 +828,7 @@ jobs:
             cat "$inspect_error" >&2
             exit 1
           else
-            docker image tag bitmagnet-graphql:ci "$image_ref"
+            docker image tag "bitmagnet-${IMAGE_KEY}:ci" "$image_ref"
             docker image push "$image_ref"
             # The registry can acknowledge a push before the tag is readable.
             # Retry only that lookup. A failed push or a different error is final.
@@ -841,6 +854,7 @@ jobs:
           inspect="$(mktemp)"
           docker image inspect "$immutable_ref" | tee "$inspect"
           jq -e \
+            --arg imageKey "$IMAGE_KEY" \
             --arg commit "$SOURCE_COMMIT" \
             --arg tree "$SOURCE_TREE" \
             --arg imageId "$EXPECTED_IMAGE_ID" \
@@ -850,15 +864,32 @@ jobs:
               (.[0].RepoDigests | index($immutableRef)) != null and
               .[0].Os == "linux" and
               .[0].Architecture == "amd64" and
+              .[0].Config.User == "65532:65532" and
+              .[0].Config.Entrypoint == ["/usr/local/bin/bitmagnet-" + $imageKey] and
               .[0].Config.Labels["org.opencontainers.image.revision"] == $commit and
               .[0].Config.Labels["io.bitmagnet.source-tree"] == $tree and
-              .[0].Config.Labels["io.bitmagnet.graphql-mode"] == "read-default" and
-              .[0].Config.Labels["io.bitmagnet.graphql-read-contract"] == "read-only/v1" and
-              .[0].Config.Labels["io.bitmagnet.graphql-mutation-contract"] == "torrent-tags/opt-in-writer/v1" and
-              .[0].Config.Labels["io.bitmagnet.graphql-queue-mutation-contract"] == "queue-admin/opt-in-writer/v1" and
-              .[0].Config.Labels["io.bitmagnet.graphql-torrent-delete-mutation-contract"] == "torrent-delete/opt-in-blocking-writer/v1" and
               (.[0].Config.Env | index("BITMAGNET_SOURCE_COMMIT=" + $commit)) != null and
-              (.[0].Config.Env | index("BITMAGNET_SOURCE_TREE=" + $tree)) != null
+              (.[0].Config.Env | index("BITMAGNET_SOURCE_TREE=" + $tree)) != null and
+              (
+                if $imageKey == "graphql" then
+                  .[0].Config.Labels["io.bitmagnet.graphql-mode"] == "read-default" and
+                  .[0].Config.Labels["io.bitmagnet.graphql-read-contract"] == "read-only/v1" and
+                  .[0].Config.Labels["io.bitmagnet.graphql-mutation-contract"] == "torrent-tags/opt-in-writer/v1" and
+                  .[0].Config.Labels["io.bitmagnet.graphql-queue-mutation-contract"] == "queue-admin/opt-in-writer/v1" and
+                  .[0].Config.Labels["io.bitmagnet.graphql-torrent-delete-mutation-contract"] == "torrent-delete/opt-in-blocking-writer/v1"
+                elif $imageKey == "process-torrent-batch" then
+                  .[0].Config.Labels["io.bitmagnet.queue-consumer"] == "process_torrent_batch" and
+                  .[0].Config.Labels["io.bitmagnet.queue-consumer-contract"] == "process_torrent_batch/v1"
+                elif $imageKey == "process-torrent-worker" then
+                  .[0].Config.Labels["io.bitmagnet.queue-consumer"] == "process_torrent" and
+                  .[0].Config.Labels["io.bitmagnet.queue-consumer-contract"] == "process_torrent/v1"
+                elif $imageKey == "dht-crawler" then
+                  .[0].Config.StopSignal == "SIGTERM" and
+                  (.[0].Config.ExposedPorts | keys) == ["3333/tcp", "3334/udp", "9090/tcp"]
+                else
+                  false
+                end
+              )
             ' "$inspect"
 
           final_tag_inspect="$(docker buildx imagetools inspect "$image_ref")"
@@ -867,8 +898,14 @@ jobs:
             | awk '$1 == "Digest:" { print $2; exit }')"
           test "$final_tag_digest" = "$digest"
 
+          if [ "$IMAGE_KEY" = "graphql" ]; then
+            receipt_schema="bitmagnet.graphql-image-publication/v2"
+          else
+            receipt_schema="bitmagnet.${IMAGE_KEY}-image-publication/v1"
+          fi
+
           jq -n \
-            --arg schema "bitmagnet.graphql-image-publication/v2" \
+            --arg schema "$receipt_schema" \
             --arg imageRepository "$IMAGE_REPOSITORY" \
             --arg tag "$SOURCE_COMMIT" \
             --arg tagRef "$image_ref" \
@@ -903,7 +940,7 @@ jobs:
               publisherAttempt: $publisherAttempt
             }' > publication-receipt.json
           {
-            echo '### GraphQL image publication'
+            echo "### Image publication (${IMAGE_KEY})"
             echo
             echo "- Source commit: \`$SOURCE_COMMIT\`"
             echo "- Source tree: \`$SOURCE_TREE\`"
@@ -917,8 +954,8 @@ jobs:
       - name: Upload publication receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: graphql-publication-${{ needs.docker-graphql.outputs.source-commit }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bitmagnet-graphql-image/publication-receipt.json
+          name: ${{ matrix.image }}-publication-${{ needs[format('docker-{0}', matrix.image)].outputs.source-commit }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bitmagnet-${{ matrix.image }}-image/publication-receipt.json
           if-no-files-found: error
           retention-days: 90
 
@@ -930,6 +967,13 @@ jobs:
       && contains(fromJSON(needs.images.outputs.build), 'process-torrent-batch')
     runs-on: ubuntu-latest
     timeout-minutes: 10 # the longest took 4.5
+    outputs:
+      artifact-name: ${{ steps.export.outputs.artifact-name }}
+      archive-sha256: ${{ steps.export.outputs.archive-sha256 }}
+      builder-attempt: ${{ steps.export.outputs.builder-attempt }}
+      image-id: ${{ steps.export.outputs.image-id }}
+      source-commit: ${{ steps.source.outputs.commit }}
+      source-tree: ${{ steps.source.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -978,6 +1022,52 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user 65532:65532 "$image" --help \
             | grep -F 'Usage: bitmagnet-process-torrent-batch'
+      - name: Export verified image for guarded publication
+        id: export
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          artifact_dir="$RUNNER_TEMP/bitmagnet-process-torrent-batch-image"
+          archive="$artifact_dir/bitmagnet-process-torrent-batch.tar"
+          builder_attempt="$GITHUB_RUN_ATTEMPT"
+          artifact_name="process-torrent-batch-image-${SOURCE_COMMIT}-attempt-${builder_attempt}"
+          printf '%s' "$builder_attempt" | grep -Eq '^[1-9][0-9]*$'
+          mkdir -p "$artifact_dir"
+          docker image save --output "$archive" bitmagnet-process-torrent-batch:ci
+          image_id="$(docker image inspect --format '{{.Id}}' bitmagnet-process-torrent-batch:ci)"
+          archive_sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          jq -n \
+            --arg schema "bitmagnet.process-torrent-batch-image-build/v1" \
+            --arg sourceCommit "$SOURCE_COMMIT" \
+            --arg sourceTree "$SOURCE_TREE" \
+            --arg imageId "$image_id" \
+            --arg archiveSha256 "$archive_sha256" \
+            --argjson builderAttempt "$builder_attempt" \
+            '{
+              schema: $schema,
+              sourceCommit: $sourceCommit,
+              sourceTree: $sourceTree,
+              imageId: $imageId,
+              archiveSha256: $archiveSha256,
+              builderAttempt: $builderAttempt
+            }' > "$artifact_dir/build-receipt.json"
+          printf '%s  %s\n' "$archive_sha256" "bitmagnet-process-torrent-batch.tar" \
+            > "$artifact_dir/bitmagnet-process-torrent-batch.tar.sha256"
+          {
+            echo "artifact-name=$artifact_name"
+            echo "archive-sha256=$archive_sha256"
+            echo "builder-attempt=$builder_attempt"
+            echo "image-id=$image_id"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload verified image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.export.outputs.artifact-name }}
+          path: ${{ runner.temp }}/bitmagnet-process-torrent-batch-image
+          if-no-files-found: error
+          retention-days: 1
 
   docker-process-torrent-worker:
     name: docker build and smoke (process_torrent worker)
@@ -987,6 +1077,13 @@ jobs:
       && contains(fromJSON(needs.images.outputs.build), 'process-torrent-worker')
     runs-on: ubuntu-latest
     timeout-minutes: 15 # the longest took 6.6
+    outputs:
+      artifact-name: ${{ steps.export.outputs.artifact-name }}
+      archive-sha256: ${{ steps.export.outputs.archive-sha256 }}
+      builder-attempt: ${{ steps.export.outputs.builder-attempt }}
+      image-id: ${{ steps.export.outputs.image-id }}
+      source-commit: ${{ steps.source.outputs.commit }}
+      source-tree: ${{ steps.source.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -1040,6 +1137,52 @@ jobs:
         working-directory: ${{ github.workspace }}
         timeout-minutes: 15
         run: bitmagnet-rs/docker/process-torrent-worker-memory.py bitmagnet-process-torrent-worker:ci
+      - name: Export verified image for guarded publication
+        id: export
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          artifact_dir="$RUNNER_TEMP/bitmagnet-process-torrent-worker-image"
+          archive="$artifact_dir/bitmagnet-process-torrent-worker.tar"
+          builder_attempt="$GITHUB_RUN_ATTEMPT"
+          artifact_name="process-torrent-worker-image-${SOURCE_COMMIT}-attempt-${builder_attempt}"
+          printf '%s' "$builder_attempt" | grep -Eq '^[1-9][0-9]*$'
+          mkdir -p "$artifact_dir"
+          docker image save --output "$archive" bitmagnet-process-torrent-worker:ci
+          image_id="$(docker image inspect --format '{{.Id}}' bitmagnet-process-torrent-worker:ci)"
+          archive_sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          jq -n \
+            --arg schema "bitmagnet.process-torrent-worker-image-build/v1" \
+            --arg sourceCommit "$SOURCE_COMMIT" \
+            --arg sourceTree "$SOURCE_TREE" \
+            --arg imageId "$image_id" \
+            --arg archiveSha256 "$archive_sha256" \
+            --argjson builderAttempt "$builder_attempt" \
+            '{
+              schema: $schema,
+              sourceCommit: $sourceCommit,
+              sourceTree: $sourceTree,
+              imageId: $imageId,
+              archiveSha256: $archiveSha256,
+              builderAttempt: $builderAttempt
+            }' > "$artifact_dir/build-receipt.json"
+          printf '%s  %s\n' "$archive_sha256" "bitmagnet-process-torrent-worker.tar" \
+            > "$artifact_dir/bitmagnet-process-torrent-worker.tar.sha256"
+          {
+            echo "artifact-name=$artifact_name"
+            echo "archive-sha256=$archive_sha256"
+            echo "builder-attempt=$builder_attempt"
+            echo "image-id=$image_id"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload verified image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.export.outputs.artifact-name }}
+          path: ${{ runner.temp }}/bitmagnet-process-torrent-worker-image
+          if-no-files-found: error
+          retention-days: 1
 
   docker-dht-observe:
     name: docker build and smoke (DHT observer)
@@ -1135,6 +1278,13 @@ jobs:
       && contains(fromJSON(needs.images.outputs.build), 'dht-crawler')
     runs-on: ubuntu-latest
     timeout-minutes: 20 # not measured
+    outputs:
+      artifact-name: ${{ steps.export.outputs.artifact-name }}
+      archive-sha256: ${{ steps.export.outputs.archive-sha256 }}
+      builder-attempt: ${{ steps.export.outputs.builder-attempt }}
+      image-id: ${{ steps.export.outputs.image-id }}
+      source-commit: ${{ steps.source.outputs.commit }}
+      source-tree: ${{ steps.source.outputs.tree }}
     services:
       postgres:
         image: postgres:16-alpine
@@ -1227,6 +1377,52 @@ jobs:
           test "$code" = 1
           logs="$(docker logs "$container" 2>&1)"
           grep -Eq "Goose migration head is $newest; required version $required([^0-9]|$)" <<< "$logs"
+      - name: Export verified image for guarded publication
+        id: export
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          artifact_dir="$RUNNER_TEMP/bitmagnet-dht-crawler-image"
+          archive="$artifact_dir/bitmagnet-dht-crawler.tar"
+          builder_attempt="$GITHUB_RUN_ATTEMPT"
+          artifact_name="dht-crawler-image-${SOURCE_COMMIT}-attempt-${builder_attempt}"
+          printf '%s' "$builder_attempt" | grep -Eq '^[1-9][0-9]*$'
+          mkdir -p "$artifact_dir"
+          docker image save --output "$archive" bitmagnet-dht-crawler:ci
+          image_id="$(docker image inspect --format '{{.Id}}' bitmagnet-dht-crawler:ci)"
+          archive_sha256="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          jq -n \
+            --arg schema "bitmagnet.dht-crawler-image-build/v1" \
+            --arg sourceCommit "$SOURCE_COMMIT" \
+            --arg sourceTree "$SOURCE_TREE" \
+            --arg imageId "$image_id" \
+            --arg archiveSha256 "$archive_sha256" \
+            --argjson builderAttempt "$builder_attempt" \
+            '{
+              schema: $schema,
+              sourceCommit: $sourceCommit,
+              sourceTree: $sourceTree,
+              imageId: $imageId,
+              archiveSha256: $archiveSha256,
+              builderAttempt: $builderAttempt
+            }' > "$artifact_dir/build-receipt.json"
+          printf '%s  %s\n' "$archive_sha256" "bitmagnet-dht-crawler.tar" \
+            > "$artifact_dir/bitmagnet-dht-crawler.tar.sha256"
+          {
+            echo "artifact-name=$artifact_name"
+            echo "archive-sha256=$archive_sha256"
+            echo "builder-attempt=$builder_attempt"
+            echo "image-id=$image_id"
+          } >> "$GITHUB_OUTPUT"
+      - name: Upload verified image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.export.outputs.artifact-name }}
+          path: ${{ runner.temp }}/bitmagnet-dht-crawler-image
+          if-no-files-found: error
+          retention-days: 1
 
   docker-torznab:
     name: docker build and smoke (Torznab server)

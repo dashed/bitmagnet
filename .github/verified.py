@@ -75,7 +75,7 @@ DECIDERS = {"which checks have to run", "which images have changed", "which lang
 # that somebody renames into one that publishes is missing there.
 PUBLISHES = {
     "ghcr.yml": {"Publish Docker multi-arch manifest"},
-    "rust.yml": {"publish digest-authoritative *"},
+    "rust.yml": {"publish digest-authoritative images (*)"},
     "schema-migrator.yml": {"publish digest-authoritative schema migrator image"},
 }
 COUNTS = {
