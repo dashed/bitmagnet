@@ -97,7 +97,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
-| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
@@ -1549,16 +1549,18 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-answers`](../../../bitmagnet-rs/.semguard/rules/search-answers.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L5. Kani proves the pure routing decisions (`after_path_index` and `finish_other`) over every path-index outcome (`None`, `Served`, `Unsuited`, `Declined(reason)`, `Err`) and every fallback outcome (`Ok` and `Err`): served answers keep their result and `Missing` flags without falling back, path-index and fallback errors never become empty pages, and declined reasons propagate into `Source::Other { fallback }`. The Spock driver and HTTP parity tests check real deadlines, lagging health checks, and recovery.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
-- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
+- **Evidence:** `model search_route::*`, `driver search_route::*`, `harness bitmagnet_service::route::proofs::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
 - **Asks the real server for:** `POST /api/torrents/search`, `POST /api/files/paths/search`, `POST /api/files/search`
-- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time.
-- **Missing:** A proof about the real choice between the backends.
-- **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
-- **Way to L5:** Kani on that function, for every answer of the index and every error.
-- **Done when:** The routers that the model refuses are refused by the proof as well.
+- **Proven:** Served path-index answers keep their result and `Missing` flags without falling back; path-index errors fail closed without falling back; `None`, `Unsuited`, and `Declined(reason)` fall back with the exact `Option<Reason>` (`harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors`); Fallback answers preserve both result and `Option<Reason>`, and fallback errors never become empty pages (`harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors`)
+- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 4 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse falling back after a path-index error, dropping a declined reason, dropping `Missing` flags on a served answer, and clearing `fallback` on `Source::Other`. `planted/files.toml` covers the live HTTP fallback parity.
+- **Bounds:** Kani proves `after_path_index` and `finish_other` over all `PathAnswer` variants, all `Reason` variants, and error variants (`NotConfigured`, `Busy`, `TimedOut`, `Damaged`), checking `Missing::Time` preservation on `Served`. The Spock model and driver cover one or two searches at once; the HTTP parity tests cover real deadlines, lagging health checks, and recovery. Nobody asks the index of files how far behind it is (`known_limit_*`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 on `route.rs`'s pure routing decisions. Outside the proofs: Tokio `timeout_at` enforcement (covered by unit tests, Spock driver, and HTTP parity tests at level 3).
+- **Architecture:** Done: `after_path_index` and `finish_other` decide the routing step without I/O.
+- **Way to L5:** Kani on `after_path_index` and `finish_other`, for every answer of the index and every error; Spock driver and HTTP tests for deadlines and health recovery.
+- **Done when:** The routers that the model refuses are refused by the proof and planted controls as well.
 
 ### torrent-reads
 
