@@ -62,7 +62,7 @@ caught_by = [
 name = "peer-wire metadata requester swaps info_hash and peer_id"
 file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
 edits = [
-  { old = "                info_hash,\n                self.peer_id,\n", new = "                self.peer_id,\n                info_hash,\n" },
+  { old = "say_hello_tracked(&mut stream, peer, info_hash, self.peer_id)", new = "say_hello_tracked(&mut stream, peer, self.peer_id, info_hash)" },
 ]
 caught_by = [
   { program = "crawler", refused = "arguments to this function are incorrect" },

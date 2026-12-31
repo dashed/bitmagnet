@@ -653,8 +653,8 @@ impl DhtPeerWireMetaInfoRequester {
                 })?
                 .map_err(|err| (err, false))?;
 
-            let asked = Asked::new(*info_hash.as_bytes());
-            let (greeted, _) = say_hello_tracked(&mut stream, peer, asked, self.peer_id).await?;
+            let (greeted, _) =
+                say_hello_tracked(&mut stream, peer, info_hash, self.peer_id).await?;
             let (assembly, remote_ut_metadata_id) = hear_offer(&mut stream, peer, greeted)
                 .await
                 .map_err(|err| (err, false))?;
@@ -760,9 +760,9 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let answer = async {
-            let first = self.door.pass(peer)?;
-            let peer_v4 = first.addr();
-            let mut first = Some(first);
+            let to = self.door.pass(peer)?;
+            let peer_v4 = to.addr();
+            let mut first = Some(to);
             let door = self.door.clone();
             self.request_ipv4_with_connector_factory(info_hash, peer_v4, move || {
                 let first = first.take();
@@ -819,8 +819,7 @@ async fn request_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let asked = Asked::new(*info_hash.as_bytes());
-    let (greeted, _) = say_hello(stream, peer, asked, peer_id).await?;
+    let (greeted, _) = say_hello(stream, peer, info_hash, peer_id).await?;
     let (assembly, remote_ut_metadata_id) = hear_offer(stream, peer, greeted).await?;
     ask_for_pieces(stream, peer, assembly.count(), remote_ut_metadata_id).await?;
     let metadata = read_pieces(stream, peer, assembly, share, 0, until)
@@ -874,12 +873,13 @@ impl From<Refused> for DhtPeerWireMetaInfoRequesterError {
 async fn say_hello_tracked<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    asked: Asked,
+    info_hash: InfoHash,
     peer_id: NodeId,
 ) -> Result<(Greeted, [u8; 20]), (DhtPeerWireMetaInfoRequesterError, bool)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let asked = Asked::new(*info_hash.as_bytes());
     stream
         .write_all(&asked.hello(peer_id.as_bytes()))
         .await
@@ -908,13 +908,13 @@ where
 async fn say_hello<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    asked: Asked,
+    info_hash: InfoHash,
     peer_id: NodeId,
 ) -> Result<(Greeted, [u8; 20]), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    say_hello_tracked(stream, peer, asked, peer_id)
+    say_hello_tracked(stream, peer, info_hash, peer_id)
         .await
         .map_err(|(err, _)| err)
 }

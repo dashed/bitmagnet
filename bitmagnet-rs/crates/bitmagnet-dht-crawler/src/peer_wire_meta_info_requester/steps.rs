@@ -36,8 +36,7 @@ pub(in super::super) async fn perform_bit_torrent_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let asked = Asked::new(*info_hash.as_bytes());
-    let (_, id) = super::say_hello(stream, peer, asked, peer_id).await?;
+    let (_, id) = super::say_hello(stream, peer, info_hash, peer_id).await?;
     Ok(id)
 }
 
