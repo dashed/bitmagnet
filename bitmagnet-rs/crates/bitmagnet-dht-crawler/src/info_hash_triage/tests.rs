@@ -384,7 +384,7 @@ async fn batch_limit_flushes_one_thousand_and_carries_the_next_item() {
     drop(input);
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     let calls = filter.calls();
@@ -418,7 +418,7 @@ async fn batch_deadline_is_first_item_relative_and_restarts_for_the_next_batch()
         clock,
         timer_config,
     );
-    let task = tokio::spawn(worker.run(pending()));
+    let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
 
     input.send(request(1, 1)).await.unwrap();
     yield_until(|| stats.snapshot().dequeued == 1).await;
@@ -462,7 +462,9 @@ async fn eof_is_immediate_for_empty_input_and_flushes_a_partial_batch() {
     );
     drop(empty_input);
     assert_eq!(
-        empty_worker.run(pending()).await,
+        empty_worker
+            .run(crate::stage::test_stage_stop(pending()))
+            .await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert_eq!(empty_stats.snapshot(), DhtInfoHashTriageStats::default());
@@ -484,7 +486,7 @@ async fn eof_is_immediate_for_empty_input_and_flushes_a_partial_batch() {
     input.send(request(4, 4)).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert_eq!(filter.calls(), vec![vec![id(3), id(4)]]);
@@ -507,9 +509,9 @@ async fn shutdown_while_collecting_accounts_local_batch_and_queued_suffix() {
         config(5),
     );
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(worker.run(async move {
+    let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         let _ = shutdown_receiver.await;
-    }));
+    })));
     input.send(request(5, 5)).await.unwrap();
     yield_until(|| stats.snapshot().dequeued == 1).await;
     input.send(request(6, 6)).await.unwrap();
@@ -577,7 +579,7 @@ async fn first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact() {
     drop(input);
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert_eq!(
@@ -640,7 +642,7 @@ async fn an_answer_that_cannot_be_used_drops_only_its_batch() {
     drop(input);
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert_eq!(
@@ -700,7 +702,7 @@ async fn without_an_answer_the_same_is_asked_again_and_nothing_is_dropped() {
     }
     drop(input);
 
-    let exit = worker.run(pending()).await;
+    let exit = worker.run(crate::stage::test_stage_stop(pending())).await;
     assert_eq!(exit, DhtInfoHashTriageWorkerExit::InputClosed);
     let first = [id(10), id(11), id(12)].to_vec();
     let calls = [first.clone(), first.clone(), first, vec![id(13)]];
@@ -753,7 +755,7 @@ async fn as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so() {
         input.send(request(value, value)).await.unwrap();
     }
     let during = stats.clone();
-    let exit = worker.run(async move {
+    let exit = worker.run(crate::stage::test_stage_stop(async move {
         tokio::time::sleep(HOUR).await;
         let stats = during.snapshot();
         assert_eq!((stats.dequeued, stats.shutdown_batch_dropped), (2, 0));
@@ -761,7 +763,7 @@ async fn as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so() {
         assert!((120..=125).contains(&stats.asked_again), "{stats:?}");
         let waits = stats.no_answer_for.expect("a batch waits");
         assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
-    });
+    }));
     assert_eq!(
         exit.await,
         DhtInfoHashTriageWorkerExit::Shutdown {
@@ -808,7 +810,7 @@ async fn a_torrent_saved_under_its_other_hash_is_not_asked_for() {
         }
         drop(input);
 
-        let exit = worker.run(pending()).await;
+        let exit = worker.run(crate::stage::test_stage_stop(pending())).await;
         assert_eq!(exit, DhtInfoHashTriageWorkerExit::InputClosed);
         assert_eq!(*lookup.other_hash_calls.lock().unwrap(), [[id(1), id(2)]]);
         let asked: Vec<_> = asked_for.iter().map(|hash| request(*hash, 1)).collect();
@@ -860,7 +862,7 @@ async fn only_counts_before_900_need_a_scrape(now: i64, age: Duration) {
     drop(input);
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert_eq!(lookup.calls(), vec![vec![id(30), id(30), id(31)]]);
@@ -893,7 +895,7 @@ async fn foreign_filter_output_fails_batch_closed_before_lookup_or_route() {
     drop(input);
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert!(lookup.calls().is_empty());
@@ -929,9 +931,9 @@ async fn shutdown_cancels_a_blocked_filter_dependency_and_accounts_batch() {
     input.send(request(51, 51)).await.unwrap();
     drop(input);
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(worker.run(async move {
+    let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         let _ = shutdown_receiver.await;
-    }));
+    })));
     filter.entered.notified().await;
     shutdown_sender.send(()).unwrap();
 
@@ -973,9 +975,9 @@ async fn shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch() {
     input.send(request(52, 52)).await.unwrap();
     drop(input);
     let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(worker.run(async move {
+    let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         let _ = shutdown_receiver.await;
-    }));
+    })));
     lookup.entered.notified().await;
     shutdown_sender.send(()).unwrap();
 
@@ -1032,7 +1034,7 @@ async fn a_route_that_has_closed_refuses_each_hash_and_triage_goes_on() {
 
         // Whoever closed the route has ended, and the supervisor stops them all then.
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtInfoHashTriageWorkerExit::InputClosed
         );
         assert_eq!(stats.snapshot().route_closed_dropped, 3);
@@ -1063,7 +1065,7 @@ async fn a_hash_behind_a_full_route_waits_and_then_takes_its_own() {
     input.send(request(201, 201)).await.unwrap();
     input.send(request(202, 202)).await.unwrap();
     drop(input);
-    let run = tokio::spawn(worker.run(pending()));
+    let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(pending())));
     yield_until(|| stats.snapshot().lookup_calls == 1).await;
     for _ in 0..50 {
         tokio::task::yield_now().await;
@@ -1120,9 +1122,9 @@ async fn known_hashes_among_waiting_ones() -> (
         input.send(request(hash, hash)).await.unwrap();
     }
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let run = tokio::spawn(worker.run(async move {
+    let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         let _ = stopped.await;
-    }));
+    })));
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
@@ -1396,9 +1398,9 @@ async fn ready_shutdown_wins_over_final_eof_after_a_clock_driven_discard() {
 
     assert_eq!(
         worker
-            .run(async move {
+            .run(crate::stage::test_stage_stop(async move {
                 let _ = shutdown_receiver.await;
-            })
+            }))
             .await,
         DhtInfoHashTriageWorkerExit::Shutdown {
             queued_dropped: 0,

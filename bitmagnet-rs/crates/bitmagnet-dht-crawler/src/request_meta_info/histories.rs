@@ -336,7 +336,9 @@ impl Lookups {
             started.push(peers);
         }
         drop(input);
-        let exit = stage.run(std::future::pending()).await;
+        let exit = stage
+            .run(crate::stage::test_stage_stop(std::future::pending()))
+            .await;
         same("the end", &exit, &DhtRequestMetaInfoWorkerExit::InputClosed)?;
 
         let mut saved = BTreeSet::new();

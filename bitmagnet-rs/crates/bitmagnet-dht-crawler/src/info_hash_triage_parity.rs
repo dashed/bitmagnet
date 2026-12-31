@@ -835,7 +835,7 @@ async fn replay(fixture: &Fixture) -> Replay {
     );
     enqueue_fixture_batches(&input, &fixture.input.batches).await;
     drop(input);
-    let exit = worker.run(pending()).await;
+    let exit = worker.run(crate::stage::test_stage_stop(pending())).await;
     let get_peers_actions = drain_get_peers_actions(&mut get_peers_receiver);
     let scrape_actions = drain_scrape_actions(&mut scrape_receiver);
     let mut actions = get_peers_actions

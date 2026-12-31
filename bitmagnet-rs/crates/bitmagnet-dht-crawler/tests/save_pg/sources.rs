@@ -68,9 +68,14 @@ async fn save_observations(
         input.send(request).await.expect("a request");
     }
     tokio::spawn(async move {
-        tokio::time::timeout(TIMEOUT, worker.run(std::future::pending()))
-            .await
-            .expect("the crawler ends once nobody sends it anything");
+        tokio::time::timeout(
+            TIMEOUT,
+            worker.run(bitmagnet_dht_crawler::test_stage_stop(
+                std::future::pending(),
+            )),
+        )
+        .await
+        .expect("the crawler ends once nobody sends it anything");
         stats.snapshot()
     })
 }
