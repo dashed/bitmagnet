@@ -218,6 +218,8 @@ struct Drive {
     local_committed: BTreeSet<InfoHash>,
     inflight_task: Option<JoinHandle<Result<Vec<InfoHash>, DhtLookupError>>>,
     refresh_start_epoch: u64,
+    refresh_started_at: Option<Instant>,
+    snapshot_captured_at: Option<Instant>,
     last_filter_ok: bool,
     last_filter_eligible: Vec<&'static str>,
     failed_open: bool,
@@ -251,6 +253,8 @@ impl Drive {
             local_committed: BTreeSet::new(),
             inflight_task: None,
             refresh_start_epoch: 0,
+            refresh_started_at: None,
+            snapshot_captured_at: None,
             last_filter_ok: false,
             last_filter_eligible: Vec::new(),
             failed_open: false,
@@ -277,6 +281,31 @@ impl Drive {
         (elapsed.as_secs() / TICK.as_secs()).min(self.setup.ttl)
     }
 
+    fn snapshot_capture_age_ticks(&self) -> u64 {
+        let info = self.cache.inspect_for_test();
+        if !info.has_snapshot {
+            return 0;
+        }
+        let Some(captured_at) = self.snapshot_captured_at else {
+            return 0;
+        };
+        let now = self.runtime.block_on(async { Instant::now() });
+        let elapsed = now.saturating_duration_since(captured_at);
+        (elapsed.as_secs() / TICK.as_secs()).min(self.setup.ttl)
+    }
+
+    fn refresh_age_ticks(&self) -> u64 {
+        if self.inflight_task.is_none() {
+            return 0;
+        }
+        let Some(started_at) = self.refresh_started_at else {
+            return 0;
+        };
+        let now = self.runtime.block_on(async { Instant::now() });
+        let elapsed = now.saturating_duration_since(started_at);
+        (elapsed.as_secs() / TICK.as_secs()).min(self.setup.ttl)
+    }
+
     fn step(&mut self, action: &str, args: &[Value]) -> bool {
         match action.strip_prefix("State::").unwrap_or(action) {
             "filter_fast" => {
@@ -285,6 +314,7 @@ impl Drive {
                 }
                 let info = self.cache.inspect_for_test();
                 let age = self.snapshot_age_ticks();
+                let capture_age = self.snapshot_capture_age_ticks();
                 if !info.has_snapshot {
                     return false;
                 }
@@ -302,7 +332,7 @@ impl Drive {
                 let eligible = result.expect("fast path must succeed");
                 self.last_filter_ok = true;
                 self.last_filter_eligible = eligible.into_iter().map(name_of).collect();
-                if age >= self.setup.ttl {
+                if age >= self.setup.ttl || capture_age >= self.setup.ttl {
                     self.served_expired = true;
                 }
                 true
@@ -320,6 +350,7 @@ impl Drive {
                     return false;
                 }
                 self.refresh_start_epoch = info.epoch;
+                self.refresh_started_at = Some(self.runtime.block_on(async { Instant::now() }));
                 let cache = Arc::clone(&self.cache);
                 let hashes = all_hashes();
                 let handle = self
@@ -337,6 +368,10 @@ impl Drive {
                 if self.inflight_task.is_none() {
                     return false;
                 }
+                let refresh_age = self.refresh_age_ticks();
+                if refresh_age >= self.setup.ttl && !self.setup.has_bug("clocks-from-install") {
+                    return false;
+                }
                 let pending = self
                     .source
                     .take_pending_read()
@@ -344,6 +379,31 @@ impl Drive {
                 let info_before = self.cache.inspect_for_test();
                 let will_retry = self.refresh_start_epoch < info_before.evicted_at_epoch;
                 let filter = build_filter(&pending.captured_db);
+                if refresh_age >= self.setup.ttl {
+                    // Only reachable under `bug=clocks-from-install`: fixed Rust rejects the
+                    // already-expired read; inject the bug by installing it clocked at now.
+                    let handle = self.inflight_task.take().unwrap();
+                    pending.reply.send(Ok(filter)).expect("send ok read");
+                    let result = self.runtime.block_on(handle).expect("refresh task joined");
+                    assert!(
+                        matches!(result, Err(DhtLookupError::NoAnswer { .. })),
+                        "fixed cache must fail closed on already-expired read"
+                    );
+                    self.cache.install_snapshot_at_now_for_bug_test(
+                        build_filter(&pending.captured_db),
+                        self.refresh_start_epoch,
+                    );
+                    self.snapshot_captured_at = self.refresh_started_at.take();
+                    self.refresh_start_epoch = 0;
+                    let eligible = self
+                        .runtime
+                        .block_on(self.cache.filter(&all_hashes()))
+                        .expect("bug-installed snapshot serves");
+                    self.last_filter_ok = true;
+                    self.last_filter_eligible = eligible.into_iter().map(name_of).collect();
+                    self.served_expired = true;
+                    return true;
+                }
                 pending.reply.send(Ok(filter)).expect("send ok read");
                 self.settle();
 
@@ -355,6 +415,7 @@ impl Drive {
                         "cap-eviction retry must start a fresh read_filter() immediately"
                     );
                     self.refresh_start_epoch = self.cache.inspect_for_test().epoch;
+                    self.refresh_started_at = Some(self.runtime.block_on(async { Instant::now() }));
                 } else {
                     let handle = self.inflight_task.take().unwrap();
                     let eligible = self
@@ -365,10 +426,52 @@ impl Drive {
                     if self.setup.has_bug("clears-local") {
                         self.cache.clear_local_overrides_for_bug_test();
                     }
+                    if self.setup.has_bug("clocks-from-install") {
+                        self.cache.reset_loaded_at_to_now_for_bug_test();
+                    }
+                    self.snapshot_captured_at = self.refresh_started_at.take();
                     self.refresh_start_epoch = 0;
                     self.last_filter_ok = true;
                     self.last_filter_eligible = eligible.into_iter().map(name_of).collect();
                 }
+                true
+            }
+            "refresh_expired" => {
+                if self.inflight_task.is_none() {
+                    return false;
+                }
+                let refresh_age = self.refresh_age_ticks();
+                if refresh_age < self.setup.ttl || self.setup.has_bug("clocks-from-install") {
+                    return false;
+                }
+                let handle = self.inflight_task.take().unwrap();
+                let pending = self
+                    .source
+                    .take_pending_read()
+                    .expect("inflight refresh must have a pending read");
+                let info_before = self.cache.inspect_for_test();
+                let filter = build_filter(&pending.captured_db);
+                pending
+                    .reply
+                    .send(Ok(filter))
+                    .expect("send expired ok read");
+                let result = self.runtime.block_on(handle).expect("refresh task joined");
+                assert!(
+                    matches!(result, Err(DhtLookupError::NoAnswer { .. })),
+                    "slow read exceeding TTL must fail closed with NoAnswer"
+                );
+                let info_after = self.cache.inspect_for_test();
+                assert_eq!(
+                    info_before.has_snapshot, info_after.has_snapshot,
+                    "expired refresh must not install or clear a snapshot"
+                );
+                assert_eq!(
+                    info_before.loaded_at, info_after.loaded_at,
+                    "expired refresh must not extend loaded_at"
+                );
+                self.refresh_started_at = None;
+                self.refresh_start_epoch = 0;
+                self.last_filter_ok = false;
                 true
             }
             "refresh_fail" => {
@@ -388,9 +491,12 @@ impl Drive {
                     matches!(result, Err(DhtLookupError::NoAnswer { .. })),
                     "refresh failure must fail closed with NoAnswer"
                 );
+                self.refresh_started_at = None;
                 self.refresh_start_epoch = 0;
                 if self.setup.has_bug("fails-open") {
                     self.cache.install_empty_snapshot_for_bug_test();
+                    self.snapshot_captured_at =
+                        Some(self.runtime.block_on(async { Instant::now() }));
                     self.last_filter_ok = true;
                     self.failed_open = true;
                 } else {
@@ -451,7 +557,12 @@ impl Drive {
             }
             "tick" => {
                 let info = self.cache.inspect_for_test();
-                if !info.has_snapshot || self.snapshot_age_ticks() >= self.setup.ttl {
+                let snap_can_tick = info.has_snapshot
+                    && (self.snapshot_age_ticks() < self.setup.ttl
+                        || self.snapshot_capture_age_ticks() < self.setup.ttl);
+                let refresh_can_tick =
+                    self.inflight_task.is_some() && self.refresh_age_ticks() < self.setup.ttl;
+                if !snap_can_tick && !refresh_can_tick {
                     return false;
                 }
                 self.runtime.block_on(tokio::time::advance(TICK));
@@ -487,8 +598,10 @@ impl Drive {
             "has_snapshot": info.has_snapshot,
             "snapshot_blocked": snapshot_blocked,
             "snapshot_age": self.snapshot_age_ticks(),
+            "snapshot_capture_age": self.snapshot_capture_age_ticks(),
             "refresh_inflight": self.inflight_task.is_some(),
             "refresh_start_epoch": self.refresh_start_epoch,
+            "refresh_age": self.refresh_age_ticks(),
             "refresh_snapshot": self.source.captured_names(),
             "last_filter_ok": self.last_filter_ok,
             "last_filter_eligible": self.last_filter_eligible,

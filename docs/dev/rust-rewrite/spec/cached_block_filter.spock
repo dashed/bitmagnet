@@ -29,6 +29,9 @@ type Flaw =
     | FailsOpenOnRefreshError
     // Cache serves expired snapshots without checking TTL or refreshing from DB.
     | NeverRefreshesExpired
+    // Refresh clocks `loaded_at` at installation instead of capture start and installs reads
+    // that are already older than TTL on arrival.
+    | ClocksFromInstall
     // Filter refuses every valid operation instead of permitting unblocked hashes.
     | RefusesEverything
 
@@ -49,9 +52,11 @@ struct State {
     has_snapshot: Bool,
     snapshot_blocked: Set<Hash>,
     snapshot_age: Nat,
+    snapshot_capture_age: Nat,
     // Single-flight async DB refresh state.
     refresh_inflight: Bool,
     refresh_start_epoch: Nat,
+    refresh_age: Nat,
     refresh_snapshot: Set<Hash>,
     // Observable outcomes of filter and refresh calls.
     last_filter_ok: Bool,
@@ -72,8 +77,10 @@ impl State {
             has_snapshot: false,
             snapshot_blocked: {},
             snapshot_age: 0,
+            snapshot_capture_age: 0,
             refresh_inflight: false,
             refresh_start_epoch: 0,
+            refresh_age: 0,
             refresh_snapshot: {},
             last_filter_ok: false,
             last_filter_eligible: {},
@@ -94,7 +101,9 @@ impl State {
             ..self,
             last_filter_ok: true,
             last_filter_eligible: eligible,
-            served_expired: self.served_expired || self.snapshot_age >= TTL,
+            served_expired: self.served_expired
+            || self.snapshot_age >= TTL
+            || self.snapshot_capture_age >= TTL,
         }
     }
 
@@ -115,21 +124,25 @@ impl State {
                 ..self,
                 refresh_inflight: true,
                 refresh_start_epoch: self.epoch,
+                refresh_age: 0,
                 refresh_snapshot: self.db_blocked,
             }
         }
     }
 
-    // In-flight DB read succeeds. If an overflow eviction happened after `refresh_start_epoch`,
-    // the stale read is discarded and retried under `refresh_lock`.
+    // In-flight DB read succeeds within TTL (or any age under `ClocksFromInstall`). If an
+    // overflow eviction happened after `refresh_start_epoch`, the stale read is discarded and
+    // retried under `refresh_lock`.
     action refresh_ok(self) -> State {
         require self.refresh_inflight;
+        require self.refresh_age < TTL || ClocksFromInstall in FLAWS;
         if self.refresh_start_epoch < self.evicted_at_epoch
         && !(StaleRefreshAfterEviction in FLAWS) {
             Self {
                 ..self,
                 refresh_inflight: true,
                 refresh_start_epoch: self.epoch,
+                refresh_age: 0,
                 refresh_snapshot: self.db_blocked,
             }
         } else {
@@ -145,18 +158,42 @@ impl State {
             };
             let effective = self.refresh_snapshot | next_local.keys();
             let eligible = {h for h: Hash if !(h in effective)};
+            let installed_age = if ClocksFromInstall in FLAWS {
+                0
+            } else {
+                self.refresh_age
+            };
             Self {
                 ..self,
                 has_snapshot: true,
                 snapshot_blocked: self.refresh_snapshot,
-                snapshot_age: 0,
+                snapshot_age: installed_age,
+                snapshot_capture_age: self.refresh_age,
                 locally_blocked: next_local,
                 refresh_inflight: false,
                 refresh_start_epoch: 0,
+                refresh_age: 0,
                 refresh_snapshot: {},
                 last_filter_ok: true,
                 last_filter_eligible: eligible,
+                served_expired: self.served_expired || self.refresh_age >= TTL,
             }
+        }
+    }
+
+    // In-flight DB read finishes after `refresh_age >= TTL`: discard the already-expired
+    // snapshot and fail closed without installing or extending any cached snapshot.
+    action refresh_expired(self) -> State {
+        require self.refresh_inflight;
+        require self.refresh_age >= TTL;
+        require !(ClocksFromInstall in FLAWS);
+        Self {
+            ..self,
+            refresh_inflight: false,
+            refresh_start_epoch: 0,
+            refresh_age: 0,
+            refresh_snapshot: {},
+            last_filter_ok: false,
         }
     }
 
@@ -171,8 +208,10 @@ impl State {
                 has_snapshot: true,
                 snapshot_blocked: {},
                 snapshot_age: 0,
+                snapshot_capture_age: 0,
                 refresh_inflight: false,
                 refresh_start_epoch: 0,
+                refresh_age: 0,
                 refresh_snapshot: {},
                 last_filter_ok: true,
                 last_filter_eligible: eligible,
@@ -183,6 +222,7 @@ impl State {
                 ..self,
                 refresh_inflight: false,
                 refresh_start_epoch: 0,
+                refresh_age: 0,
                 refresh_snapshot: {},
                 last_filter_ok: false,
             }
@@ -216,6 +256,7 @@ impl State {
                 has_snapshot: false,
                 snapshot_blocked: {},
                 snapshot_age: 0,
+                snapshot_capture_age: 0,
             }
         } else {
             Self {
@@ -253,12 +294,35 @@ impl State {
         }
     }
 
-    // Advance the monotonic clock by one tick toward TTL expiration.
+    // Advance the monotonic clock by one tick for any installed snapshot and/or in-flight read.
     action tick(self) -> State {
-        require self.has_snapshot && self.snapshot_age < TTL;
+        require (
+            self.has_snapshot
+            && (self.snapshot_age < TTL || self.snapshot_capture_age < TTL)
+        )
+        || (self.refresh_inflight && self.refresh_age < TTL);
+        let next_snap_age = if self.has_snapshot && self.snapshot_age < TTL {
+            self.snapshot_age + 1
+        } else {
+            self.snapshot_age
+        };
+        let next_capture_age = if self.has_snapshot
+        && self.snapshot_capture_age < TTL {
+            self.snapshot_capture_age + 1
+        } else {
+            self.snapshot_capture_age
+        };
+        let next_refresh_age = if self.refresh_inflight
+        && self.refresh_age < TTL {
+            self.refresh_age + 1
+        } else {
+            self.refresh_age
+        };
         Self {
             ..self,
-            snapshot_age: self.snapshot_age + 1,
+            snapshot_age: next_snap_age,
+            snapshot_capture_age: next_capture_age,
+            refresh_age: next_refresh_age,
         }
     }
 
@@ -267,6 +331,7 @@ impl State {
             self.filter_fast(),
             self.refresh_start(),
             self.refresh_ok(),
+            self.refresh_expired(),
             self.refresh_fail(),
             any h: Hash {
                 self.local_block_commit(h),
@@ -317,9 +382,16 @@ impl State {
         !self.refused_valid
     }
 
-    // Snapshot age stays within `0..=TTL`.
+    // Snapshot and in-flight refresh ages stay within `0..=TTL`.
     fn snapshot_age_bounded(self) -> Bool {
         self.snapshot_age <= TTL
+        && self.snapshot_capture_age <= TTL
+        && self.refresh_age <= TTL
+    }
+
+    // Installed snapshot age always matches its true age measured from capture start.
+    fn snapshot_clocked_from_capture(self) -> Bool {
+        self.has_snapshot ==> self.snapshot_age == self.snapshot_capture_age
     }
 
     // Committed DB state and monotonic epochs never regress.
@@ -371,6 +443,7 @@ model fixed {
         State::expired_snapshot_not_served,
         State::never_refuses_valid,
         State::snapshot_age_bounded,
+        State::snapshot_clocked_from_capture,
     ];
     step_properties = [State::monotonic_commit_state];
     symmetry = [Hash];
@@ -390,6 +463,7 @@ model liveness {
         weakly_fair(fn(s: State) { s.tick() }),
         weakly_fair(fn(s: State) { s.refresh_start() }),
         strongly_fair(fn(s: State) { s.refresh_ok() }),
+        weakly_fair(fn(s: State) { s.refresh_expired() }),
     ];
 }
 
@@ -438,6 +512,14 @@ model bug_never_refreshes_expired_liveness {
     const FLAWS = {NeverRefreshesExpired};
     properties = [State::external_block_eventually_observed];
     expect = property(State::external_block_eventually_observed);
+}
+
+model bug_clocks_from_install {
+    ..fixed;
+    const FLAWS = {ClocksFromInstall};
+    invariants = [State::expired_snapshot_not_served];
+    step_properties = [];
+    expect = invariant(State::expired_snapshot_not_served);
 }
 
 model bug_refuses_everything {
@@ -499,4 +581,12 @@ test bug_real_never_refreshes_expired {
     coverage = partial;
     disabled_every = 0;
     expect = refused_enabled;
+}
+
+test bug_real_clocks_from_install {
+    ..real_cached_filter;
+    args = ["ttl=2", "max_local=1", "max_epoch=32", "bug=clocks-from-install"];
+    coverage = partial;
+    disabled_every = 0;
+    expect = diverges;
 }
