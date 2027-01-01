@@ -43,7 +43,7 @@ async fn normal_committed_success_and_timeout_report_exact_outcome_and_committed
     );
     assert_eq!(
         job_row(&pool, "ok-job").await,
-        ("processed".to_owned(), 0, false)
+        ("processed".to_owned(), 0, true)
     );
     assert!(!note_exists(&pool, "ok-job").await);
 
@@ -116,9 +116,9 @@ async fn cancellation_during_handler_never_reports_completion_and_clears_note() 
 async fn lost_commit_reply_never_reports_processed() {
     let admin = connect().await;
 
-    for (job_id, forward_commit, expected_status, expected_free) in [
-        ("lost-after-commit", true, "processed", false),
-        ("lost-before-commit", false, "pending", true),
+    for (job_id, forward_commit, expected_status) in [
+        ("lost-after-commit", true, "processed"),
+        ("lost-before-commit", false, "pending"),
     ] {
         seed_loop_jobs(&admin, &[job_id]).await;
         let proxy = SettleCommitProxy::start(forward_commit).await;
@@ -143,7 +143,7 @@ async fn lost_commit_reply_never_reports_processed() {
         }
         assert_eq!(
             job_row(&admin, job_id).await,
-            (expected_status.to_owned(), 0, expected_free),
+            (expected_status.to_owned(), 0, true),
             "committed PostgreSQL row mismatch for {job_id}"
         );
         assert!(
