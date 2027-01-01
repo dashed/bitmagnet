@@ -128,8 +128,11 @@ function facetCounts(aggregations: SearchResult["aggregations"]): TorrentPage["f
 
 function torrentPage(result: SearchResult): TorrentPage {
   return {
+    backend: null,
     facets: facetCounts(result.aggregations),
+    fallback: null,
     hasNextPage: result.hasNextPage ?? false,
+    incomplete: [],
     items: result.items.map((item) => ({
       contentType: item.contentType ?? null,
       dhtFirstSeenAt: item.dhtFirstSeenAt ?? null,

@@ -7,6 +7,34 @@
   width: 100%;
 }
 
+.searchNotice {
+  background: var(--mantine-color-body);
+  border: 1px solid var(--mantine-color-default-border);
+  border-inline-start: 4px solid var(--mantine-primary-color-filled);
+  border-radius: var(--mantine-radius-sm);
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.searchNotice p {
+  color: var(--mantine-color-text);
+  font-size: var(--mantine-font-size-sm);
+  margin: 0;
+}
+
+.searchNoticeActions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.searchNoticeMeta {
+  color: var(--mantine-color-dimmed);
+  font-size: var(--mantine-font-size-xs);
+}
+
 .searchArea,
 .searchForm {
   display: grid;
@@ -535,8 +563,7 @@
 .activeFilterChip {
   align-items: center;
   background: var(--mantine-primary-color-light);
-  border: 1px solid
-    color-mix(in srgb, var(--mantine-primary-color-filled), transparent 48%);
+  border: 1px solid color-mix(in srgb, var(--mantine-primary-color-filled), transparent 48%);
   color: var(--mantine-primary-color-light-color);
   display: inline-flex;
   gap: 8px;

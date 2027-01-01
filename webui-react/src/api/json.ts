@@ -202,12 +202,23 @@ function torrentItem(item: Schemas["TorrentItem"]): TorrentItem {
   };
 }
 
-const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => ({
-  facets: facetCounts(answer.facets),
-  hasNextPage: answer.hasNextPage,
-  items: answer.items.map(torrentItem),
-  total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
-});
+const BACKENDS = new Set<Schemas["Backend"]>(["path_index", "postgresql"]);
+
+const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => {
+  if (!BACKENDS.has(answer.backend) || !Array.isArray(answer.incomplete)) {
+    throw new Error("Unexpected torrent search metadata.");
+  }
+
+  return {
+    backend: answer.backend,
+    facets: facetCounts(answer.facets),
+    fallback: answer.fallback ?? null,
+    hasNextPage: answer.hasNextPage,
+    incomplete: [...answer.incomplete],
+    items: answer.items.map(torrentItem),
+    total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
+  };
+};
 
 // Files and paths
 

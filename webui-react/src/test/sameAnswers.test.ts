@@ -241,7 +241,15 @@ const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
   ...Object.fromEntries(
     Object.keys(ADDRESSES).map((name) => [
       `search: ${name}`,
-      (client: Client) => client.ask("searchTorrents", search(name)),
+      // Go does not report the serving backend; JSON does.
+      async (client: Client) => {
+        const { facets, fallback, hasNextPage, incomplete, items, total } = await client.ask(
+          "searchTorrents",
+          search(name),
+        );
+
+        return { facets, fallback, hasNextPage, incomplete, items, total };
+      },
     ]),
   ),
 };
@@ -406,6 +414,9 @@ describe("the two servers", () => {
       "words with a size that none has",
     ]);
     expect(found.some(({ page }) => page.hasNextPage)).toBe(true);
+    expect(found.every(({ page }) => page.backend === "postgresql")).toBe(true);
+    expect(found.every(({ page }) => page.fallback === null)).toBe(true);
+    expect(found.every(({ page }) => page.incomplete.length === 0)).toBe(true);
 
     const counted = found.find(({ name }) => name === "every kind of film")?.page.facets;
     expect(
