@@ -194,6 +194,19 @@ Nothing in the table keeps a count from being negative or full. Without the seco
 of the first rule, no claim could settle such a job, and it would come first again each
 time.
 
+For `process_torrent_batch`, migration 47 enforces these exact retry-count transitions
+against the locked `queue_jobs` row inside `process_torrent_batch_settle_processed`,
+`process_torrent_batch_settle_retry`, and `process_torrent_batch_settle_failed`:
+
+- a `pending` row keeps `retries` unchanged (never increments on its first run);
+- a `retry` row increments `retries` by 1 on `processed` and `retry` (and on `failed`
+  after a run), requiring `0 <= retries < 2^31 - 1` and `0 <= max_retries <= 2^31 - 1`;
+- `settle_retry` also requires the resulting `retries < max_retries`;
+- `settle_failed` also allows leaving `retries` unchanged on a `retry` row so expired or
+  miscounted rows (negative or saturated stored counts) can terminate as `failed`;
+- any illegal transition (reset to 0, decrement, jump by more than 1, negative/NULL
+  count, or status/bound mismatch) fails with SQLSTATE `22023` leaving the row unchanged.
+
 The transaction starts with `SET LOCAL` statements of its own, so the claim SQL is
 unchanged. A claim takes at most 45 s, with the wait for its connection, and so does a
 settle with its commit, whether PostgreSQL answers or not. While the handler runs, the

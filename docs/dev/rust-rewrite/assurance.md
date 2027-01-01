@@ -1216,7 +1216,7 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 
 Each queue worker does its work with the rights that are listed for it, and no others.
 
-- **Owner:** `testdata/roles/process_torrent_batch.sql`, `testdata/roles/process_torrent.sql`
+- **Owner:** `testdata/roles/process_torrent_batch.sql`, `testdata/roles/process_torrent.sql`, `migrations/00047_process_torrent_batch_settlement_retry_transitions.sql`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L3.
@@ -1224,10 +1224,10 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Evidence from elsewhere:** `driver batch_queue::batch_worker*`: The real batch worker runs with the role from the file; `driver queue_worker::*_worker*`: Both real workers run with their roles from the files; `driver both_workers::*`: The real `process_torrent` worker runs beside Go's with the role from the file; `driver same_torrent::both_workers_on_one_torrent`: The real `process_torrent` worker writes a torrent with the role from the file; `driver stale_results::two_rust_workers*`: Two real `process_torrent` workers write with the role from the file; `driver lost_replies::real_worker*`: The real `process_torrent` worker writes with the role from the file, also after a lost reply; `driver delete_jobs::*`: The real `process_torrent` worker deletes torrents with the role from the file
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test worker_pg::start::*`
 - **Refused:** 4 bugs planted in the code by [`planted/worker-rights.toml`](spec/planted/worker-rights.toml), when somebody starts them
-- **About the controls:** Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. `queue_pg::rights` does it too for a role that queues jobs and for one that may ask for a job now. All of them also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused.
+- **About the controls:** Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. `queue_pg::rights` does it too for a role that queues jobs and for one that may ask for a job now, and checks both legal and rejected retry transitions through the batch settlement capabilities as the real batch worker role (leaving rejected rows unchanged on independent read-back). All of them also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused.
 - **Bounds:** The statements of one job that saves, deletes, fails and is split, and those at the start of the program.
-- **Missing:** The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions check the queue. Therefore this has no level 4. Nothing compares the files with the roles of a deployment.
-- **Architecture:** [#295](https://github.com/dashed/bitmagnet/issues/295): the worker claims and settles through functions that check the queue.
+- **Missing:** The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions fix the queue (migration 30) and enforce legal retry-count transitions against the locked row (migration 47). Therefore this has no level 4. Nothing compares the files with the roles of a deployment.
+- **Architecture:** [#295](https://github.com/dashed/bitmagnet/issues/295): the `process_torrent` worker still claims and settles directly on `queue_jobs` until Go's handler is off and it moves to functions that check the queue and retry transitions.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role. Each bug of that list is noticed.
 

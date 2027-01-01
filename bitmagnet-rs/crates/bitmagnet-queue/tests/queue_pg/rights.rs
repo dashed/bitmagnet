@@ -1,6 +1,8 @@
 //! The rights of the queue workers in the database: the batch worker's are taken away one at a
 //! time, and both are refused what is not theirs.
 
+use futures::FutureExt as _;
+
 use super::rights_of::{needless_rights, rights_elsewhere};
 use super::*;
 
@@ -53,15 +55,19 @@ async fn call_as_batch_worker(transaction: &mut sqlx::PgConnection) -> Result<()
 async fn the_batch_worker_needs_all_its_rights_and_no_more() {
     let pool = connect().await;
     reset(&pool).await;
-    for job in ["ends", "waits", "fails"] {
+    for (job, status, retries) in [
+        ("ends", "pending", 0),
+        ("waits", "pending", 0),
+        ("fails", "retry", 1),
+    ] {
         seed(
             &pool,
             job,
             PROCESS_TORRENT_BATCH,
-            "pending",
+            status,
             0,
             -1,
-            0,
+            retries,
             2,
             "{}",
         )
@@ -353,4 +359,567 @@ async fn a_producer_needs_its_rights_and_no_more() {
         .expect_err("a program may not give a job its tries back");
     assert_database_code(error, "42501");
     transaction.rollback().await.unwrap();
+}
+
+async fn drop_role_if_exists(pool: &PgPool, role: &str) {
+    let sql = format!(
+        "DO $$ BEGIN \
+         IF EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN \
+           EXECUTE 'REASSIGN OWNED BY \"{role}\" TO CURRENT_USER'; \
+           EXECUTE 'DROP OWNED BY \"{role}\"'; \
+           EXECUTE 'DROP ROLE \"{role}\"'; \
+         END IF; END $$"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .unwrap_or_else(|error| panic!("drop role {role}: {error}"));
+}
+
+async fn observed_job_state(pool: &PgPool, id: &str) -> (String, i32, Option<String>, bool) {
+    let row = sqlx::query(
+        "SELECT status::text AS status, retries, error, ran_at IS NOT NULL AS has_ran_at \
+         FROM public.queue_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("read committed job {id}: {error}"));
+    (
+        row.try_get("status").unwrap(),
+        row.try_get("retries").unwrap(),
+        row.try_get("error").unwrap(),
+        row.try_get("has_ran_at").unwrap(),
+    )
+}
+
+/// The `process_torrent_batch` settlement capabilities enforce legal retry-count transitions
+/// against the locked `queue_jobs` row (migration 47). Connected as the real restricted batch
+/// worker role (`testdata/roles/process_torrent_batch.sql`), every legal unchanged and
+/// single-increment transition commits and updates `status`/`retries`, while every illegal
+/// transition (reset to 0, decrement, jump by >1, negative/NULL count, or status/bound mismatch)
+/// is rejected with SQLSTATE `22023` leaving the committed row untouched.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn the_batch_settlement_boundary_enforces_legal_retry_transitions() {
+    const OWNER: &str = "rights_retry_owner";
+    const WORKER: &str = "rights_retry_worker";
+
+    let pool = connect().await;
+    reset(&pool).await;
+    drop_role_if_exists(&pool, WORKER).await;
+    drop_role_if_exists(&pool, OWNER).await;
+
+    let roles = include_str!("../../../../../testdata/roles/process_torrent_batch.sql")
+        .replace("{owner}", OWNER)
+        .replace("{runtime}", WORKER);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(roles))
+        .execute(&pool)
+        .await
+        .expect("install process_torrent_batch roles");
+
+    let worker_options = PgConnectOptions::from_str(&database_url())
+        .expect("parse PostgreSQL URL")
+        .username(WORKER)
+        .password("test");
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(worker_options)
+        .await
+        .expect("connect restricted batch worker role");
+
+    let run = async {
+        // Confirm the worker connection itself has no direct table privilege.
+        let direct_reset = sqlx::query("UPDATE public.queue_jobs SET retries = 0")
+            .execute(&worker_pool)
+            .await
+            .expect_err("batch worker must not update queue_jobs directly");
+        assert_insufficient_privilege(direct_reset);
+
+        struct PositiveRetryCase {
+            id: &'static str,
+            init_status: &'static str,
+            init_retries: i32,
+            max_retries: i32,
+            sql: &'static str,
+            req_retries: i64,
+            want_status: &'static str,
+            want_retries: i32,
+        }
+
+        // Positive controls: every legal unchanged and single-increment transition commits
+        // through the supported settlement capabilities and is observed on an independent
+        // connection.
+        let positive_cases = &[
+            PositiveRetryCase {
+                id: "pos-pending-processed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: 0,
+                want_status: "processed",
+                want_retries: 0,
+            },
+            PositiveRetryCase {
+                id: "pos-retry0-processed",
+                init_status: "retry",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: 1,
+                want_status: "processed",
+                want_retries: 1,
+            },
+            PositiveRetryCase {
+                id: "pos-retry1-processed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: 2,
+                want_status: "processed",
+                want_retries: 2,
+            },
+            PositiveRetryCase {
+                id: "pos-pending-retry",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'transient', 16)",
+                req_retries: 0,
+                want_status: "retry",
+                want_retries: 0,
+            },
+            PositiveRetryCase {
+                id: "pos-retry0-retry",
+                init_status: "retry",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'transient', 16)",
+                req_retries: 1,
+                want_status: "retry",
+                want_retries: 1,
+            },
+            PositiveRetryCase {
+                id: "pos-pending-failed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 0,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'no retries')",
+                req_retries: 0,
+                want_status: "failed",
+                want_retries: 0,
+            },
+            PositiveRetryCase {
+                id: "pos-retry-failed-inc",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'exhausted')",
+                req_retries: 2,
+                want_status: "failed",
+                want_retries: 2,
+            },
+            PositiveRetryCase {
+                id: "pos-retry-failed-expired-unchanged",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql:
+                    "SELECT public.process_torrent_batch_settle_failed($1, $2, 'deadline exceeded')",
+                req_retries: 1,
+                want_status: "failed",
+                want_retries: 1,
+            },
+            PositiveRetryCase {
+                id: "pos-pending-miscounted-neg",
+                init_status: "pending",
+                init_retries: -1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'miscounted')",
+                req_retries: -1,
+                want_status: "failed",
+                want_retries: -1,
+            },
+            PositiveRetryCase {
+                id: "pos-retry-miscounted-max",
+                init_status: "retry",
+                init_retries: i32::MAX,
+                max_retries: i32::MAX,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'miscounted')",
+                req_retries: i64::from(i32::MAX),
+                want_status: "failed",
+                want_retries: i32::MAX,
+            },
+        ];
+
+        for case in positive_cases {
+            seed(
+                &pool,
+                case.id,
+                PROCESS_TORRENT_BATCH,
+                case.init_status,
+                0,
+                -1,
+                case.init_retries,
+                case.max_retries,
+                "{}",
+            )
+            .await;
+
+            let mut tx = worker_pool.begin().await.expect("begin worker tx");
+            sqlx::query(case.sql)
+                .bind(case.id)
+                .bind(case.req_retries)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "legal settlement failed for {} ({}, {}): {error}",
+                        case.id, case.sql, case.req_retries
+                    )
+                });
+            tx.commit().await.expect("commit legal settlement");
+
+            let (status, retries, _error, has_ran_at) = observed_job_state(&pool, case.id).await;
+            assert_eq!(
+                (status.as_str(), retries, has_ran_at),
+                (case.want_status, case.want_retries, true),
+                "committed state mismatch for {}",
+                case.id
+            );
+        }
+
+        struct NegativeRetryCase {
+            id: &'static str,
+            init_status: &'static str,
+            init_retries: i32,
+            max_retries: i32,
+            sql: &'static str,
+            req_retries: Option<i64>,
+        }
+
+        // Negative controls: illegal retry transitions MUST be rejected with SQLSTATE 22023 and
+        // leave the committed job row completely unchanged on independent read-back.
+        let negative_cases = &[
+            // Reset to 0 when old > 0
+            NegativeRetryCase {
+                id: "neg-reset-processed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(0),
+            },
+            NegativeRetryCase {
+                id: "neg-reset-retry",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'reset', 16)",
+                req_retries: Some(0),
+            },
+            NegativeRetryCase {
+                id: "neg-reset-failed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'reset')",
+                req_retries: Some(0),
+            },
+            // Decrement (old - 1)
+            NegativeRetryCase {
+                id: "neg-dec-processed",
+                init_status: "retry",
+                init_retries: 2,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(1),
+            },
+            NegativeRetryCase {
+                id: "neg-dec-retry",
+                init_status: "retry",
+                init_retries: 2,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'dec', 16)",
+                req_retries: Some(1),
+            },
+            NegativeRetryCase {
+                id: "neg-dec-failed",
+                init_status: "retry",
+                init_retries: 2,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'dec')",
+                req_retries: Some(1),
+            },
+            // Jump by > 1 (old + 2)
+            NegativeRetryCase {
+                id: "neg-jump-processed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(2),
+            },
+            NegativeRetryCase {
+                id: "neg-jump-retry",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'jump', 16)",
+                req_retries: Some(3),
+            },
+            NegativeRetryCase {
+                id: "neg-jump-failed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 5,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'jump')",
+                req_retries: Some(3),
+            },
+            // Negative requested count
+            NegativeRetryCase {
+                id: "neg-minus-processed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(-1),
+            },
+            NegativeRetryCase {
+                id: "neg-minus-retry",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'neg', 16)",
+                req_retries: Some(-1),
+            },
+            NegativeRetryCase {
+                id: "neg-minus-failed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'neg')",
+                req_retries: Some(-1),
+            },
+            // NULL requested count
+            NegativeRetryCase {
+                id: "neg-null-processed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: None,
+            },
+            NegativeRetryCase {
+                id: "neg-null-retry",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'null', 16)",
+                req_retries: None,
+            },
+            NegativeRetryCase {
+                id: "neg-null-failed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'null')",
+                req_retries: None,
+            },
+            // Pending jobs cannot increment retries on first run
+            NegativeRetryCase {
+                id: "neg-pending-inc-processed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(1),
+            },
+            NegativeRetryCase {
+                id: "neg-pending-inc-retry",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'inc', 16)",
+                req_retries: Some(1),
+            },
+            NegativeRetryCase {
+                id: "neg-pending-inc-failed",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'inc')",
+                req_retries: Some(1),
+            },
+            // Retry jobs must increment on processed/retry (prevents infinite retry loops)
+            NegativeRetryCase {
+                id: "neg-retry-stall-processed",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_processed($1, $2)",
+                req_retries: Some(1),
+            },
+            NegativeRetryCase {
+                id: "neg-retry-stall-retry",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 3,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'stall', 16)",
+                req_retries: Some(1),
+            },
+            // Retry cannot exceed or reach max_retries
+            NegativeRetryCase {
+                id: "neg-retry-at-max",
+                init_status: "retry",
+                init_retries: 1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'at max', 16)",
+                req_retries: Some(2),
+            },
+            NegativeRetryCase {
+                id: "neg-pending-zero-max-retry",
+                init_status: "pending",
+                init_retries: 0,
+                max_retries: 0,
+                sql: "SELECT public.process_torrent_batch_settle_retry($1, $2, 'no max', 16)",
+                req_retries: Some(0),
+            },
+            // Corrupt negative or saturated counts cannot increment
+            NegativeRetryCase {
+                id: "neg-corrupt-inc-failed",
+                init_status: "retry",
+                init_retries: -1,
+                max_retries: 2,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'bad inc')",
+                req_retries: Some(0),
+            },
+            NegativeRetryCase {
+                id: "neg-overflow-failed",
+                init_status: "retry",
+                init_retries: i32::MAX,
+                max_retries: i32::MAX,
+                sql: "SELECT public.process_torrent_batch_settle_failed($1, $2, 'overflow')",
+                req_retries: Some(i64::from(i32::MAX) + 1),
+            },
+        ];
+
+        for case in negative_cases {
+            seed(
+                &pool,
+                case.id,
+                PROCESS_TORRENT_BATCH,
+                case.init_status,
+                0,
+                -1,
+                case.init_retries,
+                case.max_retries,
+                "{}",
+            )
+            .await;
+
+            let error = sqlx::query(case.sql)
+                .bind(case.id)
+                .bind(case.req_retries)
+                .execute(&worker_pool)
+                .await
+                .expect_err(&format!(
+                    "illegal retry transition must be rejected for {} ({}, {:?})",
+                    case.id, case.sql, case.req_retries
+                ));
+            assert_database_code(error, "22023");
+
+            let (status, retries, err_text, has_ran_at) = observed_job_state(&pool, case.id).await;
+            assert_eq!(
+                (status.as_str(), retries, err_text, has_ran_at),
+                (case.init_status, case.init_retries, None, false),
+                "rejected transition must leave committed job row unchanged for {}",
+                case.id
+            );
+        }
+
+        // End-to-end Rust QueueStore check through the real restricted batch role:
+        // full retry exhaustion (pending 0 -> retry 0 -> retry 1 -> failed 2) and
+        // retry-then-success (pending 0 -> retry 0 -> processed 1).
+        reset(&pool).await;
+        let worker_store = QueueStore::new(worker_pool.clone());
+        seed(
+            &pool,
+            "e2e-exhaust",
+            PROCESS_TORRENT_BATCH,
+            "pending",
+            0,
+            -1,
+            0,
+            2,
+            "{}",
+        )
+        .await;
+        for (want_status, want_retries) in [("retry", 0), ("retry", 1), ("failed", 2)] {
+            make_ready(&pool, "e2e-exhaust").await;
+            let outcome = consume_one(&worker_store, PROCESS_TORRENT_BATCH, |_| async {
+                Err::<(), _>("boom")
+            })
+            .await
+            .expect("settle through restricted batch role");
+            assert!(
+                matches!(
+                    outcome,
+                    ConsumeOutcome::RetryScheduled { .. } | ConsumeOutcome::Failed { .. }
+                ),
+                "{outcome:?}"
+            );
+            let (status, retries, _err, has_ran_at) =
+                observed_job_state(&pool, "e2e-exhaust").await;
+            assert_eq!(
+                (status.as_str(), retries, has_ran_at),
+                (want_status, want_retries, true)
+            );
+        }
+
+        seed(
+            &pool,
+            "e2e-recover",
+            PROCESS_TORRENT_BATCH,
+            "pending",
+            0,
+            -1,
+            0,
+            2,
+            "{}",
+        )
+        .await;
+        assert!(matches!(
+            consume_one(&worker_store, PROCESS_TORRENT_BATCH, |_| async {
+                Err::<(), _>("first fail")
+            })
+            .await
+            .expect("first fail commits retry"),
+            ConsumeOutcome::RetryScheduled { .. }
+        ));
+        make_ready(&pool, "e2e-recover").await;
+        assert!(matches!(
+            consume_one(&worker_store, PROCESS_TORRENT_BATCH, |_| async {
+                Ok::<_, String>(())
+            })
+            .await
+            .expect("second try commits processed"),
+            ConsumeOutcome::Processed { .. }
+        ));
+        let (status, retries, _err, has_ran_at) = observed_job_state(&pool, "e2e-recover").await;
+        assert_eq!(
+            (status.as_str(), retries, has_ran_at),
+            ("processed", 1, true)
+        );
+    };
+
+    let result = std::panic::AssertUnwindSafe(run).catch_unwind().await;
+    worker_pool.close().await;
+    drop_role_if_exists(&pool, WORKER).await;
+    drop_role_if_exists(&pool, OWNER).await;
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
