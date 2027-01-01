@@ -332,9 +332,17 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
             .zip(indexes)
             .map(|(after, before)| after - before)
             .collect();
-        // `info_hash_v1 = ANY($1::bytea[])` probes the first index once for the whole batch;
-        // the v2 prefix branch still probes the second index once per asked hash.
-        assert_eq!(by_index, [1, batch_len]);
+        // `info_hash_v1 = ANY($1::bytea[])` uses `torrents_info_hash_v1_idx` via ScalarArrayOp
+        // (PG 16 counts one `idx_scan` per array element; PG 17+ counts fewer via primitive SAOP);
+        // the v2 prefix branch probes `torrents_info_hash_v2_idx` once per asked hash.
+        assert!(
+            (1..=batch_len).contains(&by_index[0]),
+            "expected v1 index scans in 1..={batch_len}, got {by_index:?}"
+        );
+        assert_eq!(
+            by_index[1], batch_len,
+            "expected {batch_len} v2 index scans, got {by_index:?}"
+        );
     }
 
     pool.close().await;
