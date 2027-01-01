@@ -267,13 +267,14 @@ struct Drive {
     waiting: Vec<Hash>,
 }
 
-/// For each hash the triage reads an entry of an index, and never the whole table.
+/// For each batch the triage uses the v1 and v2 indexes (never a sequential scan of the table)
+/// across both small and large batch sizes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn the_triage_finds_the_other_hash_with_the_indexes() {
     let database = Database::copy("other_hash").await;
-    // As it is in a large database, few of them have a hash of version 2.
-    let (saved, with_v2) = (30_000, 500);
+    // Large enough that a 1,000-hash batch is a small slice of the table, and few rows carry v2.
+    let (saved, with_v2) = (250_000, 500);
     sqlx::query(
         "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, name, size, private, \
            files_status, created_at, updated_at) \
@@ -293,7 +294,8 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
         .connect_with(database.crawler_options.clone())
         .await
         .expect("connect");
-    sqlx::raw_sql("ANALYZE torrents")
+    // Populate both planner statistics and the visibility map so Index Only Scan needs no heap fetches.
+    sqlx::raw_sql("VACUUM ANALYZE torrents")
         .execute(&database.pool)
         .await
         .expect("look at the table");
@@ -312,24 +314,28 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
     let v1 = |i: i32| InfoHash::from_slice(&Sha256::digest(i.to_string())[..20]).expect("20 bytes");
     let v2 =
         |i: i32| InfoHash::from_slice(&Sha256::digest(format!("v2{i}"))[..20]).expect("20 bytes");
-    // Nobody has the last ones.
-    let mut hashes: Vec<_> = (saved + 1..=saved + 998).map(v1).collect();
-    hashes.extend([v1(7), v2(with_v2)]);
-
-    let (tables, indexes) = reads().await;
     let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
-    let found = lookup.saved_under_other_hash(&hashes).await;
-    let (tables_then, indexes_then) = reads().await;
-    assert_eq!(found.expect("an answer"), [v1(7), v2(with_v2)].into());
-    assert_eq!(tables_then, tables, "it has read the whole table");
-    let by_index: Vec<_> = indexes_then
-        .iter()
-        .zip(indexes)
-        .map(|(after, before)| after - before)
-        .collect();
-    // `info_hash_v1 = ANY($1::bytea[])` probes the first index once for the whole batch;
-    // the v2 prefix branch still probes the second index once per asked hash.
-    assert_eq!(by_index, [1, 1_000]);
+
+    for missing in [8_i32, 998_i32] {
+        // Nobody has the first `missing` hashes; the last two match v1 and v2 respectively.
+        let mut hashes: Vec<_> = (saved + 1..=saved + missing).map(v1).collect();
+        hashes.extend([v1(7), v2(with_v2)]);
+        let batch_len = i64::try_from(hashes.len()).expect("batch length");
+
+        let (tables, indexes) = reads().await;
+        let found = lookup.saved_under_other_hash(&hashes).await;
+        let (tables_then, indexes_then) = reads().await;
+        assert_eq!(found.expect("an answer"), [v1(7), v2(with_v2)].into());
+        assert_eq!(tables_then, tables, "it has read the whole table");
+        let by_index: Vec<_> = indexes_then
+            .iter()
+            .zip(indexes)
+            .map(|(after, before)| after - before)
+            .collect();
+        // `info_hash_v1 = ANY($1::bytea[])` probes the first index once for the whole batch;
+        // the v2 prefix branch still probes the second index once per asked hash.
+        assert_eq!(by_index, [1, batch_len]);
+    }
 
     pool.close().await;
     database.drop().await;
