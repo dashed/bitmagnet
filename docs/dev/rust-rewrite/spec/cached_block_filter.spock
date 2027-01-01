@@ -1,0 +1,502 @@
+// Authoritative in-memory cached blocked-torrents filter for the DHT crawler triage path.
+//
+// Code:
+//   - bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs (`read_filter`)
+//   - bitmagnet-rs/crates/bitmagnet-dht-crawler/src/cached_blocked_torrents.rs (`CachedBlockedTorrents`)
+//   - bitmagnet-rs/crates/bitmagnet-dht-crawler/src/downstream_composition.rs (composition owner)
+//
+// Triage reads the 25 MB blocked-torrents Bloom filter once per TTL (`60s` in production) and
+// probes membership lock-free in RAM. Local crawler blocks (`block`, `mark_if_absent`) write
+// through to PostgreSQL first and record a bounded epoch-tagged local override only after commit.
+// Save-time safety remains enforced directly against PostgreSQL by `blocked_until_the_end`
+// (`blocked_while_saving.spock`).
+
+type Hash;
+
+const TTL: Nat;
+const MAX_LOCAL: Nat;
+const MAX_EPOCH: Nat;
+
+type Flaw =
+// Refresh completion unconditionally clears `locally_blocked`, losing blocks committed while
+// the DB read was in flight.
+    | ClearsLocalOnStaleRefresh
+    // Refresh completion ignores `evicted_at_epoch`, installing a stale read after cap overflow.
+    | StaleRefreshAfterEviction
+    // Local block records an override before DB commit; a DB failure pollutes the cache.
+    | MarksBeforeCommit
+    // Refresh error publishes an empty fresh snapshot instead of failing closed.
+    | FailsOpenOnRefreshError
+    // Cache serves expired snapshots without checking TTL or refreshing from DB.
+    | NeverRefreshesExpired
+    // Filter refuses every valid operation instead of permitting unblocked hashes.
+    | RefusesEverything
+
+const FLAWS: Set<Flaw>;
+
+struct State {
+    // Authoritative blocked hashes committed in PostgreSQL.
+    db_blocked: Set<Hash>,
+    // Ghost/history set of hashes committed by this crawler instance.
+    local_committed: Set<Hash>,
+    // Monotonic epoch bumped on every committed local block.
+    epoch: Nat,
+    // Epoch of the most recent local-override cap overflow eviction (0 if none).
+    evicted_at_epoch: Nat,
+    // Bounded in-memory overrides: hash -> commit epoch.
+    locally_blocked: Map<Hash, Nat>,
+    // Cached snapshot installed from PostgreSQL.
+    has_snapshot: Bool,
+    snapshot_blocked: Set<Hash>,
+    snapshot_age: Nat,
+    // Single-flight async DB refresh state.
+    refresh_inflight: Bool,
+    refresh_start_epoch: Nat,
+    refresh_snapshot: Set<Hash>,
+    // Observable outcomes of filter and refresh calls.
+    last_filter_ok: Bool,
+    last_filter_eligible: Set<Hash>,
+    failed_open: Bool,
+    served_expired: Bool,
+    refused_valid: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            db_blocked: {},
+            local_committed: {},
+            epoch: 0,
+            evicted_at_epoch: 0,
+            locally_blocked: {},
+            has_snapshot: false,
+            snapshot_blocked: {},
+            snapshot_age: 0,
+            refresh_inflight: false,
+            refresh_start_epoch: 0,
+            refresh_snapshot: {},
+            last_filter_ok: false,
+            last_filter_eligible: {},
+            failed_open: false,
+            served_expired: false,
+            refused_valid: false,
+        }
+    }
+
+    // Fast-path RAM lookup when a fresh snapshot is installed (0 DB queries).
+    action filter_fast(self) -> State {
+        require !self.refresh_inflight;
+        require self.has_snapshot;
+        require self.snapshot_age < TTL || NeverRefreshesExpired in FLAWS;
+        let effective = self.snapshot_blocked | self.locally_blocked.keys();
+        let eligible = {h for h: Hash if !(h in effective)};
+        Self {
+            ..self,
+            last_filter_ok: true,
+            last_filter_eligible: eligible,
+            served_expired: self.served_expired || self.snapshot_age >= TTL,
+        }
+    }
+
+    // Single-flight slow-path DB read begins when snapshot is missing or expired.
+    action refresh_start(self) -> State {
+        require !self.refresh_inflight;
+        require !self.has_snapshot
+        || (self.snapshot_age >= TTL && !(NeverRefreshesExpired in FLAWS));
+        if RefusesEverything in FLAWS {
+            Self {
+                ..self,
+                last_filter_ok: false,
+                last_filter_eligible: {},
+                refused_valid: true,
+            }
+        } else {
+            Self {
+                ..self,
+                refresh_inflight: true,
+                refresh_start_epoch: self.epoch,
+                refresh_snapshot: self.db_blocked,
+            }
+        }
+    }
+
+    // In-flight DB read succeeds. If an overflow eviction happened after `refresh_start_epoch`,
+    // the stale read is discarded and retried under `refresh_lock`.
+    action refresh_ok(self) -> State {
+        require self.refresh_inflight;
+        if self.refresh_start_epoch < self.evicted_at_epoch
+        && !(StaleRefreshAfterEviction in FLAWS) {
+            Self {
+                ..self,
+                refresh_inflight: true,
+                refresh_start_epoch: self.epoch,
+                refresh_snapshot: self.db_blocked,
+            }
+        } else {
+            let retained = {
+                h for h in self.locally_blocked.keys() if self.locally_blocked[
+                    h
+                ] > self.refresh_start_epoch
+            };
+            let next_local = if ClearsLocalOnStaleRefresh in FLAWS {
+                {}
+            } else {
+                {h -> self.locally_blocked[h] for h in retained}
+            };
+            let effective = self.refresh_snapshot | next_local.keys();
+            let eligible = {h for h: Hash if !(h in effective)};
+            Self {
+                ..self,
+                has_snapshot: true,
+                snapshot_blocked: self.refresh_snapshot,
+                snapshot_age: 0,
+                locally_blocked: next_local,
+                refresh_inflight: false,
+                refresh_start_epoch: 0,
+                refresh_snapshot: {},
+                last_filter_ok: true,
+                last_filter_eligible: eligible,
+            }
+        }
+    }
+
+    // In-flight DB read fails (timeout, connection error, or damaged filter): must fail closed.
+    action refresh_fail(self) -> State {
+        require self.refresh_inflight;
+        if FailsOpenOnRefreshError in FLAWS {
+            let effective = self.locally_blocked.keys();
+            let eligible = {h for h: Hash if !(h in effective)};
+            Self {
+                ..self,
+                has_snapshot: true,
+                snapshot_blocked: {},
+                snapshot_age: 0,
+                refresh_inflight: false,
+                refresh_start_epoch: 0,
+                refresh_snapshot: {},
+                last_filter_ok: true,
+                last_filter_eligible: eligible,
+                failed_open: true,
+            }
+        } else {
+            Self {
+                ..self,
+                refresh_inflight: false,
+                refresh_start_epoch: 0,
+                refresh_snapshot: {},
+                last_filter_ok: false,
+            }
+        }
+    }
+
+    // Local `block(h)` or `mark_if_absent(h, _)` commits in PG, then records an override.
+    // Overflowing `MAX_LOCAL` clears overrides, invalidates the snapshot, and records
+    // `evicted_at_epoch` so no in-flight stale refresh can install over it.
+    action local_block_commit(self, h: Hash) -> State {
+        require self.epoch < MAX_EPOCH;
+        let next_epoch = self.epoch + 1;
+        let next_db = self.db_blocked | {h};
+        let next_committed = self.local_committed | {h};
+        if h in self.locally_blocked.keys() {
+            Self {
+                ..self,
+                db_blocked: next_db,
+                local_committed: next_committed,
+                epoch: next_epoch,
+                locally_blocked: self.locally_blocked.update(h, next_epoch),
+            }
+        } else if self.locally_blocked.keys().len() >= MAX_LOCAL {
+            Self {
+                ..self,
+                db_blocked: next_db,
+                local_committed: next_committed,
+                epoch: next_epoch,
+                evicted_at_epoch: next_epoch,
+                locally_blocked: {},
+                has_snapshot: false,
+                snapshot_blocked: {},
+                snapshot_age: 0,
+            }
+        } else {
+            Self {
+                ..self,
+                db_blocked: next_db,
+                local_committed: next_committed,
+                epoch: next_epoch,
+                locally_blocked: self.locally_blocked.update(h, next_epoch),
+            }
+        }
+    }
+
+    // Local `block(h)` or `mark_if_absent(h, _)` fails in PG (or returns `Ok(false)`):
+    // must NOT record `h` in `locally_blocked`.
+    action local_block_fail(self, h: Hash) -> State {
+        require self.epoch < MAX_EPOCH;
+        if MarksBeforeCommit in FLAWS {
+            let next_epoch = self.epoch + 1;
+            Self {
+                ..self,
+                epoch: next_epoch,
+                locally_blocked: self.locally_blocked.update(h, next_epoch),
+            }
+        } else {
+            self
+        }
+    }
+
+    // Another writer (GraphQL, classifier, or another crawler) commits a block in PG.
+    action external_block_commit(self, h: Hash) -> State {
+        require !(h in self.db_blocked);
+        Self {
+            ..self,
+            db_blocked: self.db_blocked | {h},
+        }
+    }
+
+    // Advance the monotonic clock by one tick toward TTL expiration.
+    action tick(self) -> State {
+        require self.has_snapshot && self.snapshot_age < TTL;
+        Self {
+            ..self,
+            snapshot_age: self.snapshot_age + 1,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.filter_fast(),
+            self.refresh_start(),
+            self.refresh_ok(),
+            self.refresh_fail(),
+            any h: Hash {
+                self.local_block_commit(h),
+                self.local_block_fail(h),
+                self.external_block_commit(h),
+            },
+            self.tick(),
+        }
+    }
+
+    // For models driven against real Rust code only.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- Safety invariants ----
+
+    // Every locally committed block is always present in any installed snapshot or local override.
+    fn local_blocks_never_lost(self) -> Bool {
+        self.has_snapshot
+        ==> all h in self.local_committed {
+            h in self.snapshot_blocked || h in self.locally_blocked.keys()
+        }
+    }
+
+    // No uncommitted hash may ever appear in `locally_blocked` or `snapshot_blocked`.
+    fn no_uncommitted_local_override(self) -> Bool {
+        self.locally_blocked.keys() <= self.db_blocked && self.snapshot_blocked <= self.db_blocked
+    }
+
+    // In-memory local overrides stay strictly within `MAX_LOCAL`.
+    fn local_overrides_bounded(self) -> Bool {
+        self.locally_blocked.keys().len() <= MAX_LOCAL
+    }
+
+    // Refresh failures always fail closed (never publish empty or extend TTL).
+    fn fail_closed_on_refresh_error(self) -> Bool {
+        !self.failed_open
+    }
+
+    // Expired snapshots are never served on the fast path.
+    fn expired_snapshot_not_served(self) -> Bool {
+        !self.served_expired
+    }
+
+    // Valid filter operations are permitted rather than unconditionally refused.
+    fn never_refuses_valid(self) -> Bool {
+        !self.refused_valid
+    }
+
+    // Snapshot age stays within `0..=TTL`.
+    fn snapshot_age_bounded(self) -> Bool {
+        self.snapshot_age <= TTL
+    }
+
+    // Committed DB state and monotonic epochs never regress.
+    fn monotonic_commit_state(self, next: State) -> Bool {
+        self.db_blocked <= next.db_blocked
+        && self.local_committed <= next.local_committed
+        && self.epoch <= next.epoch
+        && self.evicted_at_epoch <= next.evicted_at_epoch
+    }
+
+    // ---- Liveness / progress properties ----
+
+    // Under fair ticks and eventual DB availability, every externally committed block is
+    // eventually observed in a fresh cached snapshot.
+    fn external_block_eventually_observed() -> Temporal {
+        all h: Hash {
+            leads_to(
+                fn(s: State) {
+                    h in s.db_blocked
+                },
+                fn(s: State) {
+                    s.has_snapshot
+                    && s.snapshot_age < TTL
+                    && (h in s.snapshot_blocked || h in s.locally_blocked.keys())
+                },
+            )
+        }
+    }
+
+    // Every in-flight refresh eventually completes.
+    fn inflight_refresh_completes() -> Temporal {
+        leads_to(fn(s: State) { s.refresh_inflight }, fn(s: State) { !s.refresh_inflight },)
+    }
+}
+
+model fixed {
+    type Hash = {h1, h2};
+    const TTL = 2;
+    const MAX_LOCAL = 1;
+    const MAX_EPOCH = 3;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::local_blocks_never_lost,
+        State::no_uncommitted_local_override,
+        State::local_overrides_bounded,
+        State::fail_closed_on_refresh_error,
+        State::expired_snapshot_not_served,
+        State::never_refuses_valid,
+        State::snapshot_age_bounded,
+    ];
+    step_properties = [State::monotonic_commit_state];
+    symmetry = [Hash];
+    deadlock = false;
+}
+
+model liveness {
+    ..fixed;
+    symmetry = [];
+    invariants = [];
+    step_properties = [];
+    properties = [
+        State::external_block_eventually_observed,
+        State::inflight_refresh_completes,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.tick() }),
+        weakly_fair(fn(s: State) { s.refresh_start() }),
+        strongly_fair(fn(s: State) { s.refresh_ok() }),
+    ];
+}
+
+model bug_clears_local_on_stale_refresh {
+    ..fixed;
+    const FLAWS = {ClearsLocalOnStaleRefresh};
+    invariants = [State::local_blocks_never_lost];
+    step_properties = [];
+    expect = invariant(State::local_blocks_never_lost);
+}
+
+model bug_stale_refresh_after_eviction {
+    ..fixed;
+    const FLAWS = {StaleRefreshAfterEviction};
+    invariants = [State::local_blocks_never_lost];
+    step_properties = [];
+    expect = invariant(State::local_blocks_never_lost);
+}
+
+model bug_marks_before_commit {
+    ..fixed;
+    const FLAWS = {MarksBeforeCommit};
+    invariants = [State::no_uncommitted_local_override];
+    step_properties = [];
+    expect = invariant(State::no_uncommitted_local_override);
+}
+
+model bug_fails_open_on_refresh_error {
+    ..fixed;
+    const FLAWS = {FailsOpenOnRefreshError};
+    invariants = [State::fail_closed_on_refresh_error];
+    step_properties = [];
+    expect = invariant(State::fail_closed_on_refresh_error);
+}
+
+model bug_never_refreshes_expired {
+    ..fixed;
+    const FLAWS = {NeverRefreshesExpired};
+    invariants = [State::expired_snapshot_not_served];
+    step_properties = [];
+    expect = invariant(State::expired_snapshot_not_served);
+}
+
+model bug_never_refreshes_expired_liveness {
+    ..liveness;
+    const FLAWS = {NeverRefreshesExpired};
+    properties = [State::external_block_eventually_observed];
+    expect = property(State::external_block_eventually_observed);
+}
+
+model bug_refuses_everything {
+    ..fixed;
+    const FLAWS = {RefusesEverything};
+    invariants = [State::never_refuses_valid];
+    step_properties = [];
+    expect = invariant(State::never_refuses_valid);
+}
+
+model driven {
+    ..fixed;
+    const TTL = 2;
+    const MAX_LOCAL = 1;
+    const MAX_EPOCH = 32;
+    symmetry = [];
+    view = State::is_only_for_tests;
+}
+
+test real_cached_filter {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-cached-block-filter.sh";
+    args = ["ttl=2", "max_local=1", "max_epoch=32"];
+    coverage = strict;
+    seeds = 60;
+    steps = 40;
+    disabled_every = 10;
+}
+
+test bug_real_clears_local_on_stale_refresh {
+    ..real_cached_filter;
+    args = ["ttl=2", "max_local=1", "max_epoch=32", "bug=clears-local"];
+    coverage = partial;
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_marks_before_commit {
+    ..real_cached_filter;
+    args = ["ttl=2", "max_local=1", "max_epoch=32", "bug=marks-before-commit"];
+    coverage = partial;
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_fails_open {
+    ..real_cached_filter;
+    args = ["ttl=2", "max_local=1", "max_epoch=32", "bug=fails-open"];
+    coverage = partial;
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_never_refreshes_expired {
+    ..real_cached_filter;
+    args = ["ttl=2", "max_local=1", "max_epoch=32", "bug=never-refreshes"];
+    coverage = partial;
+    disabled_every = 0;
+    expect = refused_enabled;
+}

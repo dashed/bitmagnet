@@ -909,6 +909,42 @@ target = 3
 needs = ["crawler-queues", "crawler-stages"]
 
 [[guarantee]]
+id = "cached-block-filter"
+rules = ["filter-cells"]
+part = "DHT crawler"
+promise = "Triage probes an in-memory blocked-torrents Bloom snapshot within its TTL with zero database queries, preserves every locally committed block across concurrent stale refreshes and cap-overflow evictions, never pollutes the cache on failed writes, and fails closed on refresh errors"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/cached_blocked_torrents.rs",
+  "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs",
+  "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/downstream_composition.rs",
+]
+spec = [
+  "docs/dev/rust-rewrite/spec/cached_block_filter.spock",
+  "docs/dev/rust-rewrite/spec/cached_block_filter/CachedBlockFilter.tla",
+  "bitmagnet-lean/Bitmagnet/Crawler/CachedBlockFilter.lean",
+]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3]
+evidence = [
+  "model cached_block_filter::*",
+  "chart cached_block_filter/*",
+  "driver cached_block_filter::*",
+  "generated cached_block_filter_histories",
+  "theorem Bitmagnet.Crawler.CachedBlockFilter.*",
+]
+runs = { "generated cached_block_filter_histories" = "CachedBlockedTorrents" }
+state = "Spock and Everystate check local-block retention across concurrent stale refreshes and cap-overflow evictions, uncommitted-write isolation, bounded local overrides, fail-closed refresh errors, TTL expiration, and liveness against six fault models. Lean proves unbounded local-block retention, bounded overrides, no uncommitted overrides, fail-closed errors, and post-commit refresh visibility over arbitrary hashes, epochs, TTL, and caps. Spock drives the real Rust `CachedBlockedTorrents` with strict 8/8 action and 16/16 field coverage plus four injected-fault controls, and Ephyra cross-checks randomized concurrent histories against both Everystate (`-hidden 0`) and Lean `Conformance.CachedBlockFilter`. Save-time safety remains enforced directly against PostgreSQL by `blocked_until_the_end`."
+controls = "Seven Spock fault models, seven Everystate fault configs, four `spock test` broken drivers, and three dual-oracle negative controls in `cached_block_filter_histories` (Everystate and Lean both reject lost local blocks, uncommitted overrides, and fail-open errors)."
+bounds = "Spock and Everystate check finite bounds (`Hashes = {h1, h2}`, `TTL = 2`, `MaxLocal = 1`, `MaxEpoch = 3`). Lean proofs hold for arbitrary `Nat` hashes, TTL, override cap, and operation sequences. Drivers and Ephyra histories run on a single-threaded Tokio runtime with paused time and zero-decrement Bloom test geometry."
+missing = "Aeneas/Kani proof directly on the Rust implementation (`cached_blocked_torrents.rs` uses Tokio `Mutex` and `Instant`). External blocks committed by other processes wait up to one TTL (`60s`) before triage sees them; save-time safety still checks PostgreSQL directly under `SHARE_SQL`."
+change = "Done: `bitmagnet_blocking::read_filter` loads the 25 MB large object in one query; `CachedBlockedTorrents` caches it in RAM with single-flight refresh, epoch-tagged local overrides, and cap-eviction retry, wired in `downstream_composition.rs`."
+technique = "Four-layer verification: Spock (`check` + `test` drivers), TLA+ / Everystate (`conform -hidden 0` + statechart), Lean 4 unbounded theorems + `Conformance.CachedBlockFilter`, and Ephyra randomized history generation."
+accept = "All models, charts, drivers, Lean theorems, and randomized Ephyra histories pass, and every fault model and negative control fails for its intended reason."
+priority = "P1"
+target = 3
+needs = ["blocked-stays-blocked", "deleted-while-saved", "filter-cells"]
+
+[[guarantee]]
 id = "stage-split"
 part = "DHT crawler"
 promise = "Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster"
@@ -1678,7 +1714,7 @@ needs = ["crawler-save", "deleted-while-saved"]
 # One place asks for the other hash, and one blocks it.
 '\bsaved_under_other_hash\(' = ["bitmagnet-dht-crawler/src/info_hash_triage.rs", "bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"]
 '\bDhtOtherNameBlocker::new\(' = ["bitmagnet-dht-crawler/src/downstream_composition.rs"]
-'\bmark_if_absent\(' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs", "bitmagnet-dht-crawler/src/other_names.rs"]
+'\bmark_if_absent\(' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs", "bitmagnet-dht-crawler/src/cached_blocked_torrents.rs", "bitmagnet-dht-crawler/src/other_names.rs"]
 
 [[guarantee]]
 id = "deleted-while-saved"

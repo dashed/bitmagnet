@@ -1049,6 +1049,7 @@ dependencies = [
  "async-trait",
  "bendy",
  "bitmagnet-blocking",
+ "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-commit-trace",
  "bitmagnet-common",
