@@ -407,6 +407,12 @@ impl DhtGetPeersWorkerCore {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn with_handover(mut self, handover: NodeHandover) -> Self {
+        self.handover = handover;
+        self
+    }
+
     /// The stage with a question of the test's own, and points to hold it up.
     #[cfg(test)]
     pub(super) async fn run_with<F, Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
@@ -1342,6 +1348,163 @@ mod tests {
         assert_eq!(snapshot.meta_info_queued, 1);
         assert_eq!(snapshot.shutdown_recursive_nodes_dropped, 2);
         assert_eq!(snapshot.shutdown_meta_info_dropped, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_handover_stop_from_maintenance_retains_stop_for_downstream_offers() {
+        use std::net::SocketAddrV4;
+
+        use bitmagnet_dht::{
+            dht_info_hash_triage_channel, DhtCrawlerMaintenanceConfig,
+            DhtCrawlerMaintenanceSupervisor, DhtCrawlerMaintenanceSupervisorExit, DhtRuntime,
+            DhtRuntimeConfig, NodeHandoverStats,
+        };
+        use tokio::sync::watch;
+
+        // Wire maintenance and downstream get_peers to the exact same shared
+        // NodeHandover instance as `DhtCrawlerPipelineSupervisor` (`pipeline_supervisor.rs`).
+        let runtime_config = DhtRuntimeConfig {
+            bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ..DhtRuntimeConfig::default()
+        };
+        let mut runtime = DhtRuntime::start(runtime_config).await.unwrap();
+        let client = runtime.client();
+        let table = runtime.table().clone();
+        let discovery_receiver = runtime
+            .take_discovered_nodes()
+            .expect("runtime exposes discovery receiver once");
+        let discovery = discovery_receiver
+            .try_sender()
+            .expect("live runtime retains discovery sender");
+        let discovery_stats = discovery.stats_handle();
+        let (triage_input, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
+        let (maintenance, _maintenance_stats) = DhtCrawlerMaintenanceSupervisor::with_config(
+            discovery_receiver,
+            &client,
+            &table,
+            &triage_input,
+            DhtCrawlerMaintenanceConfig::default(),
+        )
+        .unwrap();
+        let shared_handover = maintenance.node_handover();
+        let handover_stats = shared_handover.stats_handle();
+
+        let (get_peers_input, get_peers_receiver) = dht_get_peers_channel();
+        let (meta_info_input, mut meta_info_receiver) = dht_request_meta_info_channel();
+        let get_peers_stats = DhtGetPeersWorkerStatsHandle::default();
+        let mut get_peers_core = DhtGetPeersWorkerCore::new(
+            get_peers_receiver,
+            table.clone(),
+            meta_info_input,
+            discovery,
+            NonZeroUsize::MIN,
+            get_peers_stats.clone(),
+        )
+        .with_handover(shared_handover);
+
+        let (maintenance_stop_tx, mut maintenance_stop_rx) = watch::channel(false);
+        let (get_peers_stop_tx, get_peers_stop_rx) = oneshot::channel();
+        let (runtime_stop_tx, mut runtime_stop_rx) = watch::channel(false);
+
+        let runtime_task = tokio::spawn(async move {
+            runtime
+                .run_until_shutdown(async move {
+                    let _ = runtime_stop_rx.wait_for(|stopped| *stopped).await;
+                })
+                .await
+        });
+        let maintenance_task = tokio::spawn(async move {
+            maintenance
+                .run(async move {
+                    let _ = maintenance_stop_rx.wait_for(|stopped| *stopped).await;
+                })
+                .await
+        });
+        let get_peers_task = tokio::spawn(async move {
+            get_peers_core
+                .run_with(
+                    async move {
+                        let _ = get_peers_stop_rx.await;
+                    },
+                    |_addr, info_hash| {
+                        let reply_nodes = if info_hash == id(1) {
+                            vec![node(1), node(2)]
+                        } else {
+                            vec![node(3), node(4)]
+                        };
+                        ready(Ok::<_, ()>(GetPeersResult {
+                            id: node_id(70),
+                            values: vec![ipv4(50)],
+                            nodes: reply_nodes,
+                        }))
+                    },
+                    deadline,
+                    |_, _| ready(()),
+                    |_| ready(()),
+                    |_| {},
+                )
+                .await
+        });
+
+        // Positive control before shutdown: get_peers forwards discovered nodes
+        // into the shared discovery queue through the shared NodeHandover.
+        get_peers_input.send(request(1)).await.unwrap();
+        let first_meta = meta_info_receiver.recv().await.unwrap();
+        assert_eq!(first_meta.info_hash, id(1));
+        yield_until(|| {
+            let snap = handover_stats.snapshot();
+            snap.queued == 2 && snap.active_handovers == 0
+        })
+        .await;
+        assert_eq!(discovery_stats.snapshot().queued, 2);
+
+        // Shared production shutdown path: maintenance stops FIRST (calling
+        // `handover.stop_and_drain().await` with zero active handover receivers)
+        // while downstream `get_peers` is still running and offering nodes.
+        maintenance_stop_tx.send_replace(true);
+        let maintenance_exit = maintenance_task.await.unwrap();
+        assert!(matches!(
+            maintenance_exit,
+            DhtCrawlerMaintenanceSupervisorExit::Shutdown { .. }
+        ));
+        assert_eq!(handover_stats.snapshot().active_handovers, 0);
+        assert_eq!(handover_stats.snapshot().in_flight, 0);
+
+        // Downstream stage receives another reply while still running and offers
+        // nodes to the stopped shared handover.
+        get_peers_input.send(request(2)).await.unwrap();
+        let second_meta = meta_info_receiver.recv().await.unwrap();
+        assert_eq!(second_meta.info_hash, id(2));
+
+        assert_eq!(
+            discovery_stats.snapshot().queued,
+            2,
+            "post-maintenance downstream offer must enqueue nothing into discovery"
+        );
+        assert_eq!(
+            handover_stats.snapshot(),
+            NodeHandoverStats {
+                offered: 4,
+                queued: 2,
+                dropped_full: 0,
+                dropped_timed_out: 0,
+                dropped_closed: 0,
+                dropped_stopped: 2,
+                in_flight: 0,
+                active_handovers: 0,
+            }
+        );
+        assert_eq!(
+            get_peers_stats.snapshot().shutdown_recursive_nodes_dropped,
+            2
+        );
+        assert_eq!(get_peers_stats.snapshot().recursive_nodes_closed_dropped, 0);
+
+        get_peers_stop_tx.send(()).unwrap();
+        let _ = get_peers_task.await.unwrap();
+        drop((client, table, triage_input, get_peers_input));
+        runtime_stop_tx.send_replace(true);
+        let _ = runtime_task.await.unwrap();
     }
 
     #[tokio::test]

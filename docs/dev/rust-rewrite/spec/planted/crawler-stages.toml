@@ -94,6 +94,17 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a handover stop drops its signal with zero active receivers"
+file = "crates/bitmagnet-dht/src/node_handover.rs"
+edits = [
+  { old = "        self.inner.stop_tx.send_replace(true);\n", new = "        let _ = self.inner.stop_tx.send(true);\n" },
+]
+caught_by = [
+  { program = "dht", test = "node_handover::tests::late_subscriber_retains_stop_when_discovery_has_room", message = "raced batch must enqueue nothing after stop" },
+  { program = "dht", test = "node_handover::tests::late_subscriber_drains_without_timeout_when_discovery_is_full", message = "stop_and_drain must drain the raced batch immediately without advancing to its 60s timeout" },
+]
+
+[[bugs]]
 name = "to wait for a limit counts as work"
 file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
 edits = [

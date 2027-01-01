@@ -32,6 +32,7 @@ VARIABLES
     queue,
     receiverClosed,
     stopped,
+    stopRetained,
     active,
     activeHandovers,
     permitsHeld,
@@ -45,7 +46,7 @@ VARIABLES
     droppedStopped
 
 vars == <<
-    queue, receiverClosed, stopped, active, activeHandovers, permitsHeld,
+    queue, receiverClosed, stopped, stopRetained, active, activeHandovers, permitsHeld,
     inFlight, workerBlocked, offered, queued, droppedFull, droppedTimedOut,
     droppedClosed, droppedStopped
 >>
@@ -61,6 +62,7 @@ Init ==
     /\ queue = 0
     /\ receiverClosed = FALSE
     /\ stopped = FALSE
+    /\ stopRetained = FALSE
     /\ active = <<>>
     /\ activeHandovers = 0
     /\ permitsHeld = 0
@@ -80,10 +82,10 @@ Offer(n) ==
     /\ offered + n <= MaxOffered
     /\ IF n = 0 THEN
            UNCHANGED vars
-       ELSE IF stopped THEN
+       ELSE IF stopped /\ stopRetained THEN
            /\ offered' = offered + n
            /\ droppedStopped' = droppedStopped + n
-           /\ UNCHANGED <<queue, receiverClosed, stopped, active, activeHandovers,
+           /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, active, activeHandovers,
                           permitsHeld, inFlight, workerBlocked, queued,
                           droppedFull, droppedTimedOut, droppedClosed>>
        ELSE IF Fault = "BlocksWorker" /\ queue = QueueCap /\ ~receiverClosed THEN
@@ -94,18 +96,18 @@ Offer(n) ==
            /\ activeHandovers' = activeHandovers + 1
            /\ permitsHeld' = permitsHeld + 1
            /\ inFlight' = inFlight + n
-           /\ UNCHANGED <<queue, receiverClosed, stopped, queued,
+           /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, queued,
                           droppedFull, droppedTimedOut, droppedClosed, droppedStopped>>
        ELSE IF permitsHeld >= MaxHandovers /\ Fault # "UnboundedTasks" THEN
            /\ offered' = offered + n
            /\ droppedFull' = droppedFull + (IF Fault = "DropsSilently" THEN 0 ELSE n)
-           /\ UNCHANGED <<queue, receiverClosed, stopped, active, activeHandovers,
+           /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, active, activeHandovers,
                           permitsHeld, inFlight, workerBlocked, queued,
                           droppedTimedOut, droppedClosed, droppedStopped>>
        ELSE IF receiverClosed THEN
            /\ offered' = offered + n
            /\ droppedClosed' = droppedClosed + n
-           /\ UNCHANGED <<queue, receiverClosed, stopped, active, activeHandovers,
+           /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, active, activeHandovers,
                           permitsHeld, inFlight, workerBlocked, queued,
                           droppedFull, droppedTimedOut, droppedStopped>>
        ELSE
@@ -126,16 +128,16 @@ Offer(n) ==
                   /\ activeHandovers' = activeHandovers + 1
                   /\ permitsHeld' = permitsHeld + 1
                   /\ inFlight' = inFlight + rem
-           /\ UNCHANGED <<receiverClosed, stopped, workerBlocked,
+           /\ UNCHANGED <<receiverClosed, stopped, stopRetained, workerBlocked,
                           droppedFull, droppedTimedOut, droppedClosed, droppedStopped>>
 
 \* Maintenance receiver consumes one node from the discovery channel; if a handover
 \* task is waiting, it delivers one node into the freed slot.
 Drain ==
     /\ queue > 0
-    /\ IF Len(active) = 0 \/ stopped \/ receiverClosed THEN
+    /\ IF Len(active) = 0 \/ (stopped /\ stopRetained) \/ receiverClosed THEN
            /\ queue' = queue - 1
-           /\ UNCHANGED <<receiverClosed, stopped, active, activeHandovers,
+           /\ UNCHANGED <<receiverClosed, stopped, stopRetained, active, activeHandovers,
                           permitsHeld, inFlight, workerBlocked, offered, queued,
                           droppedFull, droppedTimedOut, droppedClosed, droppedStopped>>
        ELSE
@@ -151,13 +153,13 @@ Drain ==
                /\ inFlight' = inFlight - 1
                /\ queued' = queued + 1
                /\ workerBlocked' = IF Len(nextActive) = 0 THEN FALSE ELSE workerBlocked
-               /\ UNCHANGED <<queue, receiverClosed, stopped, offered,
+               /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, offered,
                               droppedFull, droppedTimedOut, droppedClosed, droppedStopped>>
 
 \* Guard provenance: run_handover_batch biased select! on sleep_until(deadline).
 Timeout(i) ==
     /\ i \in 1..Len(active)
-    /\ ~stopped
+    /\ ~(stopped /\ stopRetained)
     /\ LET rem == active[i]
            nextActive == RemoveAt(active, i)
        IN
@@ -167,7 +169,7 @@ Timeout(i) ==
        /\ inFlight' = inFlight - rem
        /\ droppedTimedOut' = droppedTimedOut + (IF Fault = "DropsSilently" THEN 0 ELSE rem)
        /\ workerBlocked' = IF Len(nextActive) = 0 THEN FALSE ELSE workerBlocked
-       /\ UNCHANGED <<queue, receiverClosed, stopped, offered, queued,
+       /\ UNCHANGED <<queue, receiverClosed, stopped, stopRetained, offered, queued,
                       droppedFull, droppedClosed, droppedStopped>>
 
 \* Guard provenance: DhtDiscoveryReceiver::close wakes every waiting reserve() with ReceiverClosed.
@@ -180,18 +182,27 @@ CloseReceiver ==
     /\ permitsHeld' = IF Fault = "LeaksPermit" THEN permitsHeld ELSE 0
     /\ inFlight' = 0
     /\ workerBlocked' = FALSE
-    /\ UNCHANGED <<queue, stopped, offered, queued, droppedFull, droppedTimedOut, droppedStopped>>
+    /\ UNCHANGED <<queue, stopped, stopRetained, offered, queued, droppedFull, droppedTimedOut, droppedStopped>>
 
-\* Guard provenance: NodeHandover::stop_and_drain sets stopped = true and cancels all waiting tasks.
+\* Guard provenance: NodeHandover::stop_and_drain sets stop_tx via send_replace(true) and drains all waiting tasks.
 Stop ==
     /\ ~stopped
     /\ stopped' = TRUE
     /\ IF Fault = "HangsOnStop" THEN
            \* Faulty shutdown does not cancel active handover tasks.
-           UNCHANGED <<queue, receiverClosed, active, activeHandovers, permitsHeld,
-                       inFlight, workerBlocked, offered, queued, droppedFull,
-                       droppedTimedOut, droppedClosed, droppedStopped>>
+           /\ stopRetained' = TRUE
+           /\ UNCHANGED <<queue, receiverClosed, active, activeHandovers, permitsHeld,
+                          inFlight, workerBlocked, offered, queued, droppedFull,
+                          droppedTimedOut, droppedClosed, droppedStopped>>
+       ELSE IF Fault = "LosesStopWithZeroReceivers" /\ Len(active) = 0 THEN
+           \* Faulty shutdown uses watch::Sender::send(true) with zero active receivers,
+           \* leaving the stored watch value false for subscribing/late offers.
+           /\ stopRetained' = FALSE
+           /\ UNCHANGED <<queue, receiverClosed, active, activeHandovers, permitsHeld,
+                          inFlight, workerBlocked, offered, queued, droppedFull,
+                          droppedTimedOut, droppedClosed, droppedStopped>>
        ELSE
+           /\ stopRetained' = TRUE
            /\ droppedStopped' = droppedStopped + SeqSum(active)
            /\ active' = <<>>
            /\ activeHandovers' = 0
@@ -245,12 +256,16 @@ WorkerNeverBlocked ==
 QueueBounded ==
     queue <= QueueCap
 
+StoppedLeavesNoActive ==
+    stopped => (activeHandovers = 0 /\ inFlight = 0)
+
 Safety ==
     /\ BoundedHandovers
     /\ ExactConservation
     /\ PermitsMatchActive
     /\ WorkerNeverBlocked
     /\ QueueBounded
+    /\ StoppedLeavesNoActive
 
 \* ---- Liveness properties ----
 

@@ -29,6 +29,9 @@ type Flaw =
     | DropsSilently
     // Shutdown fails to cancel active handover tasks, hanging drain.
     | HangsOnStop
+    // Shutdown uses watch::Sender::send(true) with zero active receivers, losing
+    // the stop signal so a subscribing or later offer forwards or waits.
+    | LosesStopWithZeroReceivers
 
 const FLAWS: Set<Flaw>;
 
@@ -37,6 +40,8 @@ struct State {
     queue: Nat,
     receiver_closed: Bool,
     stopped: Bool,
+    // Internal: whether the stop signal was retained for late/subscribing offers.
+    stop_retained: Bool,
     // Remaining unqueued nodes per active handover task (internal to the model).
     active: Seq<Nat>,
     // Observable counts matching NodeHandoverStats.
@@ -70,6 +75,7 @@ impl State {
             queue: 0,
             receiver_closed: false,
             stopped: false,
+            stop_retained: false,
             active: [],
             active_handovers: 0,
             permits_held: 0,
@@ -88,7 +94,7 @@ impl State {
     // settled driver after each step).
     fn settle_deliveries(self) -> State {
         if !AT_ONCE
-        || self.stopped
+        || (self.stopped && self.stop_retained)
         || self.receiver_closed
         || self.active.len() == 0
         || self.queue >= QUEUE_CAP {
@@ -128,7 +134,7 @@ impl State {
         require n <= MAX_BATCH && self.offered + n <= MAX_OFFERED;
         if n == 0 {
             self
-        } else if self.stopped {
+        } else if self.stopped && self.stop_retained {
             Self {
                 ..self,
                 offered: self.offered + n,
@@ -260,6 +266,15 @@ impl State {
             Self {
                 ..self,
                 stopped: true,
+                stop_retained: true,
+            }
+        } else if LosesStopWithZeroReceivers in FLAWS && self.active.len() == 0 {
+            // Tokio watch::Sender::send(true) fails with zero receivers and leaves
+            // the stored watch value false for subscribing/late offers.
+            Self {
+                ..self,
+                stopped: true,
+                stop_retained: false,
             }
         } else {
             let rem = sum_seq(self.active);
@@ -267,6 +282,7 @@ impl State {
             Self {
                 ..self,
                 stopped: true,
+                stop_retained: true,
                 active: [],
                 active_handovers: 0,
                 permits_held: next_permits,
@@ -303,6 +319,17 @@ impl State {
         }
     }
 
+    // Schedule for zero-receiver stop retention bug driver: exercises stopping
+    // with zero active receivers followed by non-empty offers.
+    action next_stop_offer(self) -> State {
+        any {
+            any n in 1..=MAX_BATCH {
+                self.offer(n)
+            },
+            self.stop(),
+        }
+    }
+
     // For models driven against real Rust code only.
     fn is_only_for_tests(self) -> Bool {
         true
@@ -332,6 +359,10 @@ impl State {
         self.queue <= QUEUE_CAP
     }
 
+    fn stopped_leaves_no_active(self) -> Bool {
+        !self.stopped || (self.active_handovers == 0 && self.in_flight == 0)
+    }
+
     fn monotonic_counts(self, next: State) -> Bool {
         self.offered <= next.offered
         && self.queued <= next.queued
@@ -339,6 +370,10 @@ impl State {
         && self.dropped_timed_out <= next.dropped_timed_out
         && self.dropped_closed <= next.dropped_closed
         && self.dropped_stopped <= next.dropped_stopped
+    }
+
+    fn no_enqueue_after_stop(self, next: State) -> Bool {
+        !self.stopped || self.queued == next.queued
     }
 
     // ---- Liveness properties ----
@@ -383,8 +418,12 @@ model handover {
         State::permits_match_active,
         State::worker_never_blocked,
         State::queue_bounded,
+        State::stopped_leaves_no_active,
     ];
-    step_properties = [State::monotonic_counts];
+    step_properties = [
+        State::monotonic_counts,
+        State::no_enqueue_after_stop,
+    ];
     deadlock = false;
 }
 
@@ -444,6 +483,14 @@ model bug_hangs_on_stop {
     expect = property(State::stop_drains);
 }
 
+model bug_loses_stop_with_zero_receivers {
+    ..handover_settled;
+    const FLAWS = {LosesStopWithZeroReceivers};
+    invariants = [State::stopped_leaves_no_active];
+    step_properties = [State::no_enqueue_after_stop];
+    expect = step_property(State::no_enqueue_after_stop);
+}
+
 model driven {
     ..handover_settled;
     const MAX_HANDOVERS = 2;
@@ -460,6 +507,16 @@ model driven_busy {
     const MAX_BATCH = 3;
     const MAX_OFFERED = 32;
     next = State::next_busy;
+    view = State::is_only_for_tests;
+}
+
+model driven_stop_offer {
+    ..handover_settled;
+    const MAX_HANDOVERS = 1;
+    const QUEUE_CAP = 1;
+    const MAX_BATCH = 2;
+    const MAX_OFFERED = 32;
+    next = State::next_stop_offer;
     view = State::is_only_for_tests;
 }
 
@@ -495,6 +552,14 @@ test bug_real_leaks_permit {
     ..real_handover;
     model = driven_busy;
     args = ["max_handovers=1", "queue_cap=1", "max_batch=3", "max_offered=32", "bug=leak-permit"];
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_loses_stop_zero_receivers {
+    ..real_handover;
+    model = driven_stop_offer;
+    args = ["max_handovers=1", "queue_cap=1", "max_batch=2", "max_offered=32", "bug=lose-stop-zero-receivers"];
     disabled_every = 0;
     expect = diverges;
 }

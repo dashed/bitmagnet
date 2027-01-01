@@ -20,7 +20,7 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,14 +155,18 @@ impl NodeHandoverStatsHandle {
     }
 }
 
+#[cfg(test)]
+type BeforeSubscribeHook = Arc<dyn Fn() + Send + Sync>;
+
 struct NodeHandoverInner {
     sender: DhtDiscoverySender,
     permits: Arc<Semaphore>,
     max_handovers: NonZeroUsize,
     timeout: Duration,
-    stopped: AtomicBool,
     stop_tx: watch::Sender<bool>,
     stats: NodeHandoverStatsHandle,
+    #[cfg(test)]
+    before_subscribe: Option<BeforeSubscribeHook>,
 }
 
 /// Bounded, non-blocking handover of discovered nodes to maintenance.
@@ -206,11 +210,33 @@ impl NodeHandover {
                 permits: Arc::new(Semaphore::new(max_handovers.get())),
                 max_handovers,
                 timeout,
-                stopped: AtomicBool::new(false),
                 stop_tx,
                 stats: NodeHandoverStatsHandle::default(),
+                #[cfg(test)]
+                before_subscribe: None,
             }),
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_before_subscribe(
+        sender: DhtDiscoverySender,
+        max_handovers: NonZeroUsize,
+        timeout: Duration,
+        before_subscribe: BeforeSubscribeHook,
+    ) -> Self {
+        let mut handover = Self::with_config(sender, max_handovers, timeout);
+        Arc::get_mut(&mut handover.inner)
+            .expect("unique inner during construction")
+            .before_subscribe = Some(before_subscribe);
+        handover
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stop_receiver_count(&self) -> usize {
+        self.inner.stop_tx.receiver_count()
     }
 
     /// Clone a sender-free handle to the handover counters.
@@ -255,7 +281,7 @@ impl NodeHandover {
             observer.on_offered(count);
         }
 
-        if self.inner.stopped.load(Ordering::SeqCst) {
+        if *self.inner.stop_tx.borrow() {
             add_saturating(&self.inner.stats.inner.dropped_stopped, count);
             if let Some(observer) = &observer {
                 observer.on_dropped_stopped(count);
@@ -271,9 +297,17 @@ impl NodeHandover {
             return;
         };
 
-        // Re-check stop after acquiring the permit so a concurrent `stop_and_drain`
-        // cannot miss this task or deadlock waiting for the permit.
-        if self.inner.stopped.load(Ordering::SeqCst) {
+        #[cfg(test)]
+        if let Some(before_subscribe) = &self.inner.before_subscribe {
+            before_subscribe();
+        }
+
+        // Subscribe after acquiring the permit and re-check through the
+        // receiver so a concurrent `stop_and_drain` with zero active receivers
+        // either is already retained in `stop_rx` (via `send_replace(true)`)
+        // or notifies this registered receiver directly.
+        let stop_rx = self.inner.stop_tx.subscribe();
+        if *stop_rx.borrow() {
             add_saturating(&self.inner.stats.inner.dropped_stopped, count);
             if let Some(observer) = &observer {
                 observer.on_dropped_stopped(count);
@@ -281,8 +315,6 @@ impl NodeHandover {
             drop(permit);
             return;
         }
-
-        let stop_rx = self.inner.stop_tx.subscribe();
         let sender = self.inner.sender.clone();
         let stats = self.inner.stats.clone();
         let deadline = deadline.unwrap_or_else(|| Instant::now() + self.inner.timeout);
@@ -309,9 +341,12 @@ impl NodeHandover {
 
     /// Signal all active handover tasks to stop immediately and refuse any
     /// further offers. Idempotent and synchronous.
+    ///
+    /// Uses `send_replace(true)` so the stop signal is retained in the watch
+    /// channel even when zero receivers exist (e.g., while a concurrent offer
+    /// holds a permit and is about to subscribe).
     pub(crate) fn stop(&self) {
-        self.inner.stopped.store(true, Ordering::SeqCst);
-        let _ = self.inner.stop_tx.send(true);
+        self.inner.stop_tx.send_replace(true);
     }
 
     /// Signal stop and wait until every active handover task has exited,
@@ -664,6 +699,243 @@ mod tests {
                 dropped_timed_out: 0,
                 dropped_closed: 2,
                 dropped_stopped: 0,
+                in_flight: 0,
+                active_handovers: 0,
+            }
+        );
+        assert_conserved(stats);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_subscriber_retains_stop_when_discovery_has_room() {
+        let (sender, mut receiver) = dht_discovery_channel(NonZeroUsize::new(4).unwrap());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let handover = NodeHandover::with_before_subscribe(
+            sender,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(60),
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }),
+        );
+
+        assert_eq!(
+            handover.stop_receiver_count(),
+            0,
+            "must start with zero active stop receivers"
+        );
+
+        let handle = tokio::runtime::Handle::current();
+        let offer_handover = handover.clone();
+        let offer_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            offer_handover.offer(vec![node(1), node(2)]);
+        });
+
+        entered_rx.await.unwrap();
+        assert_eq!(
+            handover.stop_receiver_count(),
+            0,
+            "raced offer paused before subscribe must still leave zero active receivers"
+        );
+
+        let start = Instant::now();
+        let mut stop_fut = Box::pin(handover.stop_and_drain());
+        let mut stop_done = false;
+        tokio::select! {
+            biased;
+            () = &mut stop_fut => {
+                stop_done = true;
+            }
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(
+            !stop_done,
+            "stop_and_drain must wait while the raced offer holds its permit"
+        );
+
+        release_tx.send(()).unwrap();
+        offer_thread.join().unwrap();
+
+        for _ in 0..1_000 {
+            tokio::select! {
+                biased;
+                () = &mut stop_fut => {
+                    stop_done = true;
+                    break;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(
+            stop_done,
+            "stop_and_drain must complete immediately without advancing the paused clock"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(
+            receiver.try_recv().is_err(),
+            "raced batch must enqueue nothing after stop"
+        );
+        assert_eq!(
+            handover.inner.permits.available_permits(),
+            2,
+            "all handover permits must be released"
+        );
+
+        let stats = handover.stats();
+        assert_eq!(
+            stats,
+            NodeHandoverStats {
+                offered: 2,
+                queued: 0,
+                dropped_full: 0,
+                dropped_timed_out: 0,
+                dropped_closed: 0,
+                dropped_stopped: 2,
+                in_flight: 0,
+                active_handovers: 0,
+            }
+        );
+        assert_eq!(stats.dropped_total(), 2);
+        assert_conserved(stats);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_subscriber_drains_without_timeout_when_discovery_is_full() {
+        let (sender, mut receiver) = dht_discovery_channel(NonZeroUsize::MIN);
+        // Pre-fill the 1-slot discovery channel directly so NodeHandover still has
+        // zero active stop receivers when the raced offer subscribes.
+        assert_eq!(sender.offer(node(99)), DhtDiscoveryOffer::Queued);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+
+        let handover = NodeHandover::with_before_subscribe(
+            sender,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(60),
+            Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }),
+        );
+
+        assert_eq!(handover.stop_receiver_count(), 0);
+
+        let handle = tokio::runtime::Handle::current();
+        let offer_handover = handover.clone();
+        let offer_thread = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            offer_handover.offer(vec![node(1), node(2)]);
+        });
+
+        entered_rx.await.unwrap();
+        assert_eq!(handover.stop_receiver_count(), 0);
+
+        let start = Instant::now();
+        let mut stop_fut = Box::pin(handover.stop_and_drain());
+        let mut stop_done = false;
+        tokio::select! {
+            biased;
+            () = &mut stop_fut => {
+                stop_done = true;
+            }
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(
+            !stop_done,
+            "stop_and_drain must wait while the raced offer holds its permit"
+        );
+
+        release_tx.send(()).unwrap();
+        offer_thread.join().unwrap();
+
+        for _ in 0..1_000 {
+            tokio::select! {
+                biased;
+                () = &mut stop_fut => {
+                    stop_done = true;
+                    break;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(
+            stop_done,
+            "stop_and_drain must drain the raced batch immediately without advancing to its 60s timeout"
+        );
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(receiver.try_recv(), Ok(node(99)));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(handover.inner.permits.available_permits(), 2);
+
+        let stats = handover.stats();
+        assert_eq!(
+            stats,
+            NodeHandoverStats {
+                offered: 2,
+                queued: 0,
+                dropped_full: 0,
+                dropped_timed_out: 0,
+                dropped_closed: 0,
+                dropped_stopped: 2,
+                in_flight: 0,
+                active_handovers: 0,
+            }
+        );
+        assert_eq!(stats.dropped_total(), 2);
+        assert_conserved(stats);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn positive_control_forwards_nodes_normally_before_stop() {
+        let (sender, mut receiver) = dht_discovery_channel(NonZeroUsize::new(4).unwrap());
+        let handover = NodeHandover::with_config(
+            sender,
+            NonZeroUsize::new(2).unwrap(),
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(handover.stop_receiver_count(), 0);
+        handover.offer(vec![node(1), node(2)]);
+        yield_until(|| handover.stats().queued == 2 && handover.stats().active_handovers == 0)
+            .await;
+
+        assert_eq!(receiver.try_recv(), Ok(node(1)));
+        assert_eq!(receiver.try_recv(), Ok(node(2)));
+        assert!(receiver.try_recv().is_err());
+
+        // Zero active receivers again; stop_and_drain must still retain the stop
+        // for any subsequent offer.
+        assert_eq!(handover.stop_receiver_count(), 0);
+        let start = Instant::now();
+        handover.stop_and_drain().await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        handover.offer(vec![node(3)]);
+        assert!(receiver.try_recv().is_err());
+
+        let stats = handover.stats();
+        assert_eq!(
+            stats,
+            NodeHandoverStats {
+                offered: 3,
+                queued: 2,
+                dropped_full: 0,
+                dropped_timed_out: 0,
+                dropped_closed: 0,
+                dropped_stopped: 1,
                 in_flight: 0,
                 active_handovers: 0,
             }
