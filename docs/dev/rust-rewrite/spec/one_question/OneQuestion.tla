@@ -5,7 +5,7 @@ One question at a time per IP address across the DHT crawler maintenance lanes
 
 Authoritative Rust owners:
   - `bitmagnet-rs/crates/bitmagnet-dht/src/one_each.rs` (`OneEach`, `Lane`, `Place`, `Held`, `Permits`, `Permit`)
-  - `bitmagnet-rs/crates/bitmagnet-dht/src/node_lanes.rs` (`NodeLanes`, `HeldNode::is_gone`, `DhtDiscoveredNodeRouteInput`)
+  - `bitmagnet-rs/crates/bitmagnet-dht/src/node_lanes.rs` (`NodeLanes`, `HeldNode::dispatch_addr`, `DhtDiscoveredNodeRouteInput`)
   - `bitmagnet-rs/crates/bitmagnet-dht/src/ktable.rs` (`get_oldest_nodes`, `get_nodes_for_sample_infohashes` `leave_out`)
 
 Variable writers:

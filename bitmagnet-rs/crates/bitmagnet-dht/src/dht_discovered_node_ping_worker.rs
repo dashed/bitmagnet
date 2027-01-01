@@ -266,11 +266,11 @@ impl DhtDiscoveredNodePingWorkerCore {
                 Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
                 Event::Input(Some(input)) => {
                     increment_saturating(&self.stats.inner.dequeued);
-                    if input.is_gone() {
+                    let Some(remote) = input.dispatch_addr() else {
                         increment_saturating(&self.stats.inner.gone_skipped);
                         continue;
-                    }
-                    let query_future = query(input.node().addr);
+                    };
+                    let query_future = query(remote);
                     let table = self.table.clone();
                     let stats = self.stats.clone();
                     self.tasks.spawn(async move {

@@ -99,29 +99,29 @@ caught_by = [
 
 [[bugs]]
 name = "a node that was dropped is not gone"
-file = "crates/bitmagnet-dht/src/node_lanes.rs"
+file = "crates/bitmagnet-dht/src/ktable.rs"
 edits = [
-  { old = "handle.dropped() || lane_key(handle.addr()) != self.key()", new = "lane_key(handle.addr()) != self.key()" },
+  { old = "(!state.dropped).then_some(state.node.addr)", new = "Some(state.node.addr)" },
 ]
 caught_by = [
-  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [false, true, false, false] right: [true, true, false, false]" },
+  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [Some(192.0.2.1:6881), None," },
 ]
 
 [[bugs]]
 name = "a node that has moved is not gone"
 file = "crates/bitmagnet-dht/src/node_lanes.rs"
 edits = [
-  { old = "handle.dropped() || lane_key(handle.addr()) != self.key()", new = "handle.dropped()" },
+  { old = "                let addr = handle.live_addr()?;\n                (lane_key(addr) == self.key()).then_some(addr)\n", new = "                let addr = handle.live_addr()?;\n                Some(addr)\n" },
 ]
 caught_by = [
-  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [true, false, false, false] right: [true, true, false, false]" },
+  { program = "dht", test = "node_lanes::tests::who_was_dropped_or_has_moved_is_gone", message = "left: [None, Some(192.0.2.9:6881)," },
 ]
 
 [[bugs]]
 name = "the worker for samples asks a node that is gone"
 file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
 edits = [
-  { old = "if work.is_gone() || !work.is_sample_candidate() {", new = "if !work.is_sample_candidate() {" },
+  { old = "let Some(remote) = work.dispatch_addr().filter(|_| work.is_sample_candidate()) else {", new = "let Some(remote) = work.is_sample_candidate().then(|| work.node().addr) else {" },
 ]
 caught_by = [
   { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(SampleInfoHashes, [192.0.2.1:6881, 192.0.2.2:6881])" },
@@ -131,7 +131,7 @@ caught_by = [
 name = "the worker for pings asks a node that is gone"
 file = "crates/bitmagnet-dht/src/dht_discovered_node_ping_worker.rs"
 edits = [
-  { old = "if input.is_gone() {", new = "if false {" },
+  { old = "let Some(remote) = input.dispatch_addr() else {", new = "let Some(remote) = Some(input.node().addr) else {" },
 ]
 caught_by = [
   { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(Ping, [192.0.2.1:6881, 192.0.2.2:6881])" },
@@ -141,10 +141,40 @@ caught_by = [
 name = "the worker for find_node asks a node that is gone"
 file = "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs"
 edits = [
-  { old = "if input.is_gone() {", new = "if false {" },
+  { old = "let Some(remote) = input.dispatch_addr() else {", new = "let Some(remote) = Some(input.node().addr) else {" },
 ]
 caught_by = [
   { program = "dht", test = "node_lanes::tests::no_worker_asks_a_node_that_is_gone", message = "(FindNode, [192.0.2.1:6881, 192.0.2.2:6881])" },
+]
+
+[[bugs]]
+name = "the worker for find_node re-reads the address at dispatch"
+file = "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs"
+edits = [
+  { old = "let query_future = query(remote, target);", new = "let _ = remote; let query_future = query(input.node().addr, target);" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::find_worker_dispatches_to_permit_covered_ip_when_node_moves_before_dispatch", message = "at most one outstanding query per canonical IP; destinations=[192.0.2.2:6881, 192.0.2.2:7001]" },
+]
+
+[[bugs]]
+name = "the worker for samples re-reads the address after candidate check"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = query(remote, target).await.asked();", new = "    let _ = remote;\n    let remote = work.node().addr;\n    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = query(remote, target).await.asked();" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::sample_worker_dispatches_to_permit_covered_ip_and_preserves_live_attribution", message = "at most one outstanding query per canonical IP; destinations=[192.0.2.2:6881, 192.0.2.2:7001]" },
+]
+
+[[bugs]]
+name = "the worker for samples re-reads the address at dispatch"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "    let outcome = query(remote, target).await.asked();", new = "    let _ = remote;\n    let outcome = query(work.node().addr, target).await.asked();" },
+]
+caught_by = [
+  { program = "dht", test = "node_lanes::tests::sample_worker_dispatches_to_permit_covered_ip_when_moved_in_target_snapshot", message = "at most one outstanding query per canonical IP; destinations=[192.0.2.2:6881, 192.0.2.2:7002]" },
 ]
 
 [[bugs]]

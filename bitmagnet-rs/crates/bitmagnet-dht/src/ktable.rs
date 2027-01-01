@@ -182,6 +182,12 @@ impl KTableNodeHandle {
         self.read().node
     }
 
+    /// Snapshot the current address if this handle has not been dropped.
+    pub(crate) fn live_addr(&self) -> Option<SocketAddr> {
+        let state = self.read();
+        (!state.dropped).then_some(state.node.addr)
+    }
+
     #[must_use]
     pub fn last_responded_at(&self) -> Option<Instant> {
         self.read().last_responded_at

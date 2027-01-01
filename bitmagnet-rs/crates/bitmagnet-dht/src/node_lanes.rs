@@ -81,13 +81,18 @@ impl NodeToAsk {
 pub(crate) type HeldNode = Held<NodeAddressKey, NodeToAsk>;
 
 impl HeldNode {
-    /// It was dropped while it waited, or has moved to another address. Then nobody asks it. The first is
-    /// known not to answer, and the lane may have the other address already.
-    pub(crate) fn is_gone(&self) -> bool {
+    /// Snapshot the destination to query if this node is still live and at the canonical IP
+    /// covered by its lane permit.
+    ///
+    /// Returns `None` if a retained node was dropped or has moved to another canonical IP
+    /// while waiting. Both permit validation and the returned `SocketAddr` come from one
+    /// snapshot, so callers dispatch only to the IP covered by this permit.
+    pub(crate) fn dispatch_addr(&self) -> Option<SocketAddr> {
         match &**self {
-            NodeToAsk::Discovered(_) => false,
+            NodeToAsk::Discovered(node) => (lane_key(node.addr) == self.key()).then_some(node.addr),
             NodeToAsk::Retained(handle) => {
-                handle.dropped() || lane_key(handle.addr()) != self.key()
+                let addr = handle.live_addr()?;
+                (lane_key(addr) == self.key()).then_some(addr)
             }
         }
     }

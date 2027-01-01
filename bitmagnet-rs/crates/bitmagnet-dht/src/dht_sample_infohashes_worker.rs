@@ -615,13 +615,12 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     BT: Fn(usize, &DhtInfoHashTriageRequest),
     BR: Fn(usize, &RoutingNode) + Send + Sync + 'static,
 {
-    if work.is_gone() || !work.is_sample_candidate() {
+    let Some(remote) = work.dispatch_addr().filter(|_| work.is_sample_candidate()) else {
         increment_saturating(&stats.inner.candidate_skipped);
         increment_saturating(&stats.inner.tasks_completed);
         return;
-    }
+    };
 
-    let remote = work.node().addr;
     let target = target_snapshot();
     increment_saturating(&stats.inner.queries_started);
     let outcome = query(remote, target).await.asked();
