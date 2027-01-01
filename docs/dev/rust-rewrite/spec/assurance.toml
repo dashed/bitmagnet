@@ -2515,12 +2515,25 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 id = "user-changes"
 part = "Classification and deletion"
 promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
-owner = ["bitmagnet-rs/crates/bitmagnet-service/src/changes.rs"]
-spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
+owner = [
+    "bitmagnet-rs/crates/bitmagnet-service/src/changes.rs",
+    "bitmagnet-rs/crates/bitmagnet-service/src/changes/reprocess.rs",
+    "migrations/00048_reprocess_batch_requests.sql",
+]
+spec = [
+    "docs/dev/rust-rewrite/spec/user_changes.spock",
+    "docs/dev/rust-rewrite/spec/reprocess_batch_receipt.spock",
+]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-evidence = ["model user_changes::*", "driver user_changes::*", "test changes_pg::*"]
-bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
+state = "JSON API changes run through `Changes::make` inside a single `Write` transaction. Bulk reprocess (`ReprocessMany`) records a durable `(request_id, updated_before)` receipt in `public.reprocess_batch_requests` in the same transaction as `insert_job_once`; neither `queue_delete_overdue_jobs()` nor `POST /api/queue/purge` deletes receipts, and the `api_changes` role has only `SELECT` and `INSERT` on that table."
+evidence = [
+    "model user_changes::*",
+    "model reprocess_batch_receipt::*",
+    "driver user_changes::*",
+    "test changes_pg::*",
+]
+bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven. `reprocess_batch_receipt.spock` checks two request IDs across 4 clock ticks, settlement, overdue cleanup, operator purge, and replays."
 bypasses = "The mutations of GraphQL, for as long as they are there: a purge waits for the worker, a reprocess classifies beside it, and a deletion that is sent again hits a torrent that was imported since. Go's server too, and nothing drives its changes beside a worker."
 missing = "The mutations of GraphQL are still there, and go around it."
 change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
@@ -2529,6 +2542,8 @@ accept = "`driven` replaces `driven_as_before` in the tests, and a change that a
 priority = "P1"
 target = 4
 needs = ["[#44](https://github.com/dashed/bitmagnet/issues/44)"]
+[guarantee.only_in]
+'(INSERT INTO|UPDATE|DELETE FROM) (public\.)?reprocess_batch_requests\b' = ["bitmagnet-service/src/changes/reprocess.rs"]
 
 [[guarantee]]
 id = "blocked-stays-blocked"

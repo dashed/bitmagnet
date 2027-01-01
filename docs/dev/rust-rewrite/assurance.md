@@ -1476,15 +1476,16 @@ A result is saved only for the version of the torrent that it was made from, and
 
 What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/changes.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/changes.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/changes/reprocess.rs`, `migrations/00048_reprocess_batch_requests.sql`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Choke points:** `(INSERT INTO|UPDATE|DELETE FROM) (public\.)?reprocess_batch_requests\b` only in `bitmagnet-service/src/changes/reprocess.rs`
 - **Ways around it:** The mutations of GraphQL, for as long as they are there: a purge waits for the worker, a reprocess classifies beside it, and a deletion that is sent again hits a torrent that was imported since. Go's server too, and nothing drives its changes beside a worker.
-- **Now:** L1, L2, L3.
-- **Specification:** `docs/dev/rust-rewrite/spec/user_changes.spock`
-- **Evidence:** `model user_changes::*`, `driver user_changes::*`
+- **Now:** L1, L2, L3. JSON API changes run through `Changes::make` inside a single `Write` transaction. Bulk reprocess (`ReprocessMany`) records a durable `(request_id, updated_before)` receipt in `public.reprocess_batch_requests` in the same transaction as `insert_job_once`; neither `queue_delete_overdue_jobs()` nor `POST /api/queue/purge` deletes receipts, and the `api_changes` role has only `SELECT` and `INSERT` on that table.
+- **Specification:** `docs/dev/rust-rewrite/spec/user_changes.spock`, `docs/dev/rust-rewrite/spec/reprocess_batch_receipt.spock`
+- **Evidence:** `model user_changes::*`, `model reprocess_batch_receipt::*`, `driver user_changes::*`
 - **Runs too, and counts for no level:** `test changes_pg::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 3 in the same campaigns
-- **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven.
+- **Refused:** L2: 22 in the same campaigns; L3: 3 in the same campaigns
+- **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven. `reprocess_batch_receipt.spock` checks two request IDs across 4 clock ticks, settlement, overdue cleanup, operator purge, and replays.
 - **Missing:** The mutations of GraphQL are still there, and go around it.
 - **Architecture:** Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers.
 - **Way to L4:** The same driver sends the requests of the JSON API, and the model has none of the exceptions of GraphQL.

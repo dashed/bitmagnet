@@ -1013,6 +1013,15 @@ model user_changes::bug_answers_before_the_commit                invariant State
 model user_changes::bug_a_refused_request_leaves_something       invariant State::answers_are_true
 model user_changes::bug_refuses_everything                       property State::every_request_is_answered
 
+model reprocess_batch_receipt::receipt_survives_cleanup_and_purge       ok
+model reprocess_batch_receipt::fresh_requests_make_progress             ok
+model reprocess_batch_receipt::before_receipt_only_in_queue_jobs        invariant State::at_most_one_job_per_request_id
+model reprocess_batch_receipt::before_replay_captures_newer_torrents    invariant State::cutoff_never_advances_on_replay
+model reprocess_batch_receipt::bug_cleanup_deletes_receipt              step_property State::durable_receipt_never_vanishes
+model reprocess_batch_receipt::bug_purge_deletes_receipt                step_property State::durable_receipt_never_vanishes
+model reprocess_batch_receipt::bug_recomputes_cutoff_on_replay          invariant State::at_most_one_job_per_request_id
+model reprocess_batch_receipt::bug_refuses_everything                   property State::fresh_request_eventually_enqueues
+
 model search_route::one_search                                            ok
 model search_route::one_file_search                                       ok
 model search_route::two_searches                                          ok
@@ -2452,6 +2461,7 @@ test changes_pg::tags::a_refused_replacement_keeps_the_old_tags  ok
 test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
 test changes_pg::a_job_says_where_to_look                               ok
 test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_repeated_batch_request_stays_deduplicated_after_cleanup_and_purge  ok
 test changes_pg::a_lost_batch_reply_can_be_retried                      ok
 test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok

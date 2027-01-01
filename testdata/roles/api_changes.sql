@@ -42,6 +42,8 @@ GRANT
   UPDATE (status, retries, run_after, priority),
   DELETE
 ON public.queue_jobs TO {runtime};
+-- Durable receipts for bulk reprocess requests: never updated or deleted by the API.
+GRANT SELECT, INSERT ON public.reprocess_batch_requests TO {runtime};
 GRANT EXECUTE ON FUNCTION public.ensure_process_torrent_jobs(
   text[], timestamptz[], integer[], integer[], timestamptz, boolean, text
 ) TO {runtime};
