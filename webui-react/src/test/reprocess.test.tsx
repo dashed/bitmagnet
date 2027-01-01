@@ -105,3 +105,27 @@ it("closes the confirmation when the commit might have succeeded", async () => {
   );
   expect(screen.queryByText(/Send the same request again/)).toBeNull();
 });
+
+it("accepts queued: false for a duplicate bulk reprocess request", async () => {
+  const requests = mount(() => Response.json({ queued: false }));
+  enqueue(["Match content by local search"]);
+  await screen.findByText("Torrent processing batch enqueued");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests()).toEqual([batches[0]]);
+});
+
+it.each([
+  ["empty object", {}],
+  ["numeric queued instead of boolean", { queued: 1 }],
+  ["unexpected error envelope", { error: { code: "internal", message: "Oops", temporary: false } }],
+])("treats malformed HTTP 200 bulk reprocess body as unknown (%s)", async (_, body) => {
+  const requests = mount(() => Response.json(body));
+  enqueue(["Match content by local search"]);
+  await screen.findByRole("button", { name: "Dismiss notification" });
+  expect(requests(), "one recorded batch without auto-resubmission").toEqual([batches[0]]);
+  expect(screen.queryByText("Torrent processing batch enqueued"), "no success").toBeNull();
+  expect(screen.queryByRole("dialog"), "no second confirmation").toBeNull();
+  expect(screen.getByRole("status").textContent).toContain(
+    "No answer came back. The server may have done it, or may still do it.",
+  );
+});

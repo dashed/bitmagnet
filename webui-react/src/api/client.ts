@@ -144,6 +144,10 @@ export function createClient(
           throw error;
         }
 
+        if (typeof nowLeft !== "number" || !Number.isSafeInteger(nowLeft) || nowLeft < 0) {
+          return left < Infinity ? "partly" : "unknown";
+        }
+
         if (nowLeft === 0) {
           return "done";
         }

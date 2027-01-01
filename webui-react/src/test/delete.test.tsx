@@ -121,6 +121,32 @@ it("does not claim success or offer a second confirmation on a lost reply", asyn
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+it.each([
+  ["empty object", {}],
+  ["null body", null],
+  ["wrong field type", { deleted: "1" }],
+  [
+    "unexpected error envelope",
+    { error: { code: "internal", message: "Boom.", temporary: false } },
+  ],
+])("does not report delete success on malformed HTTP 200 JSON (%s)", async (_, body) => {
+  const { done, message, request } = await confirm("json", Response.json(body));
+  expect(request, "recorded deletion").toEqual(recorded);
+  expect(done, "no success on malformed 200").not.toHaveBeenCalled();
+  expect(message).toContain(
+    "No answer came back. The server may have done it, or may still do it.",
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("treats a legitimate zero delete count as success", async () => {
+  const { done, message, request } = await confirm("json", Response.json({ deleted: 0 }));
+  expect(request, "recorded deletion").toEqual(recorded);
+  expect(done).toHaveBeenCalledTimes(1);
+  expect(message).toContain("Deleted 1 torrent");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
 it("sends only hashes on a new page back on GraphQL", async () => {
   const reply = Response.json({ data: { torrent: { delete: null } } });
   const { done, message, request } = await confirm(undefined, reply);

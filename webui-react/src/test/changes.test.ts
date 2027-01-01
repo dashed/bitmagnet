@@ -67,12 +67,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const VALID_ANSWERS: Record<string, unknown> = {
+  "/api/queue/purge": { deleted: 1, done: true, left: 0 },
+  "/api/queue/reprocess": { queued: true },
+  "/api/torrents/delete": { deleted: 1 },
+  "/api/torrents/reprocess": { queued: 2 },
+  "/api/torrents/tags": { changed: 1 },
+};
+
 it("sends what the real server is tested with, and leaves no change out", async () => {
   let ids = 0;
   vi.stubGlobal("crypto", { getRandomValues: (bytes: Uint8Array) => bytes.fill((ids += 1)) });
 
-  const send = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(() =>
-    Promise.resolve(Response.json({ done: true })),
+  const send = vi.fn<(path: string, init: RequestInit) => Promise<Response>>((path) =>
+    Promise.resolve(Response.json(VALID_ANSWERS[path])),
   );
   const client = createClient(choose("json", null).choice, "", send);
 
