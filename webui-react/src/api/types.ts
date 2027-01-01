@@ -10,6 +10,9 @@ type Schemas = components["schemas"];
 export type ContentType = Schemas["ContentType"];
 export type FileType = Schemas["FileType"];
 export type Language = Schemas["Language"];
+export type SearchBackend = Schemas["Backend"];
+export type SearchFallback = Schemas["Fallback"];
+export type SearchMissingPart = Schemas["MissingPart"];
 export type VideoResolution = Schemas["VideoResolution"];
 export type VideoSource = Schemas["VideoSource"];
 
@@ -113,9 +116,15 @@ export type TorrentItem = {
 };
 
 export type TorrentPage = {
+  /** Which search backend answered this page, or `null` when the server does not report it. */
+  backend: SearchBackend | null;
   /** Only the facets that were asked for, and that could be counted. */
   facets: Partial<Record<TorrentFacet, FacetCount[]>>;
+  /** Why PostgreSQL answered instead of the path index, or `null` when there was no fallback. */
+  fallback: SearchFallback | null;
   hasNextPage: boolean;
+  /** Parts of the answer that could not be completed in time or memory. */
+  incomplete: SearchMissingPart[];
   items: TorrentItem[];
   total: Count;
 };

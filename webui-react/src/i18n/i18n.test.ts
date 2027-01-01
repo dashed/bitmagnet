@@ -187,6 +187,15 @@ describe("i18n infrastructure", () => {
     ]);
     expectCatalogKeys("queue.order", ["created_at", "priority", "ran_at"]);
     expectCatalogKeys("queue.status", ["failed", "pending", "processed", "retry"]);
+    expectCatalogKeys("search.backends", ["path_index", "postgresql"]);
+    expectCatalogKeys("search.fallbackReasons", [
+      "candidates_unreadable",
+      "index_behind",
+      "index_failed",
+      "index_timed_out",
+      "index_unavailable",
+    ]);
+    expectCatalogKeys("search.incompleteParts", ["facets", "large_torrents", "memory", "time"]);
     expectCatalogKeys("search.ordering", [
       "files_count",
       "info_hash",

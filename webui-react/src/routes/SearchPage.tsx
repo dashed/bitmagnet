@@ -14,7 +14,13 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { type FacetCount, type TorrentItem, type TorrentPage, useQuestion } from "../api";
+import {
+  type FacetCount,
+  type SearchBackend,
+  type TorrentItem,
+  type TorrentPage,
+  useQuestion,
+} from "../api";
 import { ListSkeleton } from "../components/ListSkeleton";
 import { QueryError } from "../components/QueryError";
 import { type TorrentActionItem } from "../components/TorrentMutationActions";
@@ -65,6 +71,14 @@ import {
   updateQuery,
   updateSearchMode,
 } from "./searchParams";
+import {
+  createSearchPagingState,
+  evaluateSearchPage,
+  getPartialPageStatus,
+  MAX_PARTIAL_PAGE_RETRIES,
+  resetPagingStateForScope,
+  type SearchPagingState,
+} from "./searchPagination";
 import {
   clearSelectionOnSearchParamsChange,
   getPageSelectionState,
@@ -724,6 +738,10 @@ export function SearchPage() {
       }),
     [activeFacetKeys, searchParams],
   );
+  const pagingScopeKey = useMemo(
+    () => JSON.stringify(stringifyTorrentSearchParams({ ...search, page: 1 })),
+    [search],
+  );
   const [draftQuery, setDraftQuery] = useState(search.query);
   const [sizeDraft, setSizeDraft] = useState<SizeDraft>(() => getSizeDraft(search));
   const [publishedRangeDraft, setPublishedRangeDraft] = useState<PublishedRangeDraft>(() =>
@@ -735,6 +753,13 @@ export function SearchPage() {
   const [refresh, setRefresh] = useState<{ nonce: number; uncachedSearchKey: string | null }>({
     nonce: 0,
     uncachedSearchKey: null,
+  });
+  const [pagingState, setPagingState] = useState<SearchPagingState>(() =>
+    createSearchPagingState(pagingScopeKey),
+  );
+  const [partialRetry, setPartialRetry] = useState<{ count: number; searchKey: string }>({
+    count: 0,
+    searchKey,
   });
   const [selection, setSelection] = useState<SearchSelectionState>(() => ({
     infoHashes: new Set(),
@@ -1153,12 +1178,16 @@ export function SearchPage() {
 
     return Math.round(nav.loadEventEnd - nav.startTime);
   }, []);
+  const currentPagingState = resetPagingStateForScope(pagingState, pagingScopeKey);
+  const isWaitingForPageOneNavigation =
+    currentPagingState.restartingToNonce !== null && search.page !== 1;
   const {
     answer: result,
     error: searchError,
     isError: isSearchError,
     isFetching: isSearchFetching,
     isPending: isSearchPending,
+    isPlaceholderData: isSearchPlaceholderData,
     isSuccess: isSearchSuccess,
     refetch: refetchSearch,
     tookMs,
@@ -1168,8 +1197,128 @@ export function SearchPage() {
       activeFacetKeys,
       noCache: refresh.uncachedSearchKey === searchKey,
     }),
-    { again: refresh.nonce, enabled: effectiveMode === "torrents", keepPrevious: true },
+    {
+      again: refresh.nonce,
+      enabled: effectiveMode === "torrents" && !isWaitingForPageOneNavigation,
+      keepPrevious: true,
+    },
   );
+
+  const pagingEvaluation = evaluateSearchPage({
+    currentNonce: refresh.nonce,
+    isError: isSearchError,
+    isPlaceholderData: isSearchPlaceholderData,
+    page: search.page,
+    result,
+    state: currentPagingState,
+  });
+  const isBackendRestarting =
+    pagingEvaluation.kind === "auto_restart" || pagingEvaluation.kind === "restarting";
+  const isBackendSwitchBlocked = pagingEvaluation.kind === "restart_required";
+  const partialRetryCount = partialRetry.searchKey === searchKey ? partialRetry.count : 0;
+  const partialPageStatus = getPartialPageStatus(result, partialRetryCount);
+  const otherIncompleteParts = partialPageStatus.isUncertainEnd
+    ? partialPageStatus.incompleteParts.filter((part) => part !== "time")
+    : partialPageStatus.incompleteParts;
+
+  useEffect(() => {
+    if (effectiveMode !== "torrents") {
+      return;
+    }
+
+    if (pagingEvaluation.kind === "complete_restart") {
+      setPagingState(pagingEvaluation.nextState);
+
+      return;
+    }
+
+    if (pagingEvaluation.kind === "auto_restart") {
+      const nextNonce = refresh.nonce + 1;
+      setPagingState({
+        ...currentPagingState,
+        autoRestarts: currentPagingState.autoRestarts + 1,
+        establishedBackend: null,
+        restartedFrom: { from: pagingEvaluation.from, to: pagingEvaluation.to },
+        restartingToNonce: nextNonce,
+      });
+      setRefresh({
+        nonce: nextNonce,
+        uncachedSearchKey: null,
+      });
+      void navigate({
+        replace: true,
+        resetScroll: false,
+        search: stringifyTorrentSearchParams({ ...search, page: 1 }),
+        to: "/",
+      });
+
+      return;
+    }
+
+    if (
+      pagingEvaluation.kind === "ready" &&
+      result &&
+      !isSearchPlaceholderData &&
+      result.backend !== null
+    ) {
+      const shouldClearRestartNotice = search.page > 1 && currentPagingState.restartedFrom !== null;
+
+      if (
+        pagingState.scopeKey !== pagingScopeKey ||
+        currentPagingState.establishedBackend !== result.backend ||
+        shouldClearRestartNotice
+      ) {
+        setPagingState({
+          ...currentPagingState,
+          establishedBackend: result.backend,
+          restartedFrom: shouldClearRestartNotice ? null : currentPagingState.restartedFrom,
+        });
+      }
+
+      return;
+    }
+
+    if (pagingState.scopeKey !== pagingScopeKey) {
+      setPagingState(currentPagingState);
+    }
+  }, [
+    currentPagingState,
+    effectiveMode,
+    isSearchPlaceholderData,
+    navigate,
+    pagingEvaluation,
+    pagingScopeKey,
+    pagingState.scopeKey,
+    refresh.nonce,
+    result,
+    search,
+  ]);
+
+  function handleManualRestartFromPageOne(from: SearchBackend, to: SearchBackend) {
+    const nextNonce = refresh.nonce + 1;
+    setPagingState({
+      ...createSearchPagingState(pagingScopeKey),
+      restartedFrom: { from, to },
+      restartingToNonce: nextNonce,
+    });
+    setRefresh({
+      nonce: nextNonce,
+      uncachedSearchKey: null,
+    });
+    navigateSearch({ ...search, page: 1 }, true);
+  }
+
+  function handlePartialRetry() {
+    if (partialRetryCount >= MAX_PARTIAL_PAGE_RETRIES || isBusy) {
+      return;
+    }
+
+    setPartialRetry({ count: partialRetryCount + 1, searchKey });
+    setRefresh((currentRefresh) => ({
+      nonce: currentRefresh.nonce + 1,
+      uncachedSearchKey: searchKey,
+    }));
+  }
 
   const pageItems = result?.items ?? EMPTY_SEARCH_ITEMS;
   const pageInfoHashes = useMemo(() => pageItems.map((item) => item.infoHash), [pageItems]);
@@ -1638,9 +1787,19 @@ export function SearchPage() {
             </div>
           </details>
 
-          {isSearchPending ? (
+          {isSearchPending || isBackendRestarting ? (
             <div className={styles["resultsShell"]}>
-              <ListSkeleton ariaLabel={t("search.loading")} rows={6} />
+              {isBackendRestarting ? (
+                <div className={styles["searchNotice"]} role="status">
+                  <p>{t("search.backendRestarting")}</p>
+                </div>
+              ) : null}
+              <ListSkeleton
+                ariaLabel={
+                  isBackendRestarting ? t("search.backendRestarting") : t("search.loading")
+                }
+                rows={6}
+              />
             </div>
           ) : null}
 
@@ -1650,7 +1809,31 @@ export function SearchPage() {
             </div>
           ) : null}
 
-          {isSearchSuccess ? (
+          {isBackendSwitchBlocked && pagingEvaluation.kind === "restart_required" ? (
+            <div className={styles["resultsShell"]}>
+              <div className={styles["searchNotice"]} role="status">
+                <p>
+                  {t("search.backendSwitchBlocked", {
+                    from: t(`search.backends.${pagingEvaluation.from}`),
+                    to: t(`search.backends.${pagingEvaluation.to}`),
+                  })}
+                </p>
+                <div className={styles["searchNoticeActions"]}>
+                  <button
+                    className={styles["submitSmall"]}
+                    onClick={() =>
+                      handleManualRestartFromPageOne(pagingEvaluation.from, pagingEvaluation.to)
+                    }
+                    type="button"
+                  >
+                    {t("search.restartFromPageOne")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {isSearchSuccess && !isBackendRestarting && !isBackendSwitchBlocked ? (
             <div className={styles["resultsShell"]}>
               {hasActiveFilters ? (
                 <div
@@ -1726,6 +1909,39 @@ export function SearchPage() {
                   </button>
                 </div>
               </div>
+
+              {currentPagingState.restartedFrom ? (
+                <div className={styles["searchNotice"]} role="status">
+                  <p>
+                    {t("search.backendRestarted", {
+                      from: t(`search.backends.${currentPagingState.restartedFrom.from}`),
+                      to: t(`search.backends.${currentPagingState.restartedFrom.to}`),
+                    })}
+                  </p>
+                </div>
+              ) : null}
+
+              {!isSearchPlaceholderData && result?.fallback ? (
+                <div className={styles["searchNotice"]} role="status">
+                  <p>
+                    {t("search.fallbackNotice", {
+                      reason: t(`search.fallbackReasons.${result.fallback}`),
+                    })}
+                  </p>
+                </div>
+              ) : null}
+
+              {otherIncompleteParts.length > 0 ? (
+                <div className={styles["searchNotice"]} role="status">
+                  <p>
+                    {t("search.incompleteNotice", {
+                      parts: otherIncompleteParts
+                        .map((part) => t(`search.incompleteParts.${part}`))
+                        .join(", "),
+                    })}
+                  </p>
+                </div>
+              ) : null}
 
               {selectedItems.length > 0 ? (
                 <Suspense
@@ -1918,6 +2134,33 @@ export function SearchPage() {
                   ) : null}
                 </div>
               )}
+
+              {partialPageStatus.isUncertainEnd ? (
+                <div className={styles["searchNotice"]} role="status">
+                  <p>{t("search.partialEndUncertain")}</p>
+                  {partialPageStatus.canRetry ? (
+                    <div className={styles["searchNoticeActions"]}>
+                      <button
+                        className={styles["secondaryButton"]}
+                        disabled={isBusy}
+                        onClick={handlePartialRetry}
+                        type="button"
+                      >
+                        {t("search.partialRetry")}
+                      </button>
+                      <span className={styles["searchNoticeMeta"]}>
+                        {t("search.partialRetryRemaining", {
+                          count: partialPageStatus.retriesRemaining,
+                        })}
+                      </span>
+                    </div>
+                  ) : (
+                    <p className={styles["searchNoticeMeta"]}>
+                      {t("search.partialRetryLimitReached")}
+                    </p>
+                  )}
+                </div>
+              ) : null}
 
               <div className={styles["pagination"]}>
                 <label className={styles["pageSizeSelect"]}>
