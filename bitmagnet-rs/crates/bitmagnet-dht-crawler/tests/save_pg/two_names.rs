@@ -327,10 +327,96 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
         .zip(indexes)
         .map(|(after, before)| after - before)
         .collect();
-    // What the first index has isn't looked for in the second.
-    assert_eq!(by_index, [1_000, 999]);
+    // `info_hash_v1 = ANY($1::bytea[])` probes the first index once for the whole batch;
+    // the v2 prefix branch still probes the second index once per asked hash.
+    assert_eq!(by_index, [1, 1_000]);
 
     pool.close().await;
+    database.drop().await;
+}
+
+/// Covers NULL `info_hash_v1`/`info_hash_v2`, duplicate inputs, and v1-only, v2-only, and hybrid rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn saved_under_other_hash_handles_nulls_duplicates_and_all_versions() {
+    let database = Database::copy("other_hash_versions").await;
+    let hash20 = |tag: &str| InfoHash::from_slice(&Sha256::digest(tag)[..20]).expect("20 bytes");
+    let hash32 = |tag: &str| Sha256::digest(tag).to_vec();
+
+    // v1-only row: info_hash_v2 is NULL
+    let v1_only = hash20("v1-only");
+    // pure v2 row: info_hash_v1 is NULL
+    let v2_only_full = hash32("v2-only");
+    let v2_only = InfoHash::from_slice(&v2_only_full[..20]).expect("20 bytes");
+    // hybrid saved under v1, asked under v2
+    let hybrid_a_v1 = hash20("hybrid-a-v1");
+    let hybrid_a_v2_full = hash32("hybrid-a-v2");
+    let hybrid_a_v2 = InfoHash::from_slice(&hybrid_a_v2_full[..20]).expect("20 bytes");
+    // hybrid saved under v2, asked under v1
+    let hybrid_b_v1 = hash20("hybrid-b-v1");
+    let hybrid_b_v2_full = hash32("hybrid-b-v2");
+    let hybrid_b_v2 = InfoHash::from_slice(&hybrid_b_v2_full[..20]).expect("20 bytes");
+    // unknown hash (absent from both columns)
+    let unknown = hash20("unknown");
+
+    for (pk, v1, v2, version, name) in [
+        (v1_only, Some(v1_only), None, 1_i16, "v1 only"),
+        (
+            v2_only,
+            None,
+            Some(v2_only_full.as_slice()),
+            2_i16,
+            "v2 only",
+        ),
+        (
+            hybrid_a_v1,
+            Some(hybrid_a_v1),
+            Some(hybrid_a_v2_full.as_slice()),
+            3_i16,
+            "hybrid a",
+        ),
+        (
+            hybrid_b_v2,
+            Some(hybrid_b_v1),
+            Some(hybrid_b_v2_full.as_slice()),
+            3_i16,
+            "hybrid b",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, meta_version, \
+               name, size, private, files_status, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, 1, false, 'single', now(), now())",
+        )
+        .bind(pk.as_bytes().as_slice())
+        .bind(v1.map(|h| h.as_bytes().to_vec()))
+        .bind(v2)
+        .bind(version)
+        .bind(name)
+        .execute(&database.pool)
+        .await
+        .expect("insert torrent");
+    }
+
+    let lookup = PgDhtTorrentTriageLookup::new(database.crawler_pool.clone());
+    // Include duplicates and hashes hitting each branch (as well as unknown).
+    let asked = vec![
+        v1_only,
+        v1_only,
+        v2_only,
+        hybrid_a_v2,
+        hybrid_a_v2,
+        hybrid_b_v1,
+        hybrid_b_v1,
+        unknown,
+        unknown,
+    ];
+    let found = lookup
+        .saved_under_other_hash(&asked)
+        .await
+        .expect("an answer");
+    assert_eq!(found, [v1_only, v2_only, hybrid_a_v2, hybrid_b_v1].into());
+
     database.drop().await;
 }
 

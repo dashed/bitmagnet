@@ -35,13 +35,15 @@ AND torrents_torrent_sources.source = $1 \
 WHERE torrents.info_hash = ANY($2::bytea[])";
 
 /// The row of a torrent has its hash of version 1 and the whole one of version 2, of which the DHT uses
-/// the first 20 bytes. So this looks for the first one that is not smaller, and compares these. With the
-/// limits PostgreSQL reads one entry of an index for each hash. Without them it may decide to read the
-/// whole table. The Go crawler asks the same.
+/// the first 20 bytes. The version 1 branch probes `torrents_info_hash_v1_idx` once for the whole batch
+/// with `= ANY($1::bytea[])` instead of a correlated `SubPlan` per hash; the version 2 branch looks for
+/// the first `info_hash_v2 >= asked.hash` with `LIMIT 1` so PostgreSQL reads one index entry per hash
+/// rather than the whole table. `UNION` combines and deduplicates both branches.
 const OTHER_HASH_SQL: &str = "\
+SELECT info_hash_v1 AS hash FROM torrents WHERE info_hash_v1 = ANY($1::bytea[]) \
+UNION \
 SELECT asked.hash FROM unnest($1::bytea[]) AS asked(hash) \
-WHERE (SELECT true FROM torrents WHERE info_hash_v1 = asked.hash LIMIT 1) \
-OR substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash \
+WHERE substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash \
 ORDER BY info_hash_v2 LIMIT 1) FROM 1 FOR 20) = asked.hash";
 
 #[derive(Debug, sqlx::FromRow)]
@@ -248,6 +250,20 @@ mod tests {
     }
 
     #[test]
+    fn other_hash_sql_uses_batched_any_for_v1_and_limited_range_probe_for_v2() {
+        let branches: Vec<_> = OTHER_HASH_SQL.split(" UNION ").collect();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(
+            branches[0],
+            "SELECT info_hash_v1 AS hash FROM torrents WHERE info_hash_v1 = ANY($1::bytea[])"
+        );
+        assert_eq!(
+            branches[1],
+            "SELECT asked.hash FROM unnest($1::bytea[]) AS asked(hash) WHERE substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash ORDER BY info_hash_v2 LIMIT 1) FROM 1 FOR 20) = asked.hash"
+        );
+    }
+
+    #[test]
     fn bindings_preserve_every_input_occurrence_in_order() {
         let first = id(1);
         let second = id(2);
@@ -344,6 +360,12 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+        assert!(
+            DhtTorrentTriageLookup::saved_under_other_hash(&adapter, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
