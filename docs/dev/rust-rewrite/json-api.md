@@ -389,7 +389,12 @@ only then has an answer. So:
 - The same request can be sent again after any of them, and does nothing twice. That needs something from
   three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
-  client makes an ID, `requestId`, which becomes the ID of the job.
+  client makes an ID, `requestId`, which becomes the ID of the job and is recorded with its original
+  `updated_before` cutoff in `public.reprocess_batch_requests` in the same transaction. Neither
+  `queue_delete_overdue_jobs()` nor `POST /api/queue/purge` deletes receipts from
+  `reprocess_batch_requests`, and the `api_changes` role has only `SELECT` and `INSERT` on that table,
+  so replaying the same `requestId` after cleanup or purge still returns `queued: false` without
+  enqueuing another job with a later cutoff.
 - A change waits for its locks in the order that all our transactions have, and one that doesn't is not
   compiled (`bitmagnet_db::Write`). First come its torrents, in the order of their hashes, and whoever writes
   tags or deletes has them alone. So no two of our transactions wait for each other in a circle.

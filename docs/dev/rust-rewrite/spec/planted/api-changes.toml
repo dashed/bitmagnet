@@ -139,7 +139,17 @@ edits = [
   { old = "VALUES ($1, $2, $3, 'pending', $4::jsonb", new = "VALUES ($1 || gen_random_uuid(), $2, $3, 'pending', $4::jsonb" },
 ]
 caught_by = [
-  { program = "pg", test = "a_repeated_request_queues_one_batch", message = "left: [true, true] right: [false, true]" },
+  { program = "pg", test = "a_repeated_batch_request_stays_deduplicated_after_cleanup_and_purge", message = "fresh receipt and job: RowNotFound" },
+]
+
+[[bugs]]
+name = "a repeated bulk reprocess ignores its durable receipt after cleanup"
+file = "crates/bitmagnet-service/src/changes/reprocess.rs"
+edits = [
+  { old = "let added = if receipt.is_some() {", new = "let added = if receipt.is_some() || true {" },
+]
+caught_by = [
+  { program = "pg", test = "a_repeated_batch_request_stays_deduplicated_after_cleanup_and_purge", message = "replay after queue_delete_overdue_jobs must stay deduplicated" },
 ]
 
 [[bugs]]

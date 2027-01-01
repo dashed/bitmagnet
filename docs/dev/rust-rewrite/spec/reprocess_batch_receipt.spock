@@ -1,0 +1,283 @@
+// Durable request receipts for bulk reprocess (`POST /api/queue/reprocess`).
+//
+// `ReprocessMany` writes a row to `public.reprocess_batch_requests (request_id, updated_before)`
+// in the same transaction as `insert_job_once(&self.id, &job)`. Neither overdue job cleanup
+// (`queue_delete_overdue_jobs()`) nor operator `POST /api/queue/purge` deletes receipts, so
+// replaying the same `request_id` never enqueues a second batch job with a later `updated_before`
+// cutoff.
+//
+// Code: `bitmagnet-service/src/changes/reprocess.rs`, `migrations/00048_reprocess_batch_requests.sql`,
+// `testdata/roles/api_changes.sql`.
+
+type RequestId;
+
+// Discrete clock ticks representing time passing and new torrents arriving after earlier cutoffs.
+const TICKS: Nat;
+const USE_DURABLE_RECEIPT: Bool;
+const CLEANUP_DELETES_RECEIPT: Bool;
+const PURGE_DELETES_RECEIPT: Bool;
+const RECOMPUTE_CUTOFF_ON_REPLAY: Bool;
+const REFUSE_ALL: Bool;
+
+type JobState =
+    | Absent
+    | Pending { cutoff: Int }
+    | Processed { cutoff: Int }
+
+struct State {
+    now: 0..=TICKS,
+    // `-1` means no receipt recorded; otherwise the committed `updated_before` cutoff.
+    receipts: Map<RequestId, Int>,
+    jobs: Map<RequestId, JobState>,
+    // Ghost state: cutoff of the first accepted job for each requestId (`-1` if none).
+    first_cutoff: Map<RequestId, Int>,
+    // Ghost state: how many times a job was inserted into `queue_jobs` for each requestId.
+    enqueued_count: Map<RequestId, Nat>,
+    // Ghost state: set if a replay inserted a job with a later cutoff than the original request.
+    captured_newer_torrents: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            receipts: {r -> -1 for r: RequestId},
+            jobs: {r -> Absent for r: RequestId},
+            first_cutoff: {r -> -1 for r: RequestId},
+            enqueued_count: {r -> 0 for r: RequestId},
+            captured_newer_torrents: false,
+        }
+    }
+
+    action tick(self) -> State {
+        require self.now < TICKS;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // A client submits (or replays) `POST /api/queue/reprocess` with `requestId = r` at `self.now`.
+    // Covers fresh requests, immediate replays, replays after lost commit replies, replays after
+    // settlement, replays after overdue cleanup, and replays after operator purge.
+    action request(self, r: RequestId) -> State {
+        require self.enqueued_count[r] < 2;
+        if REFUSE_ALL {
+            self
+        } else if USE_DURABLE_RECEIPT && self.receipts[r] != -1 {
+            if RECOMPUTE_CUTOFF_ON_REPLAY {
+                let captured = self.captured_newer_torrents
+                    || (self.first_cutoff[r] != -1 && self.now > self.first_cutoff[r]);
+                Self {
+                    ..self,
+                    receipts: self.receipts.update(r, self.now),
+                    jobs: self.jobs.update(r, Pending { cutoff: self.now }),
+                    enqueued_count: self.enqueued_count.update(r, self.enqueued_count[r] + 1),
+                    captured_newer_torrents: captured,
+                }
+            } else {
+                // Durable receipt already exists: do not touch `queue_jobs`, return `queued: false`.
+                self
+            }
+        } else {
+            // No durable receipt yet (fresh request, pre-migration existing job, or receipt disabled).
+            let next_receipts = if USE_DURABLE_RECEIPT {
+                self.receipts.update(r, self.now)
+            } else {
+                self.receipts
+            };
+            match self.jobs[r] {
+                Absent => {
+                    let first = if self.first_cutoff[r] == -1 {
+                        self.now
+                    } else {
+                        self.first_cutoff[r]
+                    };
+                    let captured = self.captured_newer_torrents
+                        || (self.first_cutoff[r] != -1 && self.now > self.first_cutoff[r]);
+                    Self {
+                        ..self,
+                        receipts: next_receipts,
+                        jobs: self.jobs.update(r, Pending { cutoff: self.now }),
+                        first_cutoff: self.first_cutoff.update(r, first),
+                        enqueued_count: self.enqueued_count.update(r, self.enqueued_count[r] + 1),
+                        captured_newer_torrents: captured,
+                    }
+                },
+                _ => Self {
+                    // `insert_job_once` ON CONFLICT (id) DO NOTHING protects pre-migration rows.
+                    ..self,
+                    receipts: next_receipts,
+                },
+            }
+        }
+    }
+
+    // Worker settles a pending batch job into `processed`.
+    action settle(self, r: RequestId) -> State {
+        require let Pending { cutoff } = self.jobs[r];
+        Self {
+            ..self,
+            jobs: self.jobs.update(r, Processed { cutoff }),
+        }
+    }
+
+    // `queue_delete_overdue_jobs()` removes a settled batch job after its archival duration.
+    action cleanup_overdue(self, r: RequestId) -> State {
+        require let Processed { cutoff } = self.jobs[r];
+        Self {
+            ..self,
+            jobs: self.jobs.update(r, Absent),
+            receipts: if CLEANUP_DELETES_RECEIPT {
+                self.receipts.update(r, -1)
+            } else {
+                self.receipts
+            },
+        }
+    }
+
+    // Operator `POST /api/queue/purge` removes any pending or processed batch job.
+    action purge(self, r: RequestId) -> State {
+        require self.jobs[r] != Absent;
+        Self {
+            ..self,
+            jobs: self.jobs.update(r, Absent),
+            receipts: if PURGE_DELETES_RECEIPT {
+                self.receipts.update(r, -1)
+            } else {
+                self.receipts
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            any r: RequestId {
+                self.request(r),
+                self.settle(r),
+                self.cleanup_overdue(r),
+                self.purge(r),
+            },
+        }
+    }
+
+    // ---- Safety rules
+
+    // Replaying the same `requestId` never enqueues a second batch job.
+    fn at_most_one_job_per_request_id(self) -> Bool {
+        all r: RequestId {
+            self.enqueued_count[r] <= 1
+        }
+    }
+
+    // A replay never recomputes `updated_before` to capture newer torrents.
+    fn cutoff_never_advances_on_replay(self) -> Bool {
+        !self.captured_newer_torrents
+    }
+
+    // Once recorded, a receipt preserves the original `updated_before` cutoff.
+    fn receipt_preserves_original_cutoff(self) -> Bool {
+        all r: RequestId {
+            self.receipts[r] != -1 && self.first_cutoff[r] != -1
+                ==> self.receipts[r] == self.first_cutoff[r]
+        }
+    }
+
+    // Receipts are write-once and never deleted or mutated by cleanup, purge, or replay.
+    fn durable_receipt_never_vanishes(self, next: State) -> Bool {
+        all r: RequestId {
+            self.receipts[r] != -1 ==> next.receipts[r] == self.receipts[r]
+        }
+    }
+
+    // ---- Progress rule (rules out trivial refuse-all implementations)
+
+    fn fresh_request_eventually_enqueues() -> Temporal {
+        all r: RequestId {
+            leads_to(
+                fn(s: State) {
+                    s.enqueued_count[r] == 0
+                },
+                fn(s: State) {
+                    s.enqueued_count[r] == 1
+                },
+            )
+        }
+    }
+}
+
+model receipt_survives_cleanup_and_purge {
+    type RequestId = {r1, r2};
+    symmetry = [RequestId];
+    const TICKS = 3;
+    const USE_DURABLE_RECEIPT = true;
+    const CLEANUP_DELETES_RECEIPT = false;
+    const PURGE_DELETES_RECEIPT = false;
+    const RECOMPUTE_CUTOFF_ON_REPLAY = false;
+    const REFUSE_ALL = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::at_most_one_job_per_request_id,
+        State::cutoff_never_advances_on_replay,
+        State::receipt_preserves_original_cutoff,
+    ];
+    step_properties = [
+        State::durable_receipt_never_vanishes,
+    ];
+    deadlock = false;
+}
+
+model fresh_requests_make_progress {
+    ..receipt_survives_cleanup_and_purge;
+    symmetry = [];
+    invariants = [];
+    step_properties = [];
+    properties = [State::fresh_request_eventually_enqueues];
+    fairness = [
+        all r: RequestId {
+            weakly_fair(fn(s: State) { s.request(r) })
+        },
+    ];
+}
+
+// Baseline before #782: deduplication relied solely on `queue_jobs.id`.
+model before_receipt_only_in_queue_jobs {
+    ..receipt_survives_cleanup_and_purge;
+    const USE_DURABLE_RECEIPT = false;
+    expect = invariant(State::at_most_one_job_per_request_id);
+}
+
+// Baseline before #782 also allows a later cutoff to capture newer torrents on replay.
+model before_replay_captures_newer_torrents {
+    ..receipt_survives_cleanup_and_purge;
+    const USE_DURABLE_RECEIPT = false;
+    invariants = [State::cutoff_never_advances_on_replay];
+    step_properties = [];
+    expect = invariant(State::cutoff_never_advances_on_replay);
+}
+
+model bug_cleanup_deletes_receipt {
+    ..receipt_survives_cleanup_and_purge;
+    const CLEANUP_DELETES_RECEIPT = true;
+    expect = step_property(State::durable_receipt_never_vanishes);
+}
+
+model bug_purge_deletes_receipt {
+    ..receipt_survives_cleanup_and_purge;
+    const PURGE_DELETES_RECEIPT = true;
+    expect = step_property(State::durable_receipt_never_vanishes);
+}
+
+model bug_recomputes_cutoff_on_replay {
+    ..receipt_survives_cleanup_and_purge;
+    const RECOMPUTE_CUTOFF_ON_REPLAY = true;
+    expect = invariant(State::at_most_one_job_per_request_id);
+}
+
+model bug_refuses_everything {
+    ..fresh_requests_make_progress;
+    const REFUSE_ALL = true;
+    expect = property(State::fresh_request_eventually_enqueues);
+}

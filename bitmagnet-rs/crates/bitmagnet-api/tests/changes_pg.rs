@@ -168,7 +168,7 @@ async fn with_a_database_set_up(
         let world = World::open(role, admin).await?;
         world
             .sql(
-                "TRUNCATE queue_jobs, torrents CASCADE; \
+                "TRUNCATE queue_jobs, reprocess_batch_requests, torrents CASCADE; \
                  INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
                  SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
                  FROM generate_series(1, 3) AS n",
@@ -466,7 +466,9 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             .flat_map(|request| outcomes.map(|lost| (request, lost)))
         {
             let id = request["requestId"].as_str().expect("a batch ID");
-            direct.sql("TRUNCATE queue_jobs").await;
+            direct
+                .sql("TRUNCATE queue_jobs, reprocess_batch_requests")
+                .await;
             let (status, answer) = if let Some(fate) = lost {
                 // Both breaks look the same to the API. Only the observer knows which committed.
                 tokio::time::timeout(2 * TIME_LIMIT, async {
@@ -514,21 +516,245 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
 
             let committed = lost == Some(Fate::ReplyLost);
             let before = direct.rows(BATCH_ROWS).await;
+            let before_receipts = direct
+                .rows("SELECT request_id || ' ' || updated_before::text FROM reprocess_batch_requests ORDER BY request_id")
+                .await;
             assert_eq!(before.len(), usize::from(committed));
+            assert_eq!(before_receipts.len(), usize::from(committed));
             let retry = direct.done(path, request).await;
             assert_eq!(retry, json!({ "queued": !committed }));
             assert_eq!(
                 direct.rows(pending).await,
                 [format!("{id} process_torrent_batch pending")]
             );
+            let receipts = direct
+                .rows("SELECT request_id || ' ' || updated_before::text FROM reprocess_batch_requests ORDER BY request_id")
+                .await;
+            assert_eq!(receipts.len(), 1);
+            let matches_cutoff: bool = sqlx::query_scalar(
+                "SELECT r.updated_before = (j.payload->>'UpdatedBefore')::timestamptz \
+                 FROM reprocess_batch_requests AS r \
+                 JOIN queue_jobs AS j ON j.id = r.request_id \
+                 WHERE r.request_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&direct.admin)
+            .await?;
+            assert!(matches_cutoff, "receipt updated_before must match batch payload");
             if committed {
                 assert!(
                     direct.rows(BATCH_ROWS).await == before,
                     "retry changed the committed batch"
                 );
+                assert_eq!(receipts, before_receipts, "retry changed the durable receipt");
             }
         }
         Ok(())
+    })
+    .await
+}
+
+/// A bulk reprocess request's durable receipt survives overdue job cleanup (`queue_delete_overdue_jobs`)
+/// and operator purge (`POST /api/queue/purge`), preserving its original `updated_before` cutoff so
+/// replaying the same `requestId` never enqueues a second batch job or captures newer torrents.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_repeated_batch_request_stays_deduplicated_after_cleanup_and_purge() -> Result<()> {
+    with_a_database("api_reprocess_durable_receipt", async |world| {
+        let reprocess_path = "/api/queue/reprocess";
+        let purge_path = "/api/queue/purge";
+        let id = |number: u32| format!("00000000-0000-4000-8000-{number:012}");
+        let req = |number: u32| {
+            json!({
+                "requestId": id(number),
+                "torrents": "all",
+                "search": "local",
+                "rematch": true,
+            })
+        };
+
+        // 0. Minimal rights check on `api_changes` role: SELECT + INSERT only (NO UPDATE, NO DELETE).
+        let (can_select, can_insert, can_update, can_delete): (bool, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT \
+                   has_table_privilege(current_database() || '_runtime', 'public.reprocess_batch_requests', 'SELECT'), \
+                   has_table_privilege(current_database() || '_runtime', 'public.reprocess_batch_requests', 'INSERT'), \
+                   has_table_privilege(current_database() || '_runtime', 'public.reprocess_batch_requests', 'UPDATE'), \
+                   has_table_privilege(current_database() || '_runtime', 'public.reprocess_batch_requests', 'DELETE')",
+            )
+            .fetch_one(&world.admin)
+            .await
+            .expect("check runtime table privileges");
+        assert!(can_select, "api_changes role needs SELECT on reprocess_batch_requests");
+        assert!(can_insert, "api_changes role needs INSERT on reprocess_batch_requests");
+        assert!(!can_update, "api_changes role must NOT have UPDATE on reprocess_batch_requests");
+        assert!(!can_delete, "api_changes role must NOT have DELETE on reprocess_batch_requests");
+
+        // Ensure original torrents 1..=3 have updated_at strictly in the past before request 1.
+        world
+            .sql("UPDATE torrents SET created_at = now() - interval '1 hour', updated_at = now() - interval '1 hour'")
+            .await;
+
+        // 1. Fresh requestId: inserts 1 durable receipt + 1 queue_jobs row with matching updated_before.
+        let r1 = req(1);
+        assert_eq!(world.done(reprocess_path, &r1).await, json!({ "queued": true }));
+        let (cutoff_1, job_cutoff_1): (String, String) = sqlx::query_as(
+            "SELECT r.updated_before::text, (j.payload->>'UpdatedBefore')::timestamptz::text \
+             FROM reprocess_batch_requests AS r \
+             JOIN queue_jobs AS j ON j.id = r.request_id \
+             WHERE r.request_id = $1",
+        )
+        .bind(id(1))
+        .fetch_one(&world.admin)
+        .await
+        .expect("fresh receipt and job");
+        assert_eq!(cutoff_1, job_cutoff_1);
+        assert_eq!(world.rows(BATCH_ROWS).await.len(), 1);
+
+        // 2. Immediate replay with same requestId: 0 new jobs, preserves original updated_before.
+        let before_immediate_replay = world.rows(BATCH_ROWS).await;
+        assert_eq!(world.done(reprocess_path, &r1).await, json!({ "queued": false }));
+        assert_eq!(world.rows(BATCH_ROWS).await, before_immediate_replay);
+        let receipt_cutoff_1: String = sqlx::query_scalar(
+            "SELECT updated_before::text FROM reprocess_batch_requests WHERE request_id = $1",
+        )
+        .bind(id(1))
+        .fetch_one(&world.admin)
+        .await
+        .expect("receipt persists");
+        assert_eq!(receipt_cutoff_1, cutoff_1);
+
+        // 3. Settle batch job, run overdue cleanup (`queue_delete_overdue_jobs`), insert a NEW
+        //    torrent strictly after cutoff_1, then replay requestId 1.
+        let store = QueueStore::new(world.admin.clone());
+        let outcome = batch_worker::run_batch(&store, chrono::Utc::now)
+            .await
+            .expect("settle batch 1");
+        assert!(matches!(outcome, AdmittedConsumeOutcome::Enqueued { .. }));
+        world
+            .sql("UPDATE queue_jobs SET ran_at = now() - interval '8 days' WHERE queue = 'process_torrent_batch'")
+            .await;
+        let (deleted_overdue, _more, _oldest): (i64, bool, f64) =
+            sqlx::query_as("SELECT deleted, more, oldest_overdue_seconds FROM public.queue_delete_overdue_jobs()")
+                .fetch_one(&world.admin)
+                .await
+                .expect("run overdue cleanup");
+        assert_eq!(deleted_overdue, 1, "overdue cleanup should remove settled batch job");
+        let batch_count_after_cleanup: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM queue_jobs WHERE queue = 'process_torrent_batch'",
+        )
+        .fetch_one(&world.admin)
+        .await
+        .expect("count batch jobs");
+        assert_eq!(batch_count_after_cleanup, 0);
+
+        // Insert a new torrent strictly AFTER cutoff_1.
+        world
+            .sql(
+                "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                 VALUES (decode(lpad('4', 40, '0'), 'hex'), 'torrent 4', 1, false, \
+                         now() + interval '1 second', now() + interval '1 second')",
+            )
+            .await;
+        let jobs_before_cleanup_replay = world.rows(BATCH_ROWS).await;
+
+        // Replay requestId 1 AFTER overdue cleanup: MUST NOT enqueue a second job or capture torrent 4!
+        assert_eq!(
+            world.done(reprocess_path, &r1).await,
+            json!({ "queued": false }),
+            "replay after queue_delete_overdue_jobs must stay deduplicated"
+        );
+        assert_eq!(
+            world.rows(BATCH_ROWS).await,
+            jobs_before_cleanup_replay,
+            "replay after cleanup must insert 0 new jobs"
+        );
+        let receipt_after_cleanup: String = sqlx::query_scalar(
+            "SELECT updated_before::text FROM reprocess_batch_requests WHERE request_id = $1",
+        )
+        .bind(id(1))
+        .fetch_one(&world.admin)
+        .await
+        .expect("receipt survives overdue cleanup");
+        assert_eq!(receipt_after_cleanup, cutoff_1);
+
+        // 4. Replay AFTER operator purge (`POST /api/queue/purge`).
+        let r2 = req(2);
+        assert_eq!(world.done(reprocess_path, &r2).await, json!({ "queued": true }));
+        let cutoff_2: String = sqlx::query_scalar(
+            "SELECT updated_before::text FROM reprocess_batch_requests WHERE request_id = $1",
+        )
+        .bind(id(2))
+        .fetch_one(&world.admin)
+        .await
+        .expect("receipt 2 recorded");
+        let purged = world
+            .done(
+                purge_path,
+                &json!({ "queues": ["process_torrent_batch"], "statuses": null }),
+            )
+            .await;
+        assert_eq!(purged, json!({ "deleted": 1, "left": 0, "done": true }));
+        let jobs_before_purge_replay = world.rows(BATCH_ROWS).await;
+
+        // Replay requestId 2 AFTER operator purge: MUST NOT enqueue a second job!
+        assert_eq!(
+            world.done(reprocess_path, &r2).await,
+            json!({ "queued": false }),
+            "replay after operator purge must stay deduplicated"
+        );
+        assert_eq!(
+            world.rows(BATCH_ROWS).await,
+            jobs_before_purge_replay,
+            "replay after operator purge must insert 0 new jobs"
+        );
+        let receipt_after_purge: String = sqlx::query_scalar(
+            "SELECT updated_before::text FROM reprocess_batch_requests WHERE request_id = $1",
+        )
+        .bind(id(2))
+        .fetch_one(&world.admin)
+        .await
+        .expect("receipt survives operator purge");
+        assert_eq!(receipt_after_purge, cutoff_2);
+
+        // 5. Different fresh requestId after cleanup & purge: enqueues normally with new cutoff!
+        let r3 = req(3);
+        assert_eq!(world.done(reprocess_path, &r3).await, json!({ "queued": true }));
+        let (cutoff_3, job_cutoff_3): (String, String) = sqlx::query_as(
+            "SELECT r.updated_before::text, (j.payload->>'UpdatedBefore')::timestamptz::text \
+             FROM reprocess_batch_requests AS r \
+             JOIN queue_jobs AS j ON j.id = r.request_id \
+             WHERE r.request_id = $1",
+        )
+        .bind(id(3))
+        .fetch_one(&world.admin)
+        .await
+        .expect("fresh request 3 after cleanup and purge");
+        assert_eq!(cutoff_3, job_cutoff_3);
+
+        // 6. Pre-migration compatibility: an existing queue_jobs row with no receipt yet
+        //    conflicts safely via insert_job_once without duplicating and backfills its receipt.
+        sqlx::query(
+            "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, run_after, archival_duration, created_at) \
+             VALUES ($1, 'pre-migration-fp', 'process_torrent_batch', 'pending', '{}'::jsonb, now(), '7 days', now())",
+        )
+        .bind(id(4))
+        .execute(&world.admin)
+        .await
+        .expect("seed pre-migration batch job");
+        let r4 = req(4);
+        assert_eq!(
+            world.done(reprocess_path, &r4).await,
+            json!({ "queued": false }),
+            "pre-migration batch job in queue_jobs must not be duplicated"
+        );
+        let pre_migration_jobs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE id = $1")
+                .bind(id(4))
+                .fetch_one(&world.admin)
+                .await
+                .expect("count pre-migration job");
+        assert_eq!(pre_migration_jobs, 1);
     })
     .await
 }
