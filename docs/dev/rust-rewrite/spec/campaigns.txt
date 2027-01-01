@@ -1978,6 +1978,7 @@ test save_pg::cases::three_commits_without_a_reply_are_unknown  ok
 test save_pg::cases::three_unheard_attempts_leave_both_effects_or_neither  ok
 test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok
 test save_pg::two_names::drive  ok
+test save_pg::two_names::saved_under_other_hash_handles_nulls_duplicates_and_all_versions  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok

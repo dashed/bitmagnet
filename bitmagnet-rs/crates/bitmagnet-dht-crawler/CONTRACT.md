@@ -1160,9 +1160,10 @@ cardinality, without changing membership semantics.
 
 A second static query answers `saved_under_other_hash`. A row has the hash of
 version 1 and the whole one of version 2, of which the DHT uses the first 20 bytes.
-For each hash it reads one entry of the index on `info_hash_v1`, and if that is
-another hash, one of the index on `info_hash_v2`: the first that is not smaller. A
-test on PostgreSQL counts these reads.
+It unions a batched `info_hash_v1 = ANY($1::bytea[])` scan of the index on
+`info_hash_v1` with a per-hash `ORDER BY info_hash_v2 LIMIT 1` lookup on
+`info_hash_v2` for the first hash that is not smaller. A test on PostgreSQL counts
+these index reads and checks that the table is not sequentially scanned.
 
 SQLx rows are converted into `DhtTorrentTriageRow` with checked domain
 boundaries. File status text must name a current `FilesStatus`, hashes must be

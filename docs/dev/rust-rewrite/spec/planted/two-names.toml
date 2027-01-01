@@ -37,7 +37,7 @@ caught_by = [
 name = "only the hash of version 1 is looked up"
 file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
 edits = [
-  { old = "OR substring((SELECT info_hash_v2", new = "OR false AND substring((SELECT info_hash_v2" },
+  { old = "WHERE substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash \\", new = "WHERE false AND substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash \\" },
 ]
 caught_by = [
   { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "assertion `left == right` failed left: {" },
@@ -47,7 +47,7 @@ caught_by = [
 name = "the next hash is taken for this one"
 file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
 edits = [
-  { old = "FROM 1 FOR 20) = asked.hash\";", new = "FROM 1 FOR 20) >= asked.hash\";" },
+  { old = "ORDER BY info_hash_v2 LIMIT 1) FROM 1 FOR 20) = asked.hash\";", new = "ORDER BY info_hash_v2 LIMIT 1) FROM 1 FOR 20) >= asked.hash\";" },
 ]
 caught_by = [
   { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "assertion `left == right` failed left: {" },
@@ -57,7 +57,7 @@ caught_by = [
 name = "the triage reads the whole table"
 file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
 edits = [
-  { old = "WHERE info_hash_v1 = asked.hash LIMIT 1)", new = "WHERE info_hash_v1 || info_hash = asked.hash || info_hash LIMIT 1)" },
+  { old = "WHERE info_hash_v1 = ANY($1::bytea[]) \\", new = "WHERE info_hash_v1 || ''::bytea = ANY($1::bytea[]) AND octet_length(info_hash) >= 0 \\" },
 ]
 caught_by = [
   { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "it has read the whole table" },
