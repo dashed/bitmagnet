@@ -75,12 +75,48 @@ const REASONS: Record<Schemas["ErrorCode"], Failure["reason"]> = {
   unavailable: "refused",
 };
 
+const MAX_UINT32 = 0xffff_ffff;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonNegativeInt(value: unknown, max = Number.MAX_SAFE_INTEGER): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
+function assertAck(condition: boolean, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(message);
+  }
+}
+
 function failure(status: number, body: unknown): Failure | null {
-  if (status < 400 && body !== undefined) {
+  if (status >= 200 && status < 300) {
+    if (!isRecord(body) || "error" in body) {
+      return {
+        message: "The server gave an answer that this page doesn't understand.",
+        reason: "unclear",
+        temporary: false,
+      };
+    }
+
     return null;
   }
 
-  const { error } = (body ?? {}) as Partial<Schemas["ErrorAnswer"]>;
+  if (status < 400) {
+    return {
+      message: `The server answered with the status ${status}.`,
+      reason: "unclear",
+      temporary: false,
+    };
+  }
+
+  const rawError = isRecord(body) ? body["error"] : undefined;
+  const error =
+    isRecord(rawError) && typeof rawError["code"] === "string"
+      ? (rawError as Partial<Schemas["Error"]> & { code: string })
+      : undefined;
 
   if (!error) {
     return status === 404 || status === 405
@@ -98,10 +134,13 @@ function failure(status: number, body: unknown): Failure | null {
   return reason === "other_server"
     ? OTHER_SERVER
     : {
-        field: error.field ?? undefined,
-        message: error.message,
+        field: typeof error.field === "string" ? error.field : undefined,
+        message:
+          typeof error.message === "string"
+            ? error.message
+            : `The server answered with the status ${status}.`,
         reason,
-        temporary: error.temporary,
+        temporary: Boolean(error.temporary),
       };
 }
 
@@ -336,7 +375,52 @@ function newId(): string {
   return digits.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
 }
 
-const allDone = () => 0;
+/** Validates a single-step mutation acknowledgement carrying a non-negative integer count. */
+function expectCountAck<Answer extends Record<Key, number>, Key extends keyof Answer & string>(
+  key: Key,
+  max = MAX_UINT32,
+): (answer: Answer) => number {
+  return (answer: unknown) => {
+    assertAck(isRecord(answer) && isNonNegativeInt(answer[key], max), `Expected integer ${key}.`);
+
+    return 0;
+  };
+}
+
+/** Validates a single-step mutation acknowledgement carrying a boolean flag. */
+function expectBooleanAck<Answer extends Record<Key, boolean>, Key extends keyof Answer & string>(
+  key: Key,
+): (answer: Answer) => number {
+  return (answer: unknown) => {
+    assertAck(isRecord(answer) && typeof answer[key] === "boolean", `Expected boolean ${key}.`);
+
+    return 0;
+  };
+}
+
+/**
+ * Validates a batched purge acknowledgement and returns the positive remaining count, or 0 when done.
+ * Jobs that a worker holds can still remain at the end (`done: true` with `left >= 0`).
+ */
+function readPurgeAck(answer: Schemas["PurgeQueueAnswer"]): number {
+  const raw: unknown = answer;
+  assertAck(
+    isRecord(raw) &&
+      typeof raw["done"] === "boolean" &&
+      isNonNegativeInt(raw["deleted"]) &&
+      isNonNegativeInt(raw["left"]),
+    "Expected purge acknowledgement.",
+  );
+
+  if (raw["done"]) {
+    return 0;
+  }
+
+  const left = raw["left"];
+  assertAck(left > 0, "Expected positive remaining count while purge is not done.");
+
+  return left;
+}
 
 /** What the server has so far. */
 type Ready =
@@ -362,7 +446,7 @@ export const json: Backend<Ready> = {
     changeTags: post(
       "/api/torrents/tags",
       (request) => ({ change: tagChange(request), infoHashes: request.infoHashes }),
-      allDone,
+      expectCountAck("changed"),
     ),
     countJobs: post(
       "/api/queue/jobs",
@@ -383,7 +467,7 @@ export const json: Backend<Ready> = {
           infoHash,
         })),
       }),
-      allDone,
+      expectCountAck("deleted"),
     ),
     health: get("/api/health", ({ checks, status, workers }) => ({
       checks: checks.map(({ checkedAt, error, key, status }) => ({
@@ -427,8 +511,7 @@ export const json: Backend<Ready> = {
         queues: unlessEmpty(queues) ?? null,
         statuses: unlessEmpty(statuses) ?? null,
       }),
-      // Those that a worker has can be left at the end, too.
-      ({ done, left }) => (done ? 0 : left),
+      readPurgeAck,
     ),
     queueMetrics: post(
       "/api/queue/metrics",
@@ -455,12 +538,12 @@ export const json: Backend<Ready> = {
         search: lookup,
         torrents: whichTorrents(torrents),
       }),
-      allDone,
+      expectBooleanAck("queued"),
     ),
     reprocessTorrents: post(
       "/api/torrents/reprocess",
       ({ infoHashes, lookup, rematch }) => ({ infoHashes, rematch, search: lookup }),
-      allDone,
+      expectCountAck("queued"),
     ),
     searchFiles: post(
       "/api/files/search",

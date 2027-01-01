@@ -242,6 +242,273 @@ describe("a change over the JSON API", () => {
     expect(ids).toEqual([expect.stringMatching(pattern), expect.stringMatching(pattern)]);
     expect(ids[0]).not.toBe(ids[1]);
   });
+
+  const INFO_HASHES = ["01".repeat(20)];
+  const TAG_PUT = { change: "put" as const, infoHashes: INFO_HASHES, tags: ["good"] };
+  const TAG_SET = { change: "set" as const, infoHashes: INFO_HASHES, tags: ["good"] };
+  const TAG_DELETE = { change: "delete" as const, infoHashes: INFO_HASHES, tags: ["good"] };
+  const REPROCESS_SELECTED = { infoHashes: INFO_HASHES, lookup: "none" as const, rematch: false };
+  const REPROCESS_BULK = { lookup: "local" as const, rematch: false, torrents: "all" as const };
+  const PURGE = { queues: ["process_torrent"], statuses: [] as [] };
+
+  type ValidCase = [
+    label: string,
+    call: (client: ReturnType<typeof createClient>) => Promise<string>,
+    body: unknown,
+  ];
+
+  it.each<ValidCase>([
+    [
+      "deleteTorrents with non-zero count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      { deleted: 1 },
+    ],
+    [
+      "deleteTorrents with legitimate zero count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      { deleted: 0 },
+    ],
+    [
+      "changeTags (put) with non-zero count",
+      (c) => c.change("changeTags", TAG_PUT),
+      { changed: 1 },
+    ],
+    [
+      "changeTags (put) with legitimate zero count",
+      (c) => c.change("changeTags", TAG_PUT),
+      { changed: 0 },
+    ],
+    [
+      "changeTags (set) with legitimate zero count",
+      (c) => c.change("changeTags", TAG_SET),
+      { changed: 0 },
+    ],
+    [
+      "changeTags (delete) with legitimate zero count",
+      (c) => c.change("changeTags", TAG_DELETE),
+      { changed: 0 },
+    ],
+    [
+      "reprocessTorrents with non-zero count",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      { queued: 2 },
+    ],
+    [
+      "reprocessTorrents with legitimate zero count",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      { queued: 0 },
+    ],
+    [
+      "reprocessMany with queued: true",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      { queued: true },
+    ],
+    [
+      "reprocessMany duplicate request with queued: false",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      { queued: false },
+    ],
+    [
+      "purgeJobs with legitimate zero counts",
+      (c) => c.change("purgeJobs", PURGE),
+      { deleted: 0, done: true, left: 0 },
+    ],
+  ])("accepts valid JSON mutation acknowledgement: %s", async (_, run, body) => {
+    const { client, send } = clientOf(RUST, [200, body]);
+
+    expect(await run(client)).toBe("done");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  type MalformedCase = [
+    label: string,
+    call: (client: ReturnType<typeof createClient>) => Promise<string>,
+    status: number,
+    body: unknown,
+  ];
+
+  const SHARED_MALFORMED: [string, number, unknown][] = [
+    ["empty object", 200, {}],
+    ["null body", 200, null],
+    ["array body", 200, []],
+    ["primitive string", 200, "ok"],
+    ["truncated JSON", 200, '{"deleted":'],
+    ["HTTP 204 empty body", 204, ""],
+    [
+      "unexpected HTTP 200 error envelope",
+      200,
+      { error: { code: "read_only", message: "No.", temporary: false } },
+    ],
+    ["unexpected HTTP 200 string error envelope", 200, { error: "something broke" }],
+  ];
+
+  it.each<MalformedCase>([
+    ...SHARED_MALFORMED.map(
+      ([label, status, body]): MalformedCase => [
+        `deleteTorrents: ${label}`,
+        (c) => c.change("deleteTorrents", A_TORRENT),
+        status,
+        body,
+      ],
+    ),
+    [
+      "deleteTorrents: string count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { deleted: "1" },
+    ],
+    [
+      "deleteTorrents: negative count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { deleted: -1 },
+    ],
+    [
+      "deleteTorrents: fractional count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { deleted: 1.5 },
+    ],
+    [
+      "deleteTorrents: boolean count",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { deleted: true },
+    ],
+    [
+      "deleteTorrents: wrong field name",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { changed: 1 },
+    ],
+    [
+      "deleteTorrents: valid count with error envelope",
+      (c) => c.change("deleteTorrents", A_TORRENT),
+      200,
+      { deleted: 1, error: "partial" },
+    ],
+    ["changeTags: empty object", (c) => c.change("changeTags", TAG_PUT), 200, {}],
+    ["changeTags: null", (c) => c.change("changeTags", TAG_SET), 200, null],
+    ["changeTags: string count", (c) => c.change("changeTags", TAG_DELETE), 200, { changed: "0" }],
+    ["changeTags: negative count", (c) => c.change("changeTags", TAG_PUT), 200, { changed: -1 }],
+    ["changeTags: boolean count", (c) => c.change("changeTags", TAG_PUT), 200, { changed: false }],
+    ["changeTags: wrong field name", (c) => c.change("changeTags", TAG_PUT), 200, { deleted: 1 }],
+    [
+      "changeTags: unexpected 200 error envelope",
+      (c) => c.change("changeTags", TAG_PUT),
+      200,
+      { error: { code: "internal", message: "boom", temporary: false } },
+    ],
+    [
+      "reprocessTorrents: empty object",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      {},
+    ],
+    [
+      "reprocessTorrents: null",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      null,
+    ],
+    [
+      "reprocessTorrents: boolean instead of count",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      { queued: true },
+    ],
+    [
+      "reprocessTorrents: string count",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      { queued: "1" },
+    ],
+    [
+      "reprocessTorrents: negative count",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      { queued: -1 },
+    ],
+    [
+      "reprocessTorrents: unexpected 200 error envelope",
+      (c) => c.change("reprocessTorrents", REPROCESS_SELECTED),
+      200,
+      { error: "oops" },
+    ],
+    ["reprocessMany: empty object", (c) => c.change("reprocessMany", REPROCESS_BULK), 200, {}],
+    ["reprocessMany: null", (c) => c.change("reprocessMany", REPROCESS_BULK), 200, null],
+    [
+      "reprocessMany: number instead of boolean",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      200,
+      { queued: 1 },
+    ],
+    [
+      "reprocessMany: zero instead of boolean",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      200,
+      { queued: 0 },
+    ],
+    [
+      "reprocessMany: string instead of boolean",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      200,
+      { queued: "true" },
+    ],
+    [
+      "reprocessMany: unexpected 200 error envelope",
+      (c) => c.change("reprocessMany", REPROCESS_BULK),
+      200,
+      { error: { code: "unavailable", message: "No.", temporary: true } },
+    ],
+    ["purgeJobs: empty object", (c) => c.change("purgeJobs", PURGE), 200, {}],
+    ["purgeJobs: null", (c) => c.change("purgeJobs", PURGE), 200, null],
+    ["purgeJobs: done without counts", (c) => c.change("purgeJobs", PURGE), 200, { done: true }],
+    [
+      "purgeJobs: truthy string done",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { deleted: 1, done: "yes", left: 0 },
+    ],
+    [
+      "purgeJobs: negative deleted",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { deleted: -1, done: true, left: 0 },
+    ],
+    [
+      "purgeJobs: contradictory done: false with left: 0",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { deleted: 1, done: false, left: 0 },
+    ],
+    [
+      "purgeJobs: done: false with string left",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { deleted: 1, done: false, left: "5" },
+    ],
+    [
+      "purgeJobs: done: false with negative left",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { deleted: 1, done: false, left: -1 },
+    ],
+    [
+      "purgeJobs: unexpected 200 error envelope",
+      (c) => c.change("purgeJobs", PURGE),
+      200,
+      { error: "oops" },
+    ],
+  ])(
+    "returns unknown without resubmitting on malformed HTTP 2xx write response (%s)",
+    async (_, run, status, body) => {
+      const { client, send } = clientOf(RUST, [status, body], [200, { deleted: 1 }]);
+
+      expect(await run(client)).toBe("unknown");
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe("a change that the server does in parts", () => {
@@ -267,6 +534,17 @@ describe("a change that the server does in parts", () => {
     ["there are more than before", part(20_001)],
     ["the server says no", [403, { error: { code: "read_only", message: "No." } }]],
     ["no answer comes", [502, "<html>"]],
+    ["a malformed 200 object arrives", [200, {}]],
+    ["a null 200 body arrives", [200, null]],
+    [
+      "an unexpected 200 error envelope arrives",
+      [200, { error: { code: "internal", message: "Oops" } }],
+    ],
+    [
+      "a contradictory done: false with left: 0 arrives",
+      [200, { deleted: 10, done: false, left: 0 }],
+    ],
+    ["a non-integer left arrives", [200, { deleted: 10, done: false, left: "5" }]],
   ])("ends with a part of it if %s", async (_, second) => {
     const { bodies, outcome } = await purge(part(20_000), second, part(0, true));
 
