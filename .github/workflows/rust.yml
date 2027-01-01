@@ -2071,6 +2071,9 @@ jobs:
       - name: Check that the Go extension backfill requests classification
         working-directory: ${{ github.workspace }}
         run: .github/go_tests.py go test -tags integration -count=1 -run '^TestBackfillExtensions' ./internal/blobmigration/extfix
+      - name: Check that the Go blob migration and live repair request classification
+        working-directory: ${{ github.workspace }}
+        run: .github/go_tests.py go test -tags integration -count=1 -run '^TestBlobMigration' ./internal/blobmigration/queue
       # All of it now, because steps below run side by side: Cargo would wait for the other's lock, and
       # that would count against the time limits of the tests. Each package on its own, as below, because
       # Cargo joins the features of those that it builds together.

@@ -67,9 +67,15 @@ func (lc *LiveChecker) run(ctx context.Context) {
 		case <-lc.stopCh:
 			return
 		case <-ticker.C:
-			lc.check(ctx)
+			lc.CheckOnce(ctx)
 		}
 	}
+}
+
+// CheckOnce runs one consistency sample and, when pre-DROP repair is enabled,
+// clears any mismatched blob for later re-migration.
+func (lc *LiveChecker) CheckOnce(ctx context.Context) {
+	lc.check(ctx)
 }
 
 func (lc *LiveChecker) check(ctx context.Context) {
@@ -137,6 +143,13 @@ func (lc *LiveChecker) healTorrent(ctx context.Context, infoHash [20]byte) {
 	// read path (summary-first refine_metadata) trusting a value for a blob that
 	// no longer exists. Nulling it routes the id back into the miss set until the
 	// blob is re-migrated, restoring parity immediately.
+	//
+	// Intentionally do NOT enqueue a process_torrent job here: files_data is
+	// temporarily NULL, so classifying now would classify an empty file list
+	// instead of the repaired input. The subsequent blob-migration pass re-reads
+	// torrent_files, writes the repaired files_data and summary, and calls
+	// queue.EnsureJobsAfterCommit in that same final transaction.
+	//
 	// Bind the raw 20-byte slice (not the [20]byte array, which the driver won't
 	// encode as bytea) so both updates match the info_hash column.
 	hash := infoHash[:]

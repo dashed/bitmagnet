@@ -21,6 +21,14 @@ Go's `blob-migration backfill-ext` repairs the extensions in stored file lists. 
 
 If a chunk fails, earlier commits stand. Rerunning the command checks the current blobs. Torrents repaired by an older version may still need `reprocess`. The command uses the queue function introduced by migration 38.
 
+### Blob migration and live repair
+
+Go's `blob-migration` queue handler (`internal/blobmigration/queue/handler.go`) migrates `torrent_files` rows into `torrents.files_data`, `torrents.file_extensions` and `torrent_file_summary`. Both chunk discovery and `readChunkFiles` select torrents with `torrents.files_data IS NULL`, so a torrent cleared by live repair is still picked up even though its summary row remains. Each chunk updates only rows whose `files_data IS NULL` (`RETURNING info_hash`), upserts summaries for that exact subset, and calls `queue.EnsureJobsAfterCommit` in the same transaction in groups of up to 100. An unchanged replay or stale chunk asks for nothing.
+
+Go's optional live check (`internal/blobmigration/consistency/live_checker.go`, active only while `AllowTorrentFilesRepair()` is true, before drop-compatible reads) clears a mismatched `files_data` and `torrent_file_summary.compressed_bytes` to `NULL` in one transaction without scheduling a job: classifying right then would see a torrent without its files. Once Go's blob migration runs (or restarts after an interruption) and commits the repaired `files_data`, that final transaction schedules `process_torrent` for the exact affected torrents.
+
+`TestBlobMigrationAsksForEveryChangedBlob` refuses the second `process_torrent` job and checks that the first job and all 101 blob and summary writes roll back, then retries and checks both jobs, their payloads and same-transaction `xmin`, followed by an unchanged replay. `TestBlobMigrationLiveRepairLifecycle` drives `LiveChecker.CheckOnce` through mismatch clearing (asserting zero premature jobs), interruption before final copy, restart with a forced enqueue failure, successful retry and unchanged replay. `TestBlobMigrationNegativeControls` demonstrates that an omitted enqueue, a second-transaction enqueue and a missing changed identity each fail the readback check for the intended reason.
+
 ## Changes without a job
 
 These are all that there are. Each has a reason, or an end.
@@ -29,8 +37,7 @@ These are all that there are. Each has a reason, or an end.
 | --- | --- | --- | --- |
 | The scrape, in both crawlers | Seeders and leechers | Content shows the counts from its last processing. The built-in workflow ignores them. A custom workflow can use stale counts until the next processing | On purpose. Each scrape would otherwise add a job |
 | The scrape, in both crawlers | Clears only the old Go zero time from `torrents_torrent_sources.published_at` | Both zero and a missing date use the source's creation time. Other dates survive the scrape | As long as sources from before 0.8 remain |
-| Go's blob migration | `files_data` and `file_extensions`, from `torrent_files` | A torrent whose list was only in `torrent_files` keeps the content that it got without its files | Go's app is gone. `reprocess` does it by hand |
-| Go's live check of the blob migration | takes `files_data` away if it doesn't fit to `torrent_files`, for the migration to write it again. Only with the repair switched on | A job right then would see a torrent without files, so it would be wrong. The migration that follows doesn't ask for one either, see above | Go's app is gone |
+| Go's live check of the blob migration | takes `files_data` (and `compressed_bytes`) away if it doesn't fit `torrent_files`, for the migration to write it again. Only with pre-DROP repair switched on | A job right then would see a torrent without files, so it intentionally asks for none. A crash or pause before the migration runs leaves `files_data` cleared until Go's blob migration commits the repaired blob together with its `process_torrent` job | Go's app is gone or `DropCompatibleReads` is on |
 
 ## Go
 
@@ -40,9 +47,9 @@ These are all that there are. Each has a reason, or an end.
 | --- | --- | --- | --- | --- |
 | `internal/dhtcrawler/persist.go` | 7 | `torrents`, `torrent_files`, `torrent_file_summary`, sources, pieces. One place is the scrape | one for each batch. The scrape has its own | in the same transaction. If a job can't be made, nothing is saved. None for the scrape |
 | `internal/importer/importer.go` | 4 | sources, `torrents` (new ones only), `torrent_hints`, `torrents_torrent_sources` | one for each group | in the same transaction |
-| `internal/blobmigration/queue/handler.go` | 7 | `torrents.files_data`, `file_extensions`, the summary, its own progress and its next job | one for each chunk | **none** |
+| `internal/blobmigration/queue/handler.go` | 6 | `torrents.files_data`, `file_extensions`, the summary, its own progress and its next job | one for each chunk | in the same transaction, for each migrated or repaired torrent |
 | `internal/blobmigration/extfix/extfix.go` | 4 | `torrents.files_data`, the summary | one for each chunk | in the same transaction, for each repaired torrent |
-| `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary | one for each torrent | **none** |
+| `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary's `compressed_bytes` to nothing | one for each torrent | none on purpose (avoids classifying a cleared blob; the subsequent blob migration asks in its commit transaction) |
 | `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
 | `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |
 | `internal/processor/persist.go` | 5 | saves content, associations and tags and queues any failed subset | one classified batch including any held deletion | one job for the failed subset in the same transaction, unless an equal job already exists |

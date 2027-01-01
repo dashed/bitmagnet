@@ -54,4 +54,10 @@ func TestHealTorrentClearsSummaryCompressedBytes(t *testing.T) {
 		"SELECT compressed_bytes IS NULL FROM torrent_file_summary WHERE info_hash = ?", infoHash[:],
 	).Scan(&compressedBytesNull).Error)
 	require.True(t, compressedBytesNull, "summary compressed_bytes must be nulled in the same repair tx")
+
+	// Live repair must NOT enqueue process_torrent for the temporary NULL blob;
+	// the subsequent blob migration commits the repaired blob and schedules work in that tx.
+	var jobs int64
+	require.NoError(t, db.Raw("SELECT count(*) FROM queue_jobs").Scan(&jobs).Error)
+	require.Zero(t, jobs, "healTorrent must not schedule premature classification for cleared blob")
 }
