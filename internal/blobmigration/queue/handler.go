@@ -1,10 +1,12 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +16,10 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor/batch"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/server"
 	"go.uber.org/fx"
@@ -271,7 +276,7 @@ func readChunkFiles(
 		Table("torrent_files tf").
 		Select(`tf.info_hash, tf."index", tf.path, tf.size, tf.extension`).
 		Where("tf.info_hash <= ?", maxHash).
-		Where("NOT EXISTS (SELECT 1 FROM torrent_file_summary s WHERE s.info_hash = tf.info_hash)").
+		Where("EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash = tf.info_hash AND t.files_data IS NULL)").
 		Order(`tf.info_hash, tf."index"`)
 
 	if hasLower {
@@ -324,8 +329,189 @@ func readChunkFiles(
 	return out, effectiveMax, nil
 }
 
-// flushChunk serializes each torrent's blob/summary and writes the whole chunk in ONE transaction
-// with two set-based statements (UPDATE torrents FROM VALUES, INSERT torrent_file_summary ON CONFLICT).
+type preparedBlob struct {
+	infoHash protocol.ID
+	blob     []byte
+	extsJSON string
+	summary  model.TorrentFileSummary
+}
+
+func prepareChunkBlobs(torrents []chunkTorrent) ([]preparedBlob, error) {
+	preps := make([]preparedBlob, 0, len(torrents))
+
+	for _, t := range torrents {
+		if len(t.files) == 0 {
+			continue
+		}
+
+		blob, serErr := blobmigration.SerializeFiles(t.files)
+		if serErr != nil {
+			return nil, fmt.Errorf("serializing files for %s: %w", t.infoHash, serErr)
+		}
+
+		exts := blobmigration.ExtractUniqueExtensions(t.files)
+
+		extsJSON, mErr := json.Marshal(exts)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshalling extensions for %s: %w", t.infoHash, mErr)
+		}
+
+		preps = append(preps, preparedBlob{
+			infoHash: t.infoHash,
+			blob:     blob,
+			extsJSON: string(extsJSON),
+			summary:  blobmigration.BuildFileSummary(t.infoHash, t.files, len(blob)),
+		})
+	}
+
+	slices.SortFunc(preps, func(a, b preparedBlob) int {
+		return bytes.Compare(a.infoHash[:], b.infoHash[:])
+	})
+
+	return preps, nil
+}
+
+func filterUpdatedBlobs(
+	preps []preparedBlob,
+	updated map[protocol.ID]struct{},
+) ([]preparedBlob, []protocol.ID) {
+	if len(updated) == 0 {
+		return nil, nil
+	}
+
+	updatedPreps := make([]preparedBlob, 0, len(updated))
+	changed := make([]protocol.ID, 0, len(updated))
+
+	for _, p := range preps {
+		if _, ok := updated[p.infoHash]; ok {
+			updatedPreps = append(updatedPreps, p)
+			changed = append(changed, p.infoHash)
+		}
+	}
+
+	return updatedPreps, changed
+}
+
+func classifyJobs(infoHashes []protocol.ID) ([]model.QueueJob, error) {
+	if len(infoHashes) == 0 {
+		return nil, nil
+	}
+
+	jobs := make([]model.QueueJob, 0, (len(infoHashes)+batch.MaxPageSize-1)/batch.MaxPageSize)
+
+	for ids := range slices.Chunk(infoHashes, batch.MaxPageSize) {
+		job, err := processor.NewQueueJob(processor.MessageParams{InfoHashes: ids})
+		if err != nil {
+			return nil, fmt.Errorf("creating classification job: %w", err)
+		}
+
+		jobs = append(jobs, job)
+	}
+
+	return jobs, nil
+}
+
+func updateTorrentBlobs(tx *gorm.DB, preps []preparedBlob) (map[protocol.ID]struct{}, error) {
+	var ub strings.Builder
+
+	uArgs := make([]any, 0, len(preps)*3)
+
+	ub.WriteString(
+		"UPDATE torrents AS t SET files_data = v.fd, file_extensions = v.fe, updated_at = now() " +
+			"FROM (VALUES ",
+	)
+
+	for i, p := range preps {
+		if i > 0 {
+			ub.WriteString(",")
+		}
+
+		// info_hash is passed as a hex string + decode()'d to bytea: gorm expands a raw []byte
+		// arg into per-byte placeholders in a raw query, and an UPDATE...FROM (VALUES ...) has no
+		// target-type inference, so a string + decode is the unambiguous, non-expanding binding.
+		ub.WriteString("(decode(?,'hex'),?::bytea,?::jsonb)")
+
+		uArgs = append(uArgs, p.infoHash.String(), p.blob, p.extsJSON)
+	}
+
+	ub.WriteString(
+		") AS v(info_hash, fd, fe) WHERE t.info_hash = v.info_hash AND t.files_data IS NULL RETURNING t.info_hash",
+	)
+
+	rows, err := tx.Raw(ub.String(), uArgs...).Rows()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	updated := make(map[protocol.ID]struct{}, len(preps))
+
+	for rows.Next() {
+		var id protocol.ID
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+
+		updated[id] = struct{}{}
+	}
+
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, rowsErr
+	}
+
+	return updated, nil
+}
+
+func upsertFileSummaries(tx *gorm.DB, preps []preparedBlob, now time.Time) error {
+	var ib strings.Builder
+
+	iArgs := make([]any, 0, len(preps)*11)
+
+	ib.WriteString("INSERT INTO torrent_file_summary " +
+		"(info_hash, file_count, total_size, largest_file_size, extensions, " +
+		"has_video, has_subtitle, has_audio, compressed_bytes, created_at, updated_at) VALUES ")
+
+	for i, p := range preps {
+		if i > 0 {
+			ib.WriteString(",")
+		}
+
+		ib.WriteString("(decode(?,'hex'),?,?,?,?::jsonb,?,?,?,?,?,?)")
+
+		s := p.summary
+		iArgs = append(
+			iArgs,
+			p.infoHash.String(),
+			s.FileCount,
+			s.TotalSize,
+			s.LargestFileSize,
+			p.extsJSON,
+			s.HasVideo,
+			s.HasSubtitle,
+			s.HasAudio,
+			// len(p.blob) is the exact blob written to torrents.files_data above,
+			// so compressed_bytes matches octet_length(files_data).
+			len(p.blob),
+			now,
+			now,
+		)
+	}
+
+	ib.WriteString(" ON CONFLICT (info_hash) DO UPDATE SET " +
+		"file_count = excluded.file_count, total_size = excluded.total_size, " +
+		"largest_file_size = excluded.largest_file_size, extensions = excluded.extensions, " +
+		"has_video = excluded.has_video, has_subtitle = excluded.has_subtitle, " +
+		"has_audio = excluded.has_audio, compressed_bytes = excluded.compressed_bytes, " +
+		"updated_at = excluded.updated_at")
+
+	return tx.Exec(ib.String(), iArgs...).Error
+}
+
+// flushChunk serializes each torrent's blob/summary and writes the whole chunk in ONE transaction:
+// set-based UPDATE torrents (guarded by files_data IS NULL RETURNING info_hash), set-based upsert
+// of torrent_file_summary for the updated rows, and queue.EnsureJobsAfterCommit for those exact
+// affected torrents so classification is guaranteed to run after commit.
 func flushChunk(
 	ctx context.Context,
 	d *dao.Query,
@@ -338,129 +524,56 @@ func flushChunk(
 
 	now := time.Now()
 
-	type prepared struct {
-		infoHash protocol.ID
-		blob     []byte
-		extsJSON string
-		summary  model.TorrentFileSummary
-	}
-
-	preps := make([]prepared, 0, len(torrents))
-
-	for _, t := range torrents {
-		if len(t.files) == 0 {
-			continue
-		}
-
-		blob, serErr := blobmigration.SerializeFiles(t.files)
-		if serErr != nil {
-			return 0, 0, fmt.Errorf("serializing files for %s: %w", t.infoHash, serErr)
-		}
-
-		exts := blobmigration.ExtractUniqueExtensions(t.files)
-
-		extsJSON, mErr := json.Marshal(exts)
-		if mErr != nil {
-			return 0, 0, fmt.Errorf("marshalling extensions for %s: %w", t.infoHash, mErr)
-		}
-
-		preps = append(preps, prepared{
-			infoHash: t.infoHash,
-			blob:     blob,
-			extsJSON: string(extsJSON),
-			summary:  blobmigration.BuildFileSummary(t.infoHash, t.files, len(blob)),
-		})
+	preps, err := prepareChunkBlobs(torrents)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	if len(preps) == 0 {
 		return 0, 0, nil
 	}
 
+	var updatedPreps []preparedBlob
+
 	txErr := d.Torrent.UnderlyingDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// --- set-based UPDATE torrents ... FROM (VALUES ...) ---
-		var ub strings.Builder
-
-		uArgs := make([]any, 0, len(preps)*3)
-
-		ub.WriteString(
-			"UPDATE torrents AS t SET files_data = v.fd, file_extensions = v.fe, updated_at = now() " +
-				"FROM (VALUES ",
-		)
-
-		for i, p := range preps {
-			if i > 0 {
-				ub.WriteString(",")
-			}
-
-			// info_hash is passed as a hex string + decode()'d to bytea: gorm expands a raw []byte
-			// arg into per-byte placeholders in a raw Exec, and an UPDATE...FROM (VALUES ...) has no
-			// target-type inference, so a string + decode is the unambiguous, non-expanding binding.
-			ub.WriteString("(decode(?,'hex'),?::bytea,?::jsonb)")
-
-			uArgs = append(uArgs, p.infoHash.String(), p.blob, p.extsJSON)
-		}
-
-		ub.WriteString(") AS v(info_hash, fd, fe) WHERE t.info_hash = v.info_hash")
-
-		if uErr := tx.Exec(ub.String(), uArgs...).Error; uErr != nil {
+		updatedSet, uErr := updateTorrentBlobs(tx, preps)
+		if uErr != nil {
 			return uErr
 		}
 
-		// --- set-based INSERT torrent_file_summary ... ON CONFLICT ---
-		var ib strings.Builder
+		var changed []protocol.ID
+		updatedPreps, changed = filterUpdatedBlobs(preps, updatedSet)
 
-		iArgs := make([]any, 0, len(preps)*10)
-
-		ib.WriteString("INSERT INTO torrent_file_summary " +
-			"(info_hash, file_count, total_size, largest_file_size, extensions, " +
-			"has_video, has_subtitle, has_audio, compressed_bytes, created_at, updated_at) VALUES ")
-
-		for i, p := range preps {
-			if i > 0 {
-				ib.WriteString(",")
-			}
-
-			ib.WriteString("(decode(?,'hex'),?,?,?,?::jsonb,?,?,?,?,?,?)")
-
-			s := p.summary
-			iArgs = append(
-				iArgs,
-				p.infoHash.String(),
-				s.FileCount,
-				s.TotalSize,
-				s.LargestFileSize,
-				p.extsJSON,
-				s.HasVideo,
-				s.HasSubtitle,
-				s.HasAudio,
-				// len(p.blob) is the exact blob written to torrents.files_data above,
-				// so compressed_bytes matches octet_length(files_data).
-				len(p.blob),
-				now,
-				now,
-			)
+		if len(updatedPreps) == 0 {
+			return nil
 		}
 
-		ib.WriteString(" ON CONFLICT (info_hash) DO UPDATE SET " +
-			"file_count = excluded.file_count, total_size = excluded.total_size, " +
-			"largest_file_size = excluded.largest_file_size, extensions = excluded.extensions, " +
-			"has_video = excluded.has_video, has_subtitle = excluded.has_subtitle, " +
-			"has_audio = excluded.has_audio, compressed_bytes = excluded.compressed_bytes, " +
-			"updated_at = excluded.updated_at")
+		if sErr := upsertFileSummaries(tx, updatedPreps, now); sErr != nil {
+			return sErr
+		}
 
-		return tx.Exec(ib.String(), iArgs...).Error
+		jobs, jErr := classifyJobs(changed)
+		if jErr != nil {
+			return jErr
+		}
+
+		return queue.EnsureJobsAfterCommit(ctx, dao.Use(tx), jobs...)
 	})
 	if txErr != nil {
 		return 0, 0, fmt.Errorf("flushing chunk: %w", txErr)
 	}
 
-	migrated = len(preps)
+	if len(updatedPreps) == 0 {
+		return 0, 0, nil
+	}
+
+	migrated = len(updatedPreps)
 
 	// Consistency sample: a few random torrents per chunk (was a synchronous re-read of 5% of EVERY
 	// torrent, i.e. ~100 extra round-trips/chunk — far too heavy at K-way concurrency). Across the
 	// whole run this is still thousands of checks, enough to catch systematic corruption.
 	for range consistencyChecksPerChunk {
-		p := preps[rand.IntN(len(preps))]
+		p := updatedPreps[rand.IntN(len(updatedPreps))]
 
 		result, checkErr := consistency.CheckTorrent(ctx, d, p.infoHash)
 		if checkErr != nil {

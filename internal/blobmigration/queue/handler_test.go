@@ -6,6 +6,8 @@ import (
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor/batch"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,6 +151,108 @@ func TestConsistencyPause_OnlyWhenAllSampledFail(t *testing.T) {
 
 			pause := consistencyChecksPerChunk > 0 && tt.verifyErrors >= consistencyChecksPerChunk
 			assert.Equal(t, tt.shouldPause, pause)
+		})
+	}
+}
+
+func TestPrepareChunkBlobs_SortsAndSkipsEmpty(t *testing.T) {
+	t.Parallel()
+
+	high := makeInfoHash(0xCC)
+	low := makeInfoHash(0x11)
+	empty := makeInfoHash(0x55)
+
+	preps, err := prepareChunkBlobs([]chunkTorrent{
+		{infoHash: high, files: sampleFiles()},
+		{infoHash: empty, files: nil},
+		{infoHash: low, files: sampleFiles()[:1]},
+	})
+	require.NoError(t, err)
+	require.Len(t, preps, 2)
+	assert.Equal(t, low, preps[0].infoHash)
+	assert.Equal(t, high, preps[1].infoHash)
+	assert.Equal(t, `["mkv"]`, preps[0].extsJSON)
+	assert.Equal(t, `["mkv","nfo","srt"]`, preps[1].extsJSON)
+	assert.Equal(t, model.NewNullInt(len(preps[0].blob)), preps[0].summary.CompressedBytes)
+	assert.Equal(t, model.NewNullInt(len(preps[1].blob)), preps[1].summary.CompressedBytes)
+}
+
+func TestFilterUpdatedBlobs_PreservesExactSubsetAndOrder(t *testing.T) {
+	t.Parallel()
+
+	h1 := makeInfoHash(0x10)
+	h2 := makeInfoHash(0x20)
+	h3 := makeInfoHash(0x30)
+
+	preps := []preparedBlob{
+		{infoHash: h1},
+		{infoHash: h2},
+		{infoHash: h3},
+	}
+
+	gotPreps, gotIDs := filterUpdatedBlobs(preps, nil)
+	assert.Empty(t, gotPreps)
+	assert.Empty(t, gotIDs)
+
+	gotPreps, gotIDs = filterUpdatedBlobs(preps, map[protocol.ID]struct{}{
+		h3: {},
+		h1: {},
+	})
+	require.Len(t, gotPreps, 2)
+	assert.Equal(t, []protocol.ID{h1, h3}, gotIDs)
+	assert.Equal(t, h1, gotPreps[0].infoHash)
+	assert.Equal(t, h3, gotPreps[1].infoHash)
+}
+
+func TestClassifyJobs_ChunksExactIdentities(t *testing.T) {
+	t.Parallel()
+
+	makeHashes := func(n int) []protocol.ID {
+		out := make([]protocol.ID, n)
+		for i := range n {
+			out[i][0] = byte(i >> 8)
+			out[i][1] = byte(i)
+		}
+
+		return out
+	}
+
+	tests := []struct {
+		name      string
+		count     int
+		wantSizes []int
+	}{
+		{"empty", 0, nil},
+		{"single", 1, []int{1}},
+		{"exact page", batch.MaxPageSize, []int{batch.MaxPageSize}},
+		{"page plus one", batch.MaxPageSize + 1, []int{batch.MaxPageSize, 1}},
+		{"multiple pages", 2*batch.MaxPageSize + 50, []int{batch.MaxPageSize, batch.MaxPageSize, 50}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			hashes := makeHashes(tt.count)
+			jobs, err := classifyJobs(hashes)
+			require.NoError(t, err)
+			require.Len(t, jobs, len(tt.wantSizes))
+
+			flattened := make([]protocol.ID, 0, tt.count)
+
+			for i, job := range jobs {
+				assert.Equal(t, processor.MessageName, job.Queue)
+				assert.Equal(t, model.QueueJobStatusPending, job.Status)
+				assert.Zero(t, job.Priority)
+				assert.Equal(t, uint(2), job.MaxRetries)
+
+				var params processor.MessageParams
+				require.NoError(t, json.Unmarshal([]byte(job.Payload), &params))
+				assert.Len(t, params.InfoHashes, tt.wantSizes[i])
+				flattened = append(flattened, params.InfoHashes...)
+			}
+
+			assert.Equal(t, hashes, flattened)
 		})
 	}
 }

@@ -2125,6 +2125,9 @@ test save_pg::imports::a_waiting_job_covers_both_writers_through_a_restart  ok
 test extfix.test::TestBackfillExtensionsSyncsSummaryCompressedBytes                   ok
 test extfix.test::TestBackfillExtensionsAsksForEveryChangedBlob                       ok
 test extfix.test::TestBackfillExtensionsRejectsAStaleRead                             ok
+test queue.test::TestBlobMigrationAsksForEveryChangedBlob                             ok
+test queue.test::TestBlobMigrationLiveRepairLifecycle                                 ok
+test queue.test::TestBlobMigrationNegativeControls                                    ok
 
 test import_pg::cases::a_changed_date_needs_a_job_that_waits                          ok
 test import_pg::cases::a_client_leaves_during_a_commit                                ok
