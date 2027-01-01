@@ -33,14 +33,18 @@ private def parseSnapshot (j : Json) : Except String Snapshot := do
   let hasSnapshot : Bool ← fromJson? (← obj.getObjVal? "has_snapshot")
   let snapshotBlocked : List Nat ← fromJson? (← obj.getObjVal? "snapshot_blocked")
   let snapshotAge : Nat ← fromJson? (← obj.getObjVal? "snapshot_age")
+  let snapshotCaptureAge : Nat ← fromJson? (← obj.getObjVal? "snapshot_capture_age")
   let refreshInflight : Bool ← fromJson? (← obj.getObjVal? "refresh_inflight")
+  let refreshAge : Nat ← fromJson? (← obj.getObjVal? "refresh_age")
+  let lastFilterOk : Bool ← fromJson? (← obj.getObjVal? "last_filter_ok")
   let failedOpen : Bool ← fromJson? (← obj.getObjVal? "failed_open")
   let servedExpired : Bool ← fromJson? (← obj.getObjVal? "served_expired")
   let refusedValid : Bool ← fromJson? (← obj.getObjVal? "refused_valid")
   return {
     ttl, maxLocal, dbBlocked, localCommitted, epoch, evictedAtEpoch,
     locallyBlocked, hasSnapshot, snapshotBlocked, snapshotAge,
-    refreshInflight, failedOpen, servedExpired, refusedValid
+    snapshotCaptureAge, refreshInflight, refreshAge, lastFilterOk,
+    failedOpen, servedExpired, refusedValid
   }
 
 def answer (line : String) : Except String Bool := do

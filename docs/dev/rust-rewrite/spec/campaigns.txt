@@ -508,6 +508,7 @@ model cached_block_filter::bug_marks_before_commit               invariant State
 model cached_block_filter::bug_fails_open_on_refresh_error       invariant State::fail_closed_on_refresh_error
 model cached_block_filter::bug_never_refreshes_expired           invariant State::expired_snapshot_not_served
 model cached_block_filter::bug_never_refreshes_expired_liveness  property State::external_block_eventually_observed
+model cached_block_filter::bug_clocks_from_install               invariant State::expired_snapshot_not_served
 model cached_block_filter::bug_refuses_everything                invariant State::never_refuses_valid
 model cached_block_filter::driven                                ok in only 1 states
 
@@ -1153,6 +1154,7 @@ chart cached_block_filter/bug_marks_before_commit               invariant NoUnco
 chart cached_block_filter/bug_fails_open_on_refresh_error       invariant FailClosedOnRefreshError
 chart cached_block_filter/bug_never_refreshes_expired           invariant ExpiredSnapshotNotServed
 chart cached_block_filter/bug_never_refreshes_expired_liveness  liveness ExternalBlockEventuallyObserved
+chart cached_block_filter/bug_clocks_from_install               invariant ExpiredSnapshotNotServed
 chart cached_block_filter/bug_refuses_everything                invariant NeverRefusesValid
 
 chart crawler_lifecycle/startup             ok
@@ -1463,11 +1465,12 @@ driver node_handover::bug_real_unbounded       works  diverges at State::offer i
 driver node_handover::bug_real_drops_silently  works  diverges at State::advance_timeout in dropped_timed_out
 driver node_handover::bug_real_leaks_permit    works  diverges at State::offer in permits_held
 
-driver cached_block_filter::real_cached_filter                      works  ok in 60 runs, 8 of 8 actions
+driver cached_block_filter::real_cached_filter                      works  ok in 60 runs, 9 of 9 actions
 driver cached_block_filter::bug_real_clears_local_on_stale_refresh  works  diverges at State::refresh_ok in locally_blocked
 driver cached_block_filter::bug_real_marks_before_commit            works  diverges at State::local_block_fail in epoch
 driver cached_block_filter::bug_real_fails_open                     works  diverges at State::refresh_fail in has_snapshot
 driver cached_block_filter::bug_real_never_refreshes_expired        works  refused_enabled at State::refresh_start
+driver cached_block_filter::bug_real_clocks_from_install            works  diverges at State::refresh_ok in snapshot_age
 
 driver dht_closer_nodes::rust_crawler                               works  ok in 1000 runs, 6 of 6 actions
 driver dht_closer_nodes::rust_crawler_asks_one_more                 works  ok in 1000 runs, 6 of 6 actions
@@ -2217,10 +2220,12 @@ generated node_handover_histories  passed 96 tests, seed 20261224
 generated cached_block_filter_histories  passed 96 tests, seed 20261224
     reached concurrent local block preserved across stale refresh; expired TTL refresh started
     reached external block committed; failed local block did not pollute cache; fast path RAM hit
-    reached initial or post-eviction refresh started; local block committed
-    reached local block committed during inflight refresh; local mark_if_absent committed
-    reached local override cap evicted; refresh failed closed; refresh succeeded
-    reached snapshot expired on tick; stale refresh retried after cap eviction
+    reached inflight refresh expired on tick; initial or post-eviction refresh started
+    reached local block committed; local block committed during inflight refresh
+    reached local mark_if_absent committed; local override cap evicted; refresh failed closed
+    reached refresh succeeded; slow refresh exceeding TTL discarded and failed closed
+    reached slow refresh within TTL installed with capture-time age; snapshot expired on tick
+    reached stale refresh retried after cap eviction
 
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
@@ -2643,10 +2648,13 @@ theorem Bitmagnet.Crawler.NodeHandover.step_preserves_inv                       
 theorem Bitmagnet.Crawler.NodeHandover.stop_drains_all                           Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.Snapshot.fits_implies_safe           Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.checkHistory_sound                   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.CachedBlockFilter.filter_fast_within_capture_ttl       propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.init_inv                             Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.local_block_fail_preserves_cache     no axioms
 theorem Bitmagnet.Crawler.CachedBlockFilter.refresh_after_commit_observes_block  Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.refresh_fail_preserves_snapshot      propext
+theorem Bitmagnet.Crawler.CachedBlockFilter.refresh_ok_expired_fails_closed      propext
+theorem Bitmagnet.Crawler.CachedBlockFilter.refresh_ok_fresh_clocks_from_capture  Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.run_local_blocks_never_lost          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.run_local_overrides_bounded          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.run_no_uncommitted_override          Classical.choice, Quot.sound, propext

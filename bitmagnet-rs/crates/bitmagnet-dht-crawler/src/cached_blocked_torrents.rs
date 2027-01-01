@@ -19,6 +19,11 @@
 //!   only after PostgreSQL commits (`Ok(())` / `Ok(true)`). Failed writes never pollute the cache.
 //! - **Fail closed on refresh error:** database errors, timeouts, and damaged filters never
 //!   publish an empty snapshot or extend `loaded_at`.
+//! - **Capture-time freshness bound:** `load_started_at` is recorded **before** `read_filter()`
+//!   starts. If `read_filter()` returns after `refresh_interval` has already elapsed, the
+//!   already-expired snapshot is discarded and the call fails closed without installing or
+//!   serving it. Otherwise the snapshot is installed with `loaded_at = load_started_at` so total
+//!   staleness from capture stays strictly `< refresh_interval`.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -211,6 +216,30 @@ impl<S> CachedBlockedTorrents<S> {
             loaded_at: Instant::now(),
         });
     }
+
+    #[cfg(test)]
+    pub(crate) fn reset_loaded_at_to_now_for_bug_test(&self) {
+        let mut state = self.lock_state();
+        if let Some(snapshot) = state.snapshot.as_mut() {
+            snapshot.loaded_at = Instant::now();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_snapshot_at_now_for_bug_test(
+        &self,
+        filter: Option<StableBloomFilter>,
+        load_start_epoch: u64,
+    ) {
+        let mut state = self.lock_state();
+        state.snapshot = Some(CachedSnapshot {
+            filter: filter.map(Arc::new),
+            loaded_at: Instant::now(),
+        });
+        state
+            .locally_blocked
+            .retain(|_, &mut entry_epoch| entry_epoch > load_start_epoch);
+    }
 }
 
 #[cfg(test)]
@@ -268,8 +297,15 @@ impl<S: BlockedFilterSource> DhtInfoHashBlockFilter for CachedBlockedTorrents<S>
                 return Ok(eligible);
             }
             let load_start_epoch = self.lock_state().epoch;
+            let load_started_at = Instant::now();
             let loaded = self.source.read_filter().await?;
-            let loaded_at = Instant::now();
+            let finished_at = Instant::now();
+            if finished_at.saturating_duration_since(load_started_at) >= self.refresh_interval {
+                return Err(DhtLookupError::no_answer(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "blocked-torrents filter snapshot expired during read",
+                )));
+            }
             let filter = loaded.map(Arc::new);
 
             let candidates = {
@@ -282,7 +318,7 @@ impl<S: BlockedFilterSource> DhtInfoHashBlockFilter for CachedBlockedTorrents<S>
                 }
                 state.snapshot = Some(CachedSnapshot {
                     filter: filter.clone(),
-                    loaded_at,
+                    loaded_at: load_started_at,
                 });
                 state
                     .locally_blocked
@@ -633,6 +669,135 @@ mod tests {
         assert_eq!(t1.await.unwrap().unwrap(), [hash(2)]);
         assert_eq!(t2.await.unwrap().unwrap(), [hash(3)]);
         assert_eq!(source.read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_read_within_ttl_measures_freshness_from_capture_not_install() {
+        let source = Arc::new(MockSource::new());
+        let cache = Arc::new(
+            CachedBlockedTorrents::new(Arc::clone(&source))
+                .with_refresh_interval(Duration::from_secs(60)),
+        );
+
+        // Capture old (empty) DB snapshot at t = 0.
+        let t0 = Instant::now();
+        let release = source.pause_next_read();
+        let old_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+
+        // Commit an external block at t = 1s while the read is in flight.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        source.external_block(hash(1));
+
+        // Delay the reply until t = 20s (within the 60s TTL measured from capture).
+        tokio::time::advance(Duration::from_secs(19)).await;
+        release.send(Ok(old_snapshot)).unwrap();
+        assert_eq!(refresh_task.await.unwrap().unwrap(), [hash(1), hash(2)]);
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.inspect_for_test().loaded_at, Some(t0));
+
+        // At t = 59s (39s after install, 59s after capture): still within capture TTL (0 DB reads).
+        tokio::time::advance(Duration::from_secs(39)).await;
+        assert_eq!(
+            cache.filter(&[hash(1), hash(2)]).await.unwrap(),
+            [hash(1), hash(2)]
+        );
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 1);
+
+        // At t = 60s (40s after install, 60s after capture): capture TTL expired, MUST refresh
+        // and observe external_block(hash(1)) instead of serving stale until t = 80s.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.filter(&[hash(1), hash(2)]).await.unwrap(), [hash(2)]);
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_read_already_expired_on_arrival_is_discarded_and_bounded() {
+        let source = Arc::new(MockSource::new());
+        let cache = Arc::new(
+            CachedBlockedTorrents::new(Arc::clone(&source))
+                .with_refresh_interval(Duration::from_secs(60)),
+        );
+
+        // 1. First read delayed 65s (> 60s TTL): must NOT install or serve as fresh, fails closed.
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        source.external_block(hash(1));
+        tokio::time::advance(Duration::from_secs(64)).await;
+        release.send(Ok(stale_snapshot)).unwrap();
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DhtLookupError::NoAnswer { .. }));
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 1);
+        assert!(!cache.inspect_for_test().has_snapshot);
+
+        // 2. Repeated slow read hitting exact TTL boundary (60s): also bounded (1 attempt, fails
+        // closed without infinite retry loop).
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        release.send(Ok(stale_snapshot)).unwrap();
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DhtLookupError::NoAnswer { .. }));
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 2);
+        assert!(!cache.inspect_for_test().has_snapshot);
+
+        // 3. Subsequent fast read succeeds, installs with capture timestamp, and hits RAM cache.
+        assert_eq!(cache.filter(&[hash(1), hash(2)]).await.unwrap(), [hash(2)]);
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 3);
+        let warm_loaded_at = cache.inspect_for_test().loaded_at.unwrap();
+        assert_eq!(cache.filter(&[hash(1), hash(2)]).await.unwrap(), [hash(2)]);
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 3);
+
+        // 4. After snapshot expires, an already-expired replacement read must NOT extend the old
+        // snapshot's TTL or overwrite it.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        release.send(Ok(stale_snapshot)).unwrap();
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DhtLookupError::NoAnswer { .. }));
+        assert_eq!(cache.inspect_for_test().loaded_at, Some(warm_loaded_at));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_slow_read_releases_refresh_lock_for_next_caller() {
+        let source = Arc::new(MockSource::new());
+        source.external_block(hash(1));
+        let cache = Arc::new(
+            CachedBlockedTorrents::new(Arc::clone(&source))
+                .with_refresh_interval(Duration::from_secs(60)),
+        );
+
+        let _release = source.pause_next_read();
+        let timed_out =
+            tokio::time::timeout(Duration::from_secs(10), cache.filter(&[hash(1), hash(2)])).await;
+        assert!(timed_out.is_err(), "caller timed out while read was slow");
+        assert!(!cache.inspect_for_test().has_snapshot);
+
+        // Dropping the timed-out future released refresh_lock so the next caller succeeds cleanly.
+        assert_eq!(cache.filter(&[hash(1), hash(2)]).await.unwrap(), [hash(2)]);
+        assert_eq!(source.read_calls.load(Ordering::SeqCst), 2);
     }
 
     #[async_trait]

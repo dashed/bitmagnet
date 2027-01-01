@@ -15,17 +15,21 @@
 \*   - locallyBlocked: LocalBlockCommit (insert/update or clear on overflow),
 \*                     RefreshOk (retains only entries with entryEpoch > refreshStartEpoch),
 \*                     LocalBlockFail (only under Fault = "MarksBeforeCommit")
-\*   - hasSnapshot, snapshotBlocked, snapshotAge:
-\*       RefreshOk (installs fresh snapshot, age = 0),
+\*   - hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge:
+\*       RefreshOk (installs fresh snapshot with age = refreshAge from capture start, or 0 under
+\*                  Fault = "ClocksFromInstall"),
 \*       LocalBlockCommit (invalidates snapshot on cap overflow),
-\*       Tick (increments snapshotAge up to TTL),
+\*       Tick (increments snapshotAge and snapshotCaptureAge up to TTL),
 \*       RefreshFail (only under Fault = "FailsOpenOnRefreshError")
-\*   - refreshInflight, refreshStartEpoch, refreshSnapshot:
-\*       RefreshStart (acquires refresh_lock, captures epoch and DB snapshot),
-\*       RefreshOk (retries if refreshStartEpoch < evictedAtEpoch, else installs and clears),
+\*   - refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot:
+\*       RefreshStart (acquires refresh_lock, captures epoch, load_started_at, and DB snapshot),
+\*       Tick (increments refreshAge up to TTL while refreshInflight),
+\*       RefreshOk (when refreshAge < TTL: retries if refreshStartEpoch < evictedAtEpoch,
+\*                  else installs and clears),
+\*       RefreshExpired (when refreshAge >= TTL: discards already-expired read and fails closed),
 \*       RefreshFail (clears inflight without modifying snapshot)
 \*   - lastFilterOk, failedOpen, servedExpired, refusedValid:
-\*       FilterFast, RefreshStart, RefreshOk, RefreshFail.
+\*       FilterFast, RefreshStart, RefreshOk, RefreshExpired, RefreshFail.
 
 EXTENDS Naturals, FiniteSets
 
@@ -45,8 +49,10 @@ VARIABLES
     hasSnapshot,
     snapshotBlocked,
     snapshotAge,
+    snapshotCaptureAge,
     refreshInflight,
     refreshStartEpoch,
+    refreshAge,
     refreshSnapshot,
     lastFilterOk,
     failedOpen,
@@ -55,9 +61,9 @@ VARIABLES
 
 vars == <<
     dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-    hasSnapshot, snapshotBlocked, snapshotAge, refreshInflight,
-    refreshStartEpoch, refreshSnapshot, lastFilterOk, failedOpen,
-    servedExpired, refusedValid
+    hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+    refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
+    lastFilterOk, failedOpen, servedExpired, refusedValid
 >>
 
 \* Helper: domain of the partial map `locallyBlocked` (represented as a function
@@ -75,8 +81,10 @@ Init ==
     /\ hasSnapshot = FALSE
     /\ snapshotBlocked = {}
     /\ snapshotAge = 0
+    /\ snapshotCaptureAge = 0
     /\ refreshInflight = FALSE
     /\ refreshStartEpoch = 0
+    /\ refreshAge = 0
     /\ refreshSnapshot = {}
     /\ lastFilterOk = FALSE
     /\ failedOpen = FALSE
@@ -90,13 +98,15 @@ FilterFast ==
     /\ hasSnapshot
     /\ (snapshotAge < TTL \/ Fault = "NeverRefreshesExpired")
     /\ lastFilterOk' = TRUE
-    /\ servedExpired' = (servedExpired \/ snapshotAge >= TTL)
+    /\ servedExpired' = (servedExpired \/ snapshotAge >= TTL \/ snapshotCaptureAge >= TTL)
     /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-                   hasSnapshot, snapshotBlocked, snapshotAge, refreshInflight,
-                   refreshStartEpoch, refreshSnapshot, failedOpen, refusedValid>>
+                   hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                   refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
+                   failedOpen, refusedValid>>
 
 \* Guard provenance: CachedBlockedTorrents::filter acquires single-flight refresh_lock
-\* when snapshot is absent or expired, captures load_start_epoch = state.epoch, and starts read_filter().
+\* when snapshot is absent or expired, captures load_start_epoch = state.epoch and
+\* load_started_at = Instant::now(), and starts read_filter().
 RefreshStart ==
     /\ ~refreshInflight
     /\ (~hasSnapshot \/ (snapshotAge >= TTL /\ Fault # "NeverRefreshesExpired"))
@@ -104,44 +114,70 @@ RefreshStart ==
            /\ lastFilterOk' = FALSE
            /\ refusedValid' = TRUE
            /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-                          hasSnapshot, snapshotBlocked, snapshotAge, refreshInflight,
-                          refreshStartEpoch, refreshSnapshot, failedOpen, servedExpired>>
+                          hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                          refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
+                          failedOpen, servedExpired>>
        ELSE
            /\ refreshInflight' = TRUE
            /\ refreshStartEpoch' = epoch
+           /\ refreshAge' = 0
            /\ refreshSnapshot' = dbBlocked
            /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-                          hasSnapshot, snapshotBlocked, snapshotAge, lastFilterOk,
-                          failedOpen, servedExpired, refusedValid>>
+                          hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                          lastFilterOk, failedOpen, servedExpired, refusedValid>>
 
-\* Guard provenance: CachedBlockedTorrents::filter checks load_start_epoch < state.evicted_at_epoch
-\* (retrying under refresh_lock if true), otherwise installs snapshot and retains only
-\* locally_blocked entries with entry_epoch > load_start_epoch.
+\* Guard provenance: CachedBlockedTorrents::filter verifies finished_at - load_started_at <
+\* refresh_interval, checks load_start_epoch < state.evicted_at_epoch (retrying under
+\* refresh_lock if true), otherwise installs snapshot with loaded_at = load_started_at
+\* and retains only locally_blocked entries with entry_epoch > load_start_epoch.
 RefreshOk ==
     /\ refreshInflight
+    /\ (refreshAge < TTL \/ Fault = "ClocksFromInstall")
     /\ IF refreshStartEpoch < evictedAtEpoch /\ Fault # "StaleRefreshAfterEviction" THEN
            /\ refreshInflight' = TRUE
            /\ refreshStartEpoch' = epoch
+           /\ refreshAge' = 0
            /\ refreshSnapshot' = dbBlocked
            /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-                          hasSnapshot, snapshotBlocked, snapshotAge, lastFilterOk,
-                          failedOpen, servedExpired, refusedValid>>
+                          hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                          lastFilterOk, failedOpen, servedExpired, refusedValid>>
        ELSE
            LET nextLocal ==
                IF Fault = "ClearsLocalOnStaleRefresh" THEN EmptyMap
                ELSE [h \in Hashes |->
                        IF locallyBlocked[h] > refreshStartEpoch THEN locallyBlocked[h] ELSE 0]
+               installedAge ==
+               IF Fault = "ClocksFromInstall" THEN 0 ELSE refreshAge
            IN
            /\ hasSnapshot' = TRUE
            /\ snapshotBlocked' = refreshSnapshot
-           /\ snapshotAge' = 0
+           /\ snapshotAge' = installedAge
+           /\ snapshotCaptureAge' = refreshAge
            /\ locallyBlocked' = nextLocal
            /\ refreshInflight' = FALSE
            /\ refreshStartEpoch' = 0
+           /\ refreshAge' = 0
            /\ refreshSnapshot' = {}
            /\ lastFilterOk' = TRUE
+           /\ servedExpired' = (servedExpired \/ refreshAge >= TTL)
            /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch,
-                          failedOpen, servedExpired, refusedValid>>
+                          failedOpen, refusedValid>>
+
+\* Guard provenance: CachedBlockedTorrents::filter discards a slow read when
+\* finished_at.saturating_duration_since(load_started_at) >= self.refresh_interval and
+\* returns Err(DhtLookupError::NoAnswer) without mutating snapshot or locally_blocked.
+RefreshExpired ==
+    /\ refreshInflight
+    /\ refreshAge >= TTL
+    /\ Fault # "ClocksFromInstall"
+    /\ refreshInflight' = FALSE
+    /\ refreshStartEpoch' = 0
+    /\ refreshAge' = 0
+    /\ refreshSnapshot' = {}
+    /\ lastFilterOk' = FALSE
+    /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
+                   hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                   failedOpen, servedExpired, refusedValid>>
 
 \* Guard provenance: CachedBlockedTorrents::filter propagates `source.read_filter().await?`
 \* without mutating snapshot, loaded_at, or locally_blocked (fail closed).
@@ -151,8 +187,10 @@ RefreshFail ==
            /\ hasSnapshot' = TRUE
            /\ snapshotBlocked' = {}
            /\ snapshotAge' = 0
+           /\ snapshotCaptureAge' = 0
            /\ refreshInflight' = FALSE
            /\ refreshStartEpoch' = 0
+           /\ refreshAge' = 0
            /\ refreshSnapshot' = {}
            /\ lastFilterOk' = TRUE
            /\ failedOpen' = TRUE
@@ -161,11 +199,12 @@ RefreshFail ==
        ELSE
            /\ refreshInflight' = FALSE
            /\ refreshStartEpoch' = 0
+           /\ refreshAge' = 0
            /\ refreshSnapshot' = {}
            /\ lastFilterOk' = FALSE
            /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
-                          hasSnapshot, snapshotBlocked, snapshotAge, failedOpen,
-                          servedExpired, refusedValid>>
+                          hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                          failedOpen, servedExpired, refusedValid>>
 
 \* Guard provenance: CachedBlockedTorrents::block and mark_if_absent call record_local_block
 \* only after the underlying PgBlockedTorrents write commits.
@@ -185,10 +224,11 @@ LocalBlockCommit(h) ==
               /\ hasSnapshot' = FALSE
               /\ snapshotBlocked' = {}
               /\ snapshotAge' = 0
+              /\ snapshotCaptureAge' = 0
           ELSE
               /\ locallyBlocked' = [locallyBlocked EXCEPT ![h] = nextEpoch]
-              /\ UNCHANGED <<evictedAtEpoch, hasSnapshot, snapshotBlocked, snapshotAge>>
-       /\ UNCHANGED <<refreshInflight, refreshStartEpoch, refreshSnapshot,
+              /\ UNCHANGED <<evictedAtEpoch, hasSnapshot, snapshotBlocked, snapshotAge, snapshotCaptureAge>>
+       /\ UNCHANGED <<refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
                       lastFilterOk, failedOpen, servedExpired, refusedValid>>
 
 \* Guard provenance: failed block / mark_if_absent returns Err (or Ok(false)) before
@@ -202,8 +242,9 @@ LocalBlockFail(h) ==
            /\ epoch' = nextEpoch
            /\ locallyBlocked' = [locallyBlocked EXCEPT ![h] = nextEpoch]
            /\ UNCHANGED <<dbBlocked, localCommitted, evictedAtEpoch, hasSnapshot,
-                          snapshotBlocked, snapshotAge, refreshInflight, refreshStartEpoch,
-                          refreshSnapshot, lastFilterOk, failedOpen, servedExpired, refusedValid>>
+                          snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                          refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
+                          lastFilterOk, failedOpen, servedExpired, refusedValid>>
        ELSE
            UNCHANGED vars
 
@@ -213,14 +254,18 @@ ExternalBlockCommit(h) ==
     /\ h \notin dbBlocked
     /\ dbBlocked' = dbBlocked \cup {h}
     /\ UNCHANGED <<localCommitted, epoch, evictedAtEpoch, locallyBlocked, hasSnapshot,
-                   snapshotBlocked, snapshotAge, refreshInflight, refreshStartEpoch,
-                   refreshSnapshot, lastFilterOk, failedOpen, servedExpired, refusedValid>>
+                   snapshotBlocked, snapshotAge, snapshotCaptureAge,
+                   refreshInflight, refreshStartEpoch, refreshAge, refreshSnapshot,
+                   lastFilterOk, failedOpen, servedExpired, refusedValid>>
 
-\* Monotonic clock tick advancing snapshot age toward TTL.
+\* Monotonic clock tick advancing installed snapshot age and/or in-flight refresh age toward TTL.
 Tick ==
-    /\ hasSnapshot
-    /\ snapshotAge < TTL
-    /\ snapshotAge' = snapshotAge + 1
+    /\ (hasSnapshot /\ (snapshotAge < TTL \/ snapshotCaptureAge < TTL))
+       \/ (refreshInflight /\ refreshAge < TTL)
+    /\ snapshotAge' = IF hasSnapshot /\ snapshotAge < TTL THEN snapshotAge + 1 ELSE snapshotAge
+    /\ snapshotCaptureAge' = IF hasSnapshot /\ snapshotCaptureAge < TTL
+                             THEN snapshotCaptureAge + 1 ELSE snapshotCaptureAge
+    /\ refreshAge' = IF refreshInflight /\ refreshAge < TTL THEN refreshAge + 1 ELSE refreshAge
     /\ UNCHANGED <<dbBlocked, localCommitted, epoch, evictedAtEpoch, locallyBlocked,
                    hasSnapshot, snapshotBlocked, refreshInflight, refreshStartEpoch,
                    refreshSnapshot, lastFilterOk, failedOpen, servedExpired, refusedValid>>
@@ -229,6 +274,7 @@ Next ==
     \/ FilterFast
     \/ RefreshStart
     \/ RefreshOk
+    \/ RefreshExpired
     \/ RefreshFail
     \/ \E h \in Hashes : LocalBlockCommit(h)
     \/ \E h \in Hashes : LocalBlockFail(h)
@@ -241,6 +287,7 @@ Spec ==
     /\ WF_vars(Tick)
     /\ WF_vars(RefreshStart)
     /\ SF_vars(RefreshOk)
+    /\ WF_vars(RefreshExpired)
 
 \* ---- Safety invariants ----
 
@@ -265,7 +312,12 @@ NeverRefusesValid ==
     ~refusedValid
 
 SnapshotAgeBounded ==
-    snapshotAge <= TTL
+    /\ snapshotAge <= TTL
+    /\ snapshotCaptureAge <= TTL
+    /\ refreshAge <= TTL
+
+SnapshotClockedFromCapture ==
+    hasSnapshot => snapshotAge = snapshotCaptureAge
 
 Safety ==
     /\ LocalBlocksNeverLost
@@ -275,6 +327,7 @@ Safety ==
     /\ ExpiredSnapshotNotServed
     /\ NeverRefusesValid
     /\ SnapshotAgeBounded
+    /\ SnapshotClockedFromCapture
 
 \* ---- Liveness properties ----
 

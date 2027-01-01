@@ -23,6 +23,8 @@ def state(v):
     ):
         return "A locally committed block is missing from the active cache"
     if v["refreshInflight"]:
+        if v["refreshAge"] >= 2:
+            return "A slow refresh already exceeded the 60s TTL and will fail closed"
         if v["refreshStartEpoch"] < v["evictedAtEpoch"]:
             return "A refresh is in flight and will retry after cap eviction"
         return "A single-flight refresh is reading the filter from PostgreSQL"
@@ -47,9 +49,13 @@ def step(action, from_, to):
             return "triage refuses a valid refresh request"
         return "triage starts a single-flight filter read from PostgreSQL"
     if action == "RefreshOk":
+        if to["servedExpired"]:
+            return "a slow read is clocked from install and serves an already-expired snapshot"
         if to["refreshInflight"]:
             return "a stale read after cap eviction is discarded and retried"
-        return "PostgreSQL returns the filter and triage installs a fresh snapshot"
+        return "PostgreSQL returns the filter within TTL and triage installs a capture-clocked snapshot"
+    if action == "RefreshExpired":
+        return "a slow read exceeds TTL before returning and fails closed without installing"
     if action == "RefreshFail":
         if to["failedOpen"]:
             return "a read error installs an empty snapshot instead of failing closed"

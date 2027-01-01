@@ -257,6 +257,8 @@ struct Harness {
     local_committed: BTreeSet<InfoHash>,
     inflight_task: Option<JoinHandle<Result<Vec<InfoHash>, DhtLookupError>>>,
     refresh_start_epoch: u64,
+    refresh_started_at: Option<Instant>,
+    snapshot_captured_at: Option<Instant>,
     last_filter_ok: bool,
 }
 
@@ -282,6 +284,8 @@ impl Harness {
             local_committed: BTreeSet::new(),
             inflight_task: None,
             refresh_start_epoch: 0,
+            refresh_started_at: None,
+            snapshot_captured_at: None,
             last_filter_ok: false,
         }
     }
@@ -305,6 +309,31 @@ impl Harness {
         };
         let now = self.runtime.block_on(async { Instant::now() });
         let elapsed = now.saturating_duration_since(loaded_at);
+        (elapsed.as_secs() / TICK.as_secs()).min(self.ttl)
+    }
+
+    fn snapshot_capture_age_ticks(&self) -> u64 {
+        let info = self.cache.inspect_for_test();
+        if !info.has_snapshot {
+            return 0;
+        }
+        let Some(captured_at) = self.snapshot_captured_at else {
+            return 0;
+        };
+        let now = self.runtime.block_on(async { Instant::now() });
+        let elapsed = now.saturating_duration_since(captured_at);
+        (elapsed.as_secs() / TICK.as_secs()).min(self.ttl)
+    }
+
+    fn refresh_age_ticks(&self) -> u64 {
+        if self.inflight_task.is_none() {
+            return 0;
+        }
+        let Some(started_at) = self.refresh_started_at else {
+            return 0;
+        };
+        let now = self.runtime.block_on(async { Instant::now() });
+        let elapsed = now.saturating_duration_since(started_at);
         (elapsed.as_secs() / TICK.as_secs()).min(self.ttl)
     }
 
@@ -351,7 +380,10 @@ impl Harness {
             "has_snapshot": info.has_snapshot,
             "snapshot_blocked": self.snapshot_blocked_ids(),
             "snapshot_age": self.snapshot_age_ticks(),
+            "snapshot_capture_age": self.snapshot_capture_age_ticks(),
             "refresh_inflight": self.inflight_task.is_some(),
+            "refresh_age": self.refresh_age_ticks(),
+            "last_filter_ok": self.last_filter_ok,
             "failed_open": false,
             "served_expired": false,
             "refused_valid": false,
@@ -398,8 +430,10 @@ impl Harness {
             "hasSnapshot": info.has_snapshot,
             "snapshotBlocked": snapshot_blocked,
             "snapshotAge": self.snapshot_age_ticks(),
+            "snapshotCaptureAge": self.snapshot_capture_age_ticks(),
             "refreshInflight": self.inflight_task.is_some(),
             "refreshStartEpoch": self.refresh_start_epoch,
+            "refreshAge": self.refresh_age_ticks(),
             "refreshSnapshot": self.source.captured_names(),
             "lastFilterOk": self.last_filter_ok,
             "failedOpen": false,
@@ -430,6 +464,14 @@ impl Harness {
             }
         }
         if info.has_snapshot {
+            let age = self.snapshot_age_ticks();
+            let capture_age = self.snapshot_capture_age_ticks();
+            if age != capture_age {
+                return Err(Refusal::new(
+                    "snapshot age diverged from capture age",
+                    format!("snapshot_age={age}, capture_age={capture_age}"),
+                ));
+            }
             let snap_ids: BTreeSet<usize> = self.snapshot_blocked_ids().into_iter().collect();
             for &id in &snap_ids {
                 if !db.contains(&hash_by_id(id)) {
@@ -528,6 +570,7 @@ fn play(history: &History) -> Result<Played, Refusal> {
                 }
                 let was_expired = info.has_snapshot;
                 h.refresh_start_epoch = info.epoch;
+                h.refresh_started_at = Some(h.runtime.block_on(async { Instant::now() }));
                 let cache = Arc::clone(&h.cache);
                 let handle = h
                     .runtime
@@ -553,14 +596,50 @@ fn play(history: &History) -> Result<Played, Refusal> {
                 if h.inflight_task.is_none() {
                     continue;
                 }
+                let refresh_age = h.refresh_age_ticks();
                 let pending = h.source.take_pending_read().expect("pending read");
                 let info_before = h.cache.inspect_for_test();
+                let filter = build_filter(&pending.captured_db);
+                if refresh_age >= h.ttl {
+                    let handle = h.inflight_task.take().unwrap();
+                    pending.reply.send(Ok(filter)).unwrap();
+                    let res = h.runtime.block_on(handle).expect("join");
+                    if !matches!(res, Err(DhtLookupError::NoAnswer { .. })) {
+                        return Err(Refusal::new(
+                            "slow refresh exceeding TTL did not fail closed",
+                            format!("{res:?}"),
+                        ));
+                    }
+                    let info_after = h.cache.inspect_for_test();
+                    if info_after.has_snapshot != info_before.has_snapshot
+                        || info_after.loaded_at != info_before.loaded_at
+                    {
+                        return Err(Refusal::new(
+                            "slow refresh exceeding TTL mutated snapshot",
+                            format!("before={info_before:?}, after={info_after:?}"),
+                        ));
+                    }
+                    h.refresh_started_at = None;
+                    h.refresh_start_epoch = 0;
+                    h.last_filter_ok = false;
+                    seen.mark(
+                        true,
+                        "slow refresh exceeding TTL discarded and failed closed",
+                    );
+                    h.check_invariants()?;
+                    lean_states.push(h.observe_lean());
+                    tla_trace.push(json!({
+                        "action": "RefreshExpired",
+                        "state": h.observe_tla(),
+                    }));
+                    continue;
+                }
+
                 let had_concurrent_local = info_before
                     .locally_blocked
                     .values()
                     .any(|&ep| ep > h.refresh_start_epoch);
                 let will_retry = h.refresh_start_epoch < info_before.evicted_at_epoch;
-                let filter = build_filter(&pending.captured_db);
                 pending.reply.send(Ok(filter)).unwrap();
                 h.settle();
                 if will_retry {
@@ -571,6 +650,7 @@ fn play(history: &History) -> Result<Played, Refusal> {
                         ));
                     }
                     h.refresh_start_epoch = h.cache.inspect_for_test().epoch;
+                    h.refresh_started_at = Some(h.runtime.block_on(async { Instant::now() }));
                     seen.mark(true, "stale refresh retried after cap eviction");
                 } else {
                     let handle = h.inflight_task.take().unwrap();
@@ -586,9 +666,23 @@ fn play(history: &History) -> Result<Played, Refusal> {
                             ));
                         }
                     }
+                    h.snapshot_captured_at = h.refresh_started_at.take();
                     h.refresh_start_epoch = 0;
                     h.last_filter_ok = true;
+                    if h.snapshot_age_ticks() != refresh_age {
+                        return Err(Refusal::new(
+                            "installed snapshot age did not match capture-time refresh age",
+                            format!(
+                                "snapshot_age={}, refresh_age={refresh_age}",
+                                h.snapshot_age_ticks()
+                            ),
+                        ));
+                    }
                     seen.mark(true, "refresh succeeded");
+                    seen.mark(
+                        refresh_age > 0,
+                        "slow refresh within TTL installed with capture-time age",
+                    );
                     seen.mark(
                         had_concurrent_local,
                         "concurrent local block preserved across stale refresh",
@@ -624,6 +718,7 @@ fn play(history: &History) -> Result<Played, Refusal> {
                         format!("before={before_has_snap}"),
                     ));
                 }
+                h.refresh_started_at = None;
                 h.refresh_start_epoch = 0;
                 h.last_filter_ok = false;
                 seen.mark(true, "refresh failed closed");
@@ -707,11 +802,20 @@ fn play(history: &History) -> Result<Played, Refusal> {
             }
             Op::Tick => {
                 let info = h.cache.inspect_for_test();
-                if !info.has_snapshot || h.snapshot_age_ticks() >= h.ttl {
+                let snap_can_tick = info.has_snapshot && h.snapshot_age_ticks() < h.ttl;
+                let refresh_can_tick = h.inflight_task.is_some() && h.refresh_age_ticks() < h.ttl;
+                if !snap_can_tick && !refresh_can_tick {
                     continue;
                 }
                 h.runtime.block_on(tokio::time::advance(TICK));
-                seen.mark(h.snapshot_age_ticks() >= h.ttl, "snapshot expired on tick");
+                seen.mark(
+                    info.has_snapshot && h.snapshot_age_ticks() >= h.ttl,
+                    "snapshot expired on tick",
+                );
+                seen.mark(
+                    h.inflight_task.is_some() && h.refresh_age_ticks() >= h.ttl,
+                    "inflight refresh expired on tick",
+                );
                 h.check_invariants()?;
                 lean_states.push(h.observe_lean());
                 tla_trace.push(json!({
@@ -803,12 +907,15 @@ fn randomized_cached_filter_sequences_preserve_all_invariants() {
             ("initial or post-eviction refresh started", 1),
             ("expired TTL refresh started", 1),
             ("refresh succeeded", 1),
+            ("slow refresh within TTL installed with capture-time age", 1),
+            ("slow refresh exceeding TTL discarded and failed closed", 1),
             ("refresh failed closed", 1),
             ("local block committed", 1),
             ("local mark_if_absent committed", 1),
             ("failed local block did not pollute cache", 1),
             ("external block committed", 1),
             ("snapshot expired on tick", 1),
+            ("inflight refresh expired on tick", 1),
             ("local block committed during inflight refresh", 1),
             ("concurrent local block preserved across stale refresh", 1),
             ("local override cap evicted", 1),
@@ -818,19 +925,25 @@ fn randomized_cached_filter_sequences_preserve_all_invariants() {
     assert_eq!((report.tests, report.iterations), (128, 128));
     assert!(!report.stopped_by_budget && report.discarded == 0);
 
-    // Deterministic regression sequence exercising concurrent stale refresh, cap eviction
-    // retry, failed local write, refresh failure, and TTL expiry in one trace.
+    // Deterministic regression sequence exercising slow reads (both within TTL and exceeding
+    // TTL), concurrent stale refresh, cap eviction retry, failed local write, refresh failure,
+    // and capture-time TTL expiry in one trace.
     let regression = History {
-        ttl: 1,
+        ttl: 2,
         max_local: 1,
         ops: vec![
             Op::RefreshStart,
+            Op::Tick,
+            Op::Tick,
+            Op::RefreshOk, // Exceeds TTL -> discarded & failed closed
+            Op::RefreshStart,
             Op::LocalBlockCommit(0),
             Op::LocalBlockFail(1),
-            Op::RefreshOk,
+            Op::Tick,      // Slow read within TTL (age 1 of 2)
+            Op::RefreshOk, // Installed with capture-time age 1
             Op::FilterFast,
             Op::ExternalBlockCommit(2),
-            Op::Tick,
+            Op::Tick, // Capture-time age reaches TTL (2) after 1 more tick
             Op::RefreshStart,
             Op::RefreshFail,
             Op::RefreshStart,
@@ -851,7 +964,7 @@ fn randomized_cached_filter_sequences_preserve_all_invariants() {
 /// `CachedBlockedTorrents` and cross-checks EVERY trace against BOTH Everystate
 /// (`CachedBlockFilter.tla`, `-hidden 0`) and Lean 4 (`Conformance/CachedBlockFilter.lean`),
 /// plus negative controls proving both checkers reject lost local blocks, uncommitted
-/// overrides, and fail-open errors.
+/// overrides, fail-open errors, and clocking from install instead of capture.
 #[test]
 #[ignore = "the release job runs generated cached_block_filter histories with Everystate and Lean"]
 fn cached_block_filter_histories_conform_to_everystate_and_lean() {
@@ -884,12 +997,15 @@ fn cached_block_filter_histories_conform_to_everystate_and_lean() {
             ("initial or post-eviction refresh started", 1),
             ("expired TTL refresh started", 1),
             ("refresh succeeded", 1),
+            ("slow refresh within TTL installed with capture-time age", 1),
+            ("slow refresh exceeding TTL discarded and failed closed", 1),
             ("refresh failed closed", 1),
             ("local block committed", 1),
             ("local mark_if_absent committed", 1),
             ("failed local block did not pollute cache", 1),
             ("external block committed", 1),
             ("snapshot expired on tick", 1),
+            ("inflight refresh expired on tick", 1),
             ("local block committed during inflight refresh", 1),
             ("concurrent local block preserved across stale refresh", 1),
             ("local override cap evicted", 1),
@@ -984,5 +1100,41 @@ fn cached_block_filter_histories_conform_to_everystate_and_lean() {
             .unwrap_or_else(PoisonError::into_inner)
             .accepts(&fail_open.lean_states),
         "Lean must reject failing open on refresh error"
+    );
+
+    // 4. Corrupt a slow read within TTL so it clocks from install (`snapshot_age = 0` when
+    // `snapshot_capture_age = 1`).
+    let slow_sample = play(&History {
+        ttl: 2,
+        max_local: 1,
+        ops: vec![Op::RefreshStart, Op::Tick, Op::RefreshOk, Op::FilterFast],
+    })
+    .expect("slow sample history");
+    assert!(everystate_allows(&slow_sample).is_ok());
+    assert!(lean
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .accepts(&slow_sample.lean_states));
+
+    let mut clocked_from_install = Played {
+        seen: Seen::nothing(),
+        lean_states: slow_sample.lean_states.clone(),
+        tla_trace: slow_sample.tla_trace.clone(),
+        ttl: slow_sample.ttl,
+        max_local: slow_sample.max_local,
+        max_epoch: slow_sample.max_epoch,
+    };
+    clocked_from_install.lean_states[3]["snapshot_age"] = json!(0);
+    clocked_from_install.tla_trace[3]["state"]["snapshotAge"] = json!(0);
+    assert!(
+        everystate_allows(&clocked_from_install).is_err(),
+        "Everystate must reject clocking snapshot freshness from install instead of capture"
+    );
+    assert!(
+        !lean
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .accepts(&clocked_from_install.lean_states),
+        "Lean must reject clocking snapshot freshness from install instead of capture"
     );
 }
