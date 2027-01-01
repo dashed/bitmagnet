@@ -396,6 +396,7 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     );
     register_tried_info_hashes_metrics(&source);
     register_already_asked_metrics(&source);
+    register_block_filter_metrics(&source);
     let nodes_dropped = source.clone();
     register_computed_counter(
         "bitmagnet_dht_crawler_nodes_dropped_total",
@@ -465,6 +466,47 @@ fn register_already_asked_metrics(source: &WriterSnapshotSource) {
     );
 }
 
+fn register_block_filter_metrics(source: &WriterSnapshotSource) {
+    let cache_hits = source.clone();
+    register_computed_counter(
+        "bitmagnet_dht_crawler_block_filter_cache_hits_total",
+        "Total number of triage block-filter lookups satisfied from the in-memory Bloom filter cache.",
+        move || cache_hits.snapshot().downstream.block_filter.cache_hits,
+    );
+    let refreshes = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_block_filter_refreshes_total",
+        "Total number of blocked-torrents Bloom filter reloads from PostgreSQL, by outcome.",
+        ["outcome"],
+        move || {
+            let block_filter = refreshes.snapshot().downstream.block_filter;
+            [
+                (["ok"], block_filter.refreshes_ok),
+                (["error"], block_filter.refreshes_error),
+                (["stale_discarded"], block_filter.refreshes_stale_discarded),
+            ]
+        },
+    );
+    register_snapshot_gauge(
+        source,
+        "bitmagnet_dht_crawler_block_filter_local_overrides",
+        "Current number of locally committed blocked-torrent overrides held in RAM.",
+        |snapshot| snapshot.downstream.block_filter.local_overrides as f64,
+    );
+    let evictions = source.clone();
+    register_computed_counter(
+        "bitmagnet_dht_crawler_block_filter_local_override_evictions_total",
+        "Total number of cap-overflow evictions that cleared local blocked-torrent overrides and forced a reload.",
+        move || {
+            evictions
+                .snapshot()
+                .downstream
+                .block_filter
+                .local_override_evictions
+        },
+    );
+}
+
 fn waiting_seconds(waits: Option<Duration>) -> f64 {
     waits.unwrap_or_default().as_secs_f64()
 }
@@ -528,9 +570,7 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
         },
     ];
     let source = source.clone();
-    register_computed_gauges(metrics, "stage", move || {
-        source.snapshot().downstream.places.by_stage()
-    });
+    register_computed_gauges(metrics, "stage", move || source.snapshot().stage_places());
 }
 
 fn register_snapshot_gauge<F>(source: &WriterSnapshotSource, name: &str, help: &str, value: F)
@@ -623,7 +663,8 @@ mod tests {
         NodeHandoverStats, NotAskedSnapshot,
     };
     use bitmagnet_dht_crawler::{
-        DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
+        CachedBlockedTorrentsStats, DhtBudgetStats,
+        DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
         DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtInfoHashTriageStats,
         DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
@@ -641,6 +682,18 @@ mod tests {
         downstream.request_meta_info.request_attempts_no_memory = 67;
         downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
         let mut maintenance = DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+            sample_infohashes_places: DhtCrawlerStagePlaces {
+                free: 12,
+                working: 14,
+                held_back: 16,
+                handing_on: 18,
+                works_ended: 20,
+                work_time: Duration::from_millis(22_500),
+                held_back_time: Duration::from_millis(24_250),
+                hand_on_time: Duration::from_millis(26_750),
+                in_queue: 28,
+                queue_limit: 30,
+            },
             node_handover: NodeHandoverStats {
                 offered: 100,
                 queued: 57,
@@ -714,6 +767,14 @@ mod tests {
                 budget: DhtBudgetStats {
                     held: 59,
                     waits: 61,
+                },
+                block_filter: CachedBlockedTorrentsStats {
+                    cache_hits: 127,
+                    refreshes_ok: 131,
+                    refreshes_error: 137,
+                    refreshes_stale_discarded: 139,
+                    local_overrides: 149,
+                    local_override_evictions: 151,
                 },
                 peers_not_asked: NotAskedSnapshot {
                     waiting: 89,
@@ -898,6 +959,16 @@ mod tests {
             "bitmagnet_dht_crawler_torrents_too_slow 23",
             "bitmagnet_dht_crawler_torrents_not_saved_seconds 29",
             "bitmagnet_dht_crawler_sources_not_saved_seconds 0",
+            "bitmagnet_dht_crawler_free_places{stage=\"sample_infohashes\"} 12",
+            "bitmagnet_dht_crawler_working_places{stage=\"sample_infohashes\"} 14",
+            "bitmagnet_dht_crawler_held_back_places{stage=\"sample_infohashes\"} 16",
+            "bitmagnet_dht_crawler_handing_on_places{stage=\"sample_infohashes\"} 18",
+            "bitmagnet_dht_crawler_works_ended{stage=\"sample_infohashes\"} 20",
+            "bitmagnet_dht_crawler_work_seconds{stage=\"sample_infohashes\"} 22.5",
+            "bitmagnet_dht_crawler_held_back_seconds{stage=\"sample_infohashes\"} 24.25",
+            "bitmagnet_dht_crawler_hand_on_seconds{stage=\"sample_infohashes\"} 26.75",
+            "bitmagnet_dht_crawler_in_queue{stage=\"sample_infohashes\"} 28",
+            "bitmagnet_dht_crawler_queue_limit{stage=\"sample_infohashes\"} 30",
             "bitmagnet_dht_crawler_free_places{stage=\"request_meta_info\"} 23",
             "bitmagnet_dht_crawler_working_places{stage=\"request_meta_info\"} 29",
             "bitmagnet_dht_crawler_held_back_places{stage=\"request_meta_info\"} 47",
@@ -931,6 +1002,12 @@ mod tests {
             "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"ping\"} 111",
             "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"sample_infohashes\"} 113",
             "bitmagnet_dht_crawler_nodes_dropped_total 43",
+            "bitmagnet_dht_crawler_block_filter_cache_hits_total 127",
+            "bitmagnet_dht_crawler_block_filter_refreshes_total{outcome=\"ok\"} 131",
+            "bitmagnet_dht_crawler_block_filter_refreshes_total{outcome=\"error\"} 137",
+            "bitmagnet_dht_crawler_block_filter_refreshes_total{outcome=\"stale_discarded\"} 139",
+            "bitmagnet_dht_crawler_block_filter_local_overrides 149",
+            "bitmagnet_dht_crawler_block_filter_local_override_evictions_total 151",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

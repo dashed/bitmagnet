@@ -328,14 +328,7 @@ impl<To, T: Send + 'static> QueueReceiver<To, T> {
     /// For whoever wants to know how much waits in the queue. It keeps nothing open.
     #[must_use]
     pub fn length(&self) -> QueueLength {
-        let sender = self.weak_sender.clone();
-        QueueLength {
-            limit: self.receiver.max_capacity(),
-            waiting: Arc::new(move || {
-                let sender = sender.upgrade()?;
-                Some(sender.max_capacity() - sender.capacity())
-            }),
-        }
+        QueueLength::from_mpsc(self.weak_sender.clone(), self.receiver.max_capacity())
     }
 }
 
@@ -347,6 +340,18 @@ pub struct QueueLength {
 }
 
 impl QueueLength {
+    /// Tracks how many items wait in a Tokio bounded `mpsc` channel without keeping it open.
+    #[must_use]
+    pub(crate) fn from_mpsc<T: Send + 'static>(sender: mpsc::WeakSender<T>, limit: usize) -> Self {
+        Self {
+            limit,
+            waiting: Arc::new(move || {
+                let sender = sender.upgrade()?;
+                Some(sender.max_capacity() - sender.capacity())
+            }),
+        }
+    }
+
     /// How many requests have a place in the queue. If they are as many as [`Self::limit`],
     /// whoever sends one more waits. `None` once nobody can send any more.
     #[must_use]

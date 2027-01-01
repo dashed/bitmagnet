@@ -161,7 +161,7 @@ caught_by = [
 name = "the worker for samples re-reads the address after candidate check"
 file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
 edits = [
-  { old = "    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = query(remote, target).await.asked();", new = "    let _ = remote;\n    let remote = work.node().addr;\n    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = query(remote, target).await.asked();" },
+  { old = "    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = match place.wait_its_turn(admit(remote)).await {", new = "    let _ = remote;\n    let remote = work.node().addr;\n    let target = target_snapshot();\n    increment_saturating(&stats.inner.queries_started);\n    let outcome = match place.wait_its_turn(admit(remote)).await {" },
 ]
 caught_by = [
   { program = "dht", test = "node_lanes::tests::sample_worker_dispatches_to_permit_covered_ip_and_preserves_live_attribution", message = "at most one outstanding query per canonical IP; destinations=[192.0.2.2:6881, 192.0.2.2:7001]" },
@@ -171,7 +171,7 @@ caught_by = [
 name = "the worker for samples re-reads the address at dispatch"
 file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
 edits = [
-  { old = "    let outcome = query(remote, target).await.asked();", new = "    let _ = remote;\n    let outcome = query(work.node().addr, target).await.asked();" },
+  { old = "    let outcome = match place.wait_its_turn(admit(remote)).await {", new = "    let _ = remote;\n    let outcome = match place.wait_its_turn(admit(work.node().addr)).await {" },
 ]
 caught_by = [
   { program = "dht", test = "node_lanes::tests::sample_worker_dispatches_to_permit_covered_ip_when_moved_in_target_snapshot", message = "at most one outstanding query per canonical IP; destinations=[192.0.2.2:6881, 192.0.2.2:7002]" },

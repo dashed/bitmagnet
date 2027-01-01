@@ -54,12 +54,13 @@ use crate::lookup_end::Lookups;
 use crate::search::{Search, SearchEnd};
 use crate::stage::{StageStop, SupervisorStop};
 use crate::{
-    random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
-    DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
-    DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
-    DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
-    DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
+    random_metainfo_peer_id, CachedBlockedTorrentsStats, DhtBudgetStats, DhtCrawlerAppProjection,
+    DhtCrawlerAppProjectionError, DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle,
+    DhtCrawlerDownstreamWorkers, DhtCrawlerStagePlaces, DhtGetPeersWorkerExit,
+    DhtGetPeersWorkerStats, DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit,
+    DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit,
+    DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
+    DhtScrapeWorkerExit, DhtScrapeWorkerStats,
 };
 
 use DhtCrawlerPipelineDownstreamChild as Stage;
@@ -286,6 +287,7 @@ pub struct DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
     pub ping: DhtDiscoveredNodePingStats,
     pub find_node: DhtDiscoveredNodeFindStats,
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStats,
+    pub sample_infohashes_places: DhtCrawlerStagePlaces,
     pub node_handover: NodeHandoverStats,
     pub tried_info_hashes: DhtTriedInfoHashesCounts,
     pub oldest_find: DhtOldestNodeFindProducerStats,
@@ -305,6 +307,8 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_source: DhtPersistSourceWorkerStats,
     /// The memory for what peers have sent.
     pub budget: DhtBudgetStats,
+    /// In-memory cached blocked-torrents Bloom filter metrics.
+    pub block_filter: CachedBlockedTorrentsStats,
     /// The peers that were not asked for metadata.
     pub peers_not_asked: NotAskedSnapshot,
     pub places: DhtCrawlerPipelinePlaces,
@@ -324,7 +328,7 @@ pub struct DhtCrawlerPipelinePlaces {
 impl DhtCrawlerPipelinePlaces {
     /// Each stage by its name, in the order in which a new torrent goes through them.
     #[must_use]
-    pub const fn by_stage(&self) -> [(&'static str, DhtCrawlerStagePlaces); 6] {
+    pub(crate) const fn by_stage(&self) -> [(&'static str, DhtCrawlerStagePlaces); 6] {
         [
             ("triage", self.triage),
             ("get_peers", self.get_peers),
@@ -416,6 +420,26 @@ pub struct DhtCrawlerPipelineObservabilitySnapshot {
 }
 
 impl DhtCrawlerPipelineObservabilitySnapshot {
+    /// Every instrumented crawler stage by its name, in the order in which work flows through
+    /// the pipeline (`sample_infohashes` followed by the six downstream stages).
+    #[must_use]
+    pub const fn stage_places(&self) -> [(&'static str, DhtCrawlerStagePlaces); 7] {
+        let [triage, get_peers, request_meta_info, persist_torrent, scrape, persist_source] =
+            self.downstream.places.by_stage();
+        [
+            (
+                "sample_infohashes",
+                self.maintenance.sample_infohashes_places,
+            ),
+            triage,
+            get_peers,
+            request_meta_info,
+            persist_torrent,
+            scrape,
+            persist_source,
+        ]
+    }
+
     /// Whether the pipeline is live, fully started, and within the outbound DHT
     /// success-freshness policy.
     ///
@@ -485,6 +509,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                sample_infohashes_places: self.maintenance.sample_infohashes_worker.places(),
                 node_handover: self.maintenance.node_handover.snapshot(),
                 tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
@@ -500,6 +525,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
                 budget: self.downstream.budget.stats(),
+                block_filter: self.downstream.block_filter.snapshot(),
                 peers_not_asked: self.downstream.peers_not_asked.snapshot(),
                 places: self.downstream.places(),
             },
@@ -3122,6 +3148,7 @@ mod tests {
                     ping: DhtDiscoveredNodePingStats::default(),
                     find_node: DhtDiscoveredNodeFindStats::default(),
                     sample_infohashes_worker: DhtSampleInfoHashesWorkerStats::default(),
+                    sample_infohashes_places: initial.maintenance.sample_infohashes_places,
                     node_handover: NodeHandoverStats::default(),
                     tried_info_hashes: DhtTriedInfoHashesCounts::default(),
                     oldest_find: DhtOldestNodeFindProducerStats::default(),
@@ -3140,11 +3167,12 @@ mod tests {
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
                     budget: DhtBudgetStats::default(),
+                    block_filter: CachedBlockedTorrentsStats::default(),
                     peers_not_asked: NotAskedSnapshot::default(),
                     places: initial.downstream.places,
                 }
             );
-            for (stage, places) in initial.downstream.places.by_stage() {
+            for (stage, places) in initial.stage_places() {
                 assert!(places.free > 0, "{stage}");
                 let idle = DhtCrawlerStagePlaces {
                     free: places.free,

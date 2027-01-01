@@ -958,6 +958,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                block_filter: Default::default(),
                 info_checks: Default::default(),
                 second_tries: None,
                 peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
@@ -1495,6 +1496,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            block_filter: self.stats.block_filter.snapshot(),
             peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }

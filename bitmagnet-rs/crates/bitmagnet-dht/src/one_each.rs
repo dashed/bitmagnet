@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
 
+use crate::queue::QueueLength;
+
 /// Why an item was not queued.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum NotQueued {
@@ -234,6 +236,13 @@ impl<K: Copy + Eq + Hash, T> Lane<K, T> {
             permits: Permits::none(),
             ..self.clone()
         }
+    }
+}
+
+impl<K: Copy + Eq + Hash + Send + 'static, T: Send + 'static> Lane<K, T> {
+    /// How many items wait in this lane, without keeping the lane open.
+    pub(crate) fn length(&self) -> QueueLength {
+        QueueLength::from_mpsc(self.queue.downgrade(), self.queue.max_capacity())
     }
 }
 

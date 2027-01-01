@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{
@@ -22,14 +23,16 @@ use bitmagnet_dht::{
 };
 
 use crate::budget::{Budget, HELD_LIMIT};
+use crate::cached_blocked_torrents::DEFAULT_REFRESH_INTERVAL;
 use crate::closer_nodes::DhtGetPeersMoreNodes;
 use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
-    dht_request_meta_info_channel_with_capacity, CachedBlockedTorrents, DhtCrawlerPipelinePlaces,
-    DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    dht_request_meta_info_channel_with_capacity, CachedBlockedTorrents,
+    CachedBlockedTorrentsStatsHandle, DhtCrawlerPipelinePlaces, DhtGetPeersWorker,
+    DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
     DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPeerWireMetaInfoRequester,
     DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
@@ -65,6 +68,7 @@ pub struct DhtCrawlerDownstreamConfig {
     pub request_meta_info_lane:
         DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<RequestMetaInfoStage>>,
     pub triage: DhtInfoHashTriageConfig,
+    pub block_filter_refresh_interval: Duration,
     pub persist_torrent: DhtPersistTorrentWorkerConfig,
     pub metainfo_requester: DhtPeerWireMetaInfoRequesterConfig,
 }
@@ -91,6 +95,7 @@ impl Default for DhtCrawlerDownstreamConfig {
                 ),
             },
             triage: DhtInfoHashTriageConfig::default(),
+            block_filter_refresh_interval: DEFAULT_REFRESH_INTERVAL,
             persist_torrent: DhtPersistTorrentWorkerConfig::default(),
             metainfo_requester: DhtPeerWireMetaInfoRequesterConfig::default(),
         }
@@ -98,7 +103,7 @@ impl Default for DhtCrawlerDownstreamConfig {
 }
 
 impl DhtCrawlerDownstreamConfig {
-    /// Validate every Tokio-backed route bound before constructing any queue.
+    /// Validate every Tokio-backed route bound and positive cache TTL before constructing any queue.
     pub fn validate(&self) -> Result<(), DhtCrawlerDownstreamConfigError> {
         for (capacity, error) in [
             (
@@ -134,16 +139,15 @@ impl DhtCrawlerDownstreamConfig {
                 return Err(error);
             }
         }
+        if self.block_filter_refresh_interval.is_zero() {
+            return Err(DhtCrawlerDownstreamConfigError::BlockFilterRefreshIntervalZero);
+        }
         Ok(())
     }
 }
 
 /// Invalid taskless downstream route policy.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "so far each of them is a capacity"
-)]
 pub enum DhtCrawlerDownstreamConfigError {
     #[error("the root triage capacity {capacity} exceeds Tokio's maximum of {maximum}")]
     RootTriageCapacityOutOfRange {
@@ -165,6 +169,8 @@ pub enum DhtCrawlerDownstreamConfigError {
         capacity: NonZeroUsize,
         maximum: usize,
     },
+    #[error("the block filter refresh interval must be positive")]
+    BlockFilterRefreshIntervalZero,
 }
 
 /// Recoverable configured-construction failure before any downstream work exists.
@@ -280,6 +286,7 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub persist_torrent: DhtPersistTorrentWorkerStatsHandle,
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
     pub(crate) budget: Budget,
+    pub(crate) block_filter: CachedBlockedTorrentsStatsHandle,
     pub(crate) peers_not_asked: NotAsked,
     pub(crate) info_checks: crate::peer_wire_meta_info_requester::InfoChecks,
     pub(crate) second_tries: Option<crate::peer_wire_meta_info_requester::SecondTries>,
@@ -403,9 +410,11 @@ impl DhtCrawlerDownstreamComposition {
 
         let scrape_discovery = discovery.clone();
 
-        let blocked = Arc::new(CachedBlockedTorrents::new(PgBlockedTorrents::new(
-            pool.clone(),
-        )));
+        let blocked = Arc::new(
+            CachedBlockedTorrents::new(PgBlockedTorrents::new(pool.clone()))
+                .with_refresh_interval(config.block_filter_refresh_interval),
+        );
+        let block_filter_stats = blocked.stats();
         let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
         let blocker: Arc<dyn DhtInfoHashBlocker> = blocked.clone();
 
@@ -498,6 +507,7 @@ impl DhtCrawlerDownstreamComposition {
                 persist_torrent: persist_torrent_stats,
                 persist_source: persist_source_stats,
                 budget,
+                block_filter: block_filter_stats,
                 peers_not_asked,
                 info_checks,
                 second_tries,
@@ -617,6 +627,18 @@ mod tests {
         );
         assert_eq!(DHT_PERSIST_TORRENT_ROUTE_CAPACITY, 1_000);
         assert_eq!(DHT_PERSIST_SOURCE_ROUTE_CAPACITY, 1_000);
+        assert_eq!(
+            defaults.block_filter_refresh_interval,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            DhtCrawlerDownstreamConfig {
+                block_filter_refresh_interval: Duration::ZERO,
+                ..defaults
+            }
+            .validate(),
+            Err(DhtCrawlerDownstreamConfigError::BlockFilterRefreshIntervalZero)
+        );
 
         let maximum = NonZeroUsize::new(DHT_CHANNEL_MAX_CAPACITY).unwrap();
         assert_eq!(
@@ -845,6 +867,7 @@ mod tests {
                 rescrape_threshold: Duration::from_secs(48 * 60 * 60),
                 ..DhtInfoHashTriageConfig::default()
             },
+            block_filter_refresh_interval: Duration::from_secs(30),
             persist_torrent: DhtPersistTorrentWorkerConfig {
                 plan_config: crate::DhtTorrentPlanConfig {
                     save_files_threshold: 500_000,

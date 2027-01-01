@@ -3,20 +3,20 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_runtime::DhtQuestionOutcome;
 use crate::node_lanes::{HeldNode, NodeToAsk};
-use crate::queue::{Maintenance, QueueInput, Triage, WentBack};
+use crate::queue::{Maintenance, QueueInput, QueueLength, Triage, WentBack};
 use crate::{
-    BeforeHandoverReserve, DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver,
-    DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
-    DhtTriedInfoHashes, DhtWhichHashesRest, InfoHash, KTable, KTableCommand, KTableNodeOption,
-    NodeHandover, NodeHandoverObserver, NodeId, RoutingNode, SampleInfoHashesResult,
-    NODE_HANDOVER_TIMEOUT,
+    BeforeHandoverReserve, DhtAddressBusy, DhtAsked, DhtCrawlerStagePlaces, DhtCrawlerTarget,
+    DhtDiscoveredNodeRouteReceiver, DhtDiscoverySender, DhtInfoHashTriageInput,
+    DhtInfoHashTriageRequest, DhtRuntimeClient, DhtTriedInfoHashes, DhtWhichHashesRest, InfoHash,
+    KTable, KTableCommand, KTableNodeOption, NodeHandover, NodeHandoverObserver, NodeId,
+    RoutingNode, SampleInfoHashesResult, NODE_HANDOVER_TIMEOUT,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -91,10 +91,206 @@ struct DhtSampleInfoHashesWorkerStatsInner {
     shutdown_recursive_nodes_dropped: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceState {
+    Working,
+    HeldBack,
+    HandingOn,
+}
+
+struct SamplePlacesTimed {
+    free: u64,
+    working: u64,
+    held_back: u64,
+    handing_on: u64,
+    works_ended: u64,
+    until: tokio::time::Instant,
+    work_time: Duration,
+    held_back_time: Duration,
+    hand_on_time: Duration,
+    queue: Option<QueueLength>,
+}
+
+impl SamplePlacesTimed {
+    fn new(limit: NonZeroUsize) -> Self {
+        Self {
+            free: u64::try_from(limit.get()).unwrap_or(u64::MAX),
+            working: 0,
+            held_back: 0,
+            handing_on: 0,
+            works_ended: 0,
+            until: tokio::time::Instant::now(),
+            work_time: Duration::ZERO,
+            held_back_time: Duration::ZERO,
+            hand_on_time: Duration::ZERO,
+            queue: None,
+        }
+    }
+
+    fn count_until(&mut self, now: tokio::time::Instant) {
+        let passed = now.saturating_duration_since(self.until);
+        self.until += passed;
+        for (time, places) in [
+            (&mut self.work_time, self.working),
+            (&mut self.held_back_time, self.held_back),
+            (&mut self.hand_on_time, self.handing_on),
+        ] {
+            let places = u32::try_from(places).unwrap_or(u32::MAX);
+            *time = time.saturating_add(passed.saturating_mul(places));
+        }
+    }
+
+    fn start(&mut self) {
+        debug_assert!(self.free > 0, "started a sample task with no free place");
+        self.free -= 1;
+        self.working += 1;
+    }
+
+    fn hold_back(&mut self, state: &mut PlaceState) {
+        if *state == PlaceState::Working {
+            *state = PlaceState::HeldBack;
+            self.working -= 1;
+            self.held_back += 1;
+        }
+    }
+
+    fn go_on(&mut self, state: &mut PlaceState) {
+        if *state == PlaceState::HeldBack {
+            *state = PlaceState::Working;
+            self.held_back -= 1;
+            self.working += 1;
+        }
+    }
+
+    fn only_hands_on(&mut self, state: &mut PlaceState) {
+        self.go_on(state);
+        if *state == PlaceState::Working {
+            *state = PlaceState::HandingOn;
+            self.working -= 1;
+            self.works_ended = self.works_ended.saturating_add(1);
+            self.handing_on += 1;
+        }
+    }
+
+    fn end(&mut self, state: &mut PlaceState) {
+        self.only_hands_on(state);
+        debug_assert_eq!(*state, PlaceState::HandingOn);
+        self.handing_on -= 1;
+        self.free += 1;
+    }
+
+    fn places(&self) -> DhtCrawlerStagePlaces {
+        let queue = self.queue.as_ref();
+        let in_queue = queue.and_then(QueueLength::waiting).unwrap_or(0);
+        DhtCrawlerStagePlaces {
+            free: self.free,
+            working: self.working,
+            held_back: self.held_back,
+            handing_on: self.handing_on,
+            works_ended: self.works_ended,
+            work_time: self.work_time,
+            held_back_time: self.held_back_time,
+            hand_on_time: self.hand_on_time,
+            in_queue: u64::try_from(in_queue).unwrap_or(u64::MAX),
+            queue_limit: u64::try_from(queue.map_or(0, QueueLength::limit)).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SamplePlaces(Arc<OnceLock<Mutex<SamplePlacesTimed>>>);
+
+impl SamplePlaces {
+    fn begin(&self, limit: NonZeroUsize) {
+        let is_new = self
+            .0
+            .set(Mutex::new(SamplePlacesTimed::new(limit)))
+            .is_ok();
+        assert!(is_new, "sample_infohashes places have already begun");
+    }
+
+    fn takes_from(&self, queue: QueueLength) {
+        self.open().queue = Some(queue);
+    }
+
+    fn places(&self) -> DhtCrawlerStagePlaces {
+        if self.0.get().is_none() {
+            return DhtCrawlerStagePlaces::default();
+        }
+        self.open().places()
+    }
+
+    fn start(&self) -> SamplePlaceGuard {
+        self.open().start();
+        SamplePlaceGuard {
+            places: self.clone(),
+            state: PlaceState::Working,
+        }
+    }
+
+    fn hold_back(&self, state: &mut PlaceState) {
+        self.open().hold_back(state);
+    }
+
+    fn go_on(&self, state: &mut PlaceState) {
+        self.open().go_on(state);
+    }
+
+    fn only_hands_on(&self, state: &mut PlaceState) {
+        self.open().only_hands_on(state);
+    }
+
+    fn end(&self, state: &mut PlaceState) {
+        self.open().end(state);
+    }
+
+    fn open(&self) -> MutexGuard<'_, SamplePlacesTimed> {
+        let timed = self
+            .0
+            .get()
+            .expect("whoever makes a sample_infohashes worker begins its places");
+        let mut timed = timed.lock().unwrap_or_else(PoisonError::into_inner);
+        timed.count_until(tokio::time::Instant::now());
+        timed
+    }
+}
+
+struct SamplePlaceGuard {
+    places: SamplePlaces,
+    state: PlaceState,
+}
+
+impl SamplePlaceGuard {
+    async fn wait_its_turn<T>(&mut self, turn: impl Future<Output = T>) -> T {
+        struct Waits<'a>(&'a mut SamplePlaceGuard);
+
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                self.0.places.go_on(&mut self.0.state);
+            }
+        }
+
+        self.places.hold_back(&mut self.state);
+        let _waits = Waits(self);
+        turn.await
+    }
+
+    fn only_hands_on(&mut self) {
+        self.places.only_hands_on(&mut self.state);
+    }
+}
+
+impl Drop for SamplePlaceGuard {
+    fn drop(&mut self) {
+        self.places.end(&mut self.state);
+    }
+}
+
 /// Cloneable, sender-free view of `sample_infohashes` worker counters.
 #[derive(Clone, Default)]
 pub struct DhtSampleInfoHashesWorkerStatsHandle {
     inner: Arc<DhtSampleInfoHashesWorkerStatsInner>,
+    places: SamplePlaces,
 }
 
 /// One non-transactional snapshot of monotonic worker counters.
@@ -142,6 +338,12 @@ pub struct DhtSampleInfoHashesWorkerStats {
 }
 
 impl DhtSampleInfoHashesWorkerStatsHandle {
+    /// Transactionally consistent stage-places snapshot for `sample_infohashes`.
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.places.places()
+    }
+
     /// Read each saturating counter independently with relaxed ordering.
     ///
     /// Cross-field conservation is guaranteed only after normal worker exit.
@@ -285,12 +487,18 @@ impl DhtSampleInfoHashesWorker {
         let target = self.target.clone();
         let tried = self.tried.clone();
         self.core
-            .run_with(
+            .run_with_admission(
                 shutdown,
                 move || target.current(),
-                move |remote, target| {
+                move |remote| {
                     let client = client.clone();
-                    async move { client.sample_infohashes(remote, target).await }
+                    async move { client.admit(remote).await }
+                },
+                move |query, target| async move {
+                    query
+                        .sample_infohashes(target)
+                        .await
+                        .map_or_else(DhtAsked::NoAnswer, DhtAsked::Answer)
                 },
                 move |info_hash, sender| tried.goes_on(info_hash, sender),
                 Instant::now,
@@ -344,6 +552,7 @@ impl DhtSampleInfoHashesWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtSampleInfoHashesWorkerStatsHandle,
     ) -> Self {
+        stats.places.begin(max_inflight);
         Self {
             input,
             table,
@@ -358,6 +567,7 @@ impl DhtSampleInfoHashesWorkerCore {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_with<F, T, Q, QF, G, N, FD, BT, BR>(
         &mut self,
@@ -381,6 +591,48 @@ impl DhtSampleInfoHashesWorkerCore {
         BT: Fn(usize, &DhtInfoHashTriageRequest) + Clone + Send + Sync + 'static,
         BR: Fn(usize, &RoutingNode) + Clone + Send + Sync + 'static,
     {
+        self.run_with_admission(
+            shutdown,
+            target_snapshot,
+            |remote| std::future::ready(Ok(remote)),
+            query,
+            goes_on,
+            now,
+            fanout_deadline,
+            before_triage_send,
+            before_recursive_reserve,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_with_admission<F, T, A, AF, QArg, Q, QF, G, N, FD, BT, BR>(
+        &mut self,
+        shutdown: F,
+        target_snapshot: T,
+        admit: A,
+        query: Q,
+        goes_on: G,
+        now: N,
+        fanout_deadline: FD,
+        before_triage_send: BT,
+        before_recursive_reserve: BR,
+    ) -> DhtSampleInfoHashesWorkerExit
+    where
+        F: Future<Output = ()>,
+        T: Fn() -> NodeId + Clone + Send + Sync + 'static,
+        A: Fn(SocketAddr) -> AF + Clone + Send + Sync + 'static,
+        AF: Future<Output = Result<QArg, DhtAddressBusy>> + Send + 'static,
+        QArg: Send + 'static,
+        Q: Fn(QArg, NodeId) -> QF + Clone + Send + Sync + 'static,
+        QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>> + Send + 'static,
+        G: Fn(InfoHash, IpAddr) -> bool + Clone + Send + Sync + 'static,
+        N: Fn() -> Instant + Clone + Send + Sync + 'static,
+        FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
+        BT: Fn(usize, &DhtInfoHashTriageRequest) + Clone + Send + Sync + 'static,
+        BR: Fn(usize, &RoutingNode) + Clone + Send + Sync + 'static,
+    {
+        self.stats.places.takes_from(self.input.length());
         tokio::pin!(shutdown);
         let mut input_closed = false;
 
@@ -414,11 +666,13 @@ impl DhtSampleInfoHashesWorkerCore {
                 Event::Joined(Err(error)) => self.finish_abnormal_join(error).await,
                 Event::Input(Some(work)) => {
                     increment_saturating(&self.stats.inner.dequeued);
+                    let place = self.stats.places.start();
                     let table = self.table.clone();
                     let triage = self.triage.clone();
                     let handover = self.handover.clone();
                     let stats = self.stats.clone();
                     let target_snapshot = target_snapshot.clone();
+                    let admit = admit.clone();
                     let query = query.clone();
                     let goes_on = goes_on.clone();
                     let now = now.clone();
@@ -429,8 +683,9 @@ impl DhtSampleInfoHashesWorkerCore {
                     let abandoned_recursive_nodes = Arc::clone(&self.abandoned_recursive_nodes);
                     let shutdown_in_progress = Arc::clone(&self.shutdown_in_progress);
                     self.tasks.spawn(async move {
-                        finish_sample_work(
+                        finish_sample_work_with_admission(
                             work,
+                            place,
                             &table,
                             &triage,
                             &handover,
@@ -439,6 +694,7 @@ impl DhtSampleInfoHashesWorkerCore {
                             abandoned_recursive_nodes,
                             shutdown_in_progress,
                             target_snapshot,
+                            admit,
                             query,
                             goes_on,
                             now,
@@ -587,7 +843,8 @@ impl NodeHandoverObserver for SampleHandoverObserver {
     }
 }
 
-/// The next question to this address can only come when this has ended.
+/// Test helper preserving the original 15-argument `finish_sample_work` signature.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     work: HeldNode,
@@ -615,6 +872,63 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     BT: Fn(usize, &DhtInfoHashTriageRequest),
     BR: Fn(usize, &RoutingNode) + Send + Sync + 'static,
 {
+    let places = SamplePlaces::default();
+    places.begin(NonZeroUsize::MIN);
+    let place = places.start();
+    finish_sample_work_with_admission(
+        work,
+        place,
+        table,
+        triage,
+        handover,
+        stats,
+        abandoned_triage_hashes,
+        abandoned_recursive_nodes,
+        shutdown_in_progress,
+        target_snapshot,
+        |remote| std::future::ready(Ok(remote)),
+        query,
+        goes_on,
+        now,
+        fanout_deadline,
+        before_triage_send,
+        before_recursive_reserve,
+    )
+    .await;
+}
+
+/// The next question to this address can only come when this has ended.
+#[allow(clippy::too_many_arguments)]
+async fn finish_sample_work_with_admission<T, A, AF, QArg, Q, QF, G, N, FD, BT, BR>(
+    work: HeldNode,
+    mut place: SamplePlaceGuard,
+    table: &KTable,
+    triage: &FromMaintenance,
+    handover: &NodeHandover,
+    stats: &DhtSampleInfoHashesWorkerStatsHandle,
+    abandoned_triage_hashes: Arc<AtomicUsize>,
+    abandoned_recursive_nodes: Arc<AtomicUsize>,
+    shutdown_in_progress: Arc<AtomicBool>,
+    target_snapshot: T,
+    admit: A,
+    query: Q,
+    goes_on: G,
+    now: N,
+    fanout_deadline: FD,
+    before_triage_send: BT,
+    before_recursive_reserve: BR,
+) where
+    T: Fn() -> NodeId,
+    A: Fn(SocketAddr) -> AF,
+    AF: Future<Output = Result<QArg, DhtAddressBusy>>,
+    Q: Fn(QArg, NodeId) -> QF,
+    QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>>,
+    G: Fn(InfoHash, IpAddr) -> bool,
+    N: Fn() -> Instant,
+    FD: Fn() -> tokio::time::Instant,
+    BT: Fn(usize, &DhtInfoHashTriageRequest),
+    BR: Fn(usize, &RoutingNode) + Send + Sync + 'static,
+{
     let Some(remote) = work.dispatch_addr().filter(|_| work.is_sample_candidate()) else {
         increment_saturating(&stats.inner.candidate_skipped);
         increment_saturating(&stats.inner.tasks_completed);
@@ -623,7 +937,10 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
 
     let target = target_snapshot();
     increment_saturating(&stats.inner.queries_started);
-    let outcome = query(remote, target).await.asked();
+    let outcome = match place.wait_its_turn(admit(remote)).await {
+        Ok(admitted) => query(admitted, target).await.asked(),
+        Err(DhtAddressBusy) => DhtAsked::NotSent,
+    };
     let SampleInfoHashesResult {
         id: _,
         samples,
@@ -674,6 +991,7 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
         abandoned: abandoned_triage_hashes,
         shutdown_in_progress: Arc::clone(&shutdown_in_progress),
     };
+    place.only_hands_on();
     for (index, request) in novel.into_iter().enumerate() {
         before_triage_send(index, &request);
         #[expect(clippy::disallowed_methods, reason = "the first queue, from sampling")]
@@ -2135,6 +2453,259 @@ mod tests {
             Some(&"sample worker child sentinel")
         );
         assert_eq!(sibling_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn places_track_held_back_working_handing_on_and_queue_under_paused_time() {
+        let table = KTable::new(NodeId::ZERO);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(4);
+        let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
+        let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
+        let (mut core, stats) = core(receiver, table, triage, discovery, 2);
+
+        // Before run starts: free == max_inflight, queue metrics are zero.
+        let initial = stats.places();
+        assert_eq!(
+            initial,
+            DhtCrawlerStagePlaces {
+                free: 2,
+                ..DhtCrawlerStagePlaces::default()
+            }
+        );
+        assert_eq!(initial.all(), 2);
+
+        let admit_gate = Arc::new(Notify::new());
+        let query_gate = Arc::new(Notify::new());
+        let admit_started = Arc::new(Notify::new());
+        let query_started = Arc::new(Notify::new());
+
+        let (admit_gate_c, admit_started_c) = (Arc::clone(&admit_gate), Arc::clone(&admit_started));
+        let (query_gate_c, query_started_c) = (Arc::clone(&query_gate), Arc::clone(&query_started));
+
+        let runner = tokio::spawn(async move {
+            core.run_with_admission(
+                pending(),
+                || id(99),
+                move |remote| {
+                    let admit_gate = Arc::clone(&admit_gate_c);
+                    let admit_started = Arc::clone(&admit_started_c);
+                    async move {
+                        admit_started.notify_waiters();
+                        admit_gate.notified().await;
+                        Ok(remote)
+                    }
+                },
+                move |_remote, _target| {
+                    let query_gate = Arc::clone(&query_gate_c);
+                    let query_started = Arc::clone(&query_started_c);
+                    async move {
+                        query_started.notify_waiters();
+                        query_gate.notified().await;
+                        Ok::<_, ()>(response([info_hash(1), info_hash(2)], [], 2, 60))
+                    }
+                },
+                |_, _| true,
+                Instant::now,
+                || tokio::time::Instant::now() + Duration::from_secs(60),
+                |_, _| {},
+                |_, _| {},
+            )
+            .await
+        });
+
+        let settle = || async {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        input.send(node(1, 1001)).await.unwrap();
+        admit_started.notified().await;
+        settle().await;
+
+        // Task 1 is awaiting outbound admission -> held_back == 1.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let during_admit = stats.places();
+        assert_eq!(during_admit.all(), 2);
+        assert_eq!(
+            (
+                during_admit.free,
+                during_admit.working,
+                during_admit.held_back,
+                during_admit.handing_on,
+                during_admit.works_ended,
+                during_admit.in_queue,
+                during_admit.queue_limit,
+            ),
+            (1, 0, 1, 0, 0, 0, 4)
+        );
+        assert_eq!(during_admit.held_back_time, Duration::from_secs(2));
+        assert_eq!(during_admit.work_time, Duration::ZERO);
+        assert_eq!(during_admit.hand_on_time, Duration::ZERO);
+
+        // Release admission -> task 1 enters query (working == 1).
+        admit_gate.notify_waiters();
+        query_started.notified().await;
+        settle().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let during_query = stats.places();
+        assert_eq!(during_query.all(), 2);
+        assert_eq!(
+            (
+                during_query.free,
+                during_query.working,
+                during_query.held_back,
+                during_query.handing_on,
+                during_query.works_ended,
+            ),
+            (1, 1, 0, 0, 0)
+        );
+        assert_eq!(during_query.held_back_time, Duration::from_secs(2));
+        assert_eq!(during_query.work_time, Duration::from_secs(3));
+        assert_eq!(during_query.hand_on_time, Duration::ZERO);
+
+        // Release query -> first hash enters triage (cap 1), second blocks in handing_on == 1.
+        query_gate.notify_waiters();
+        settle().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let during_handoff = stats.places();
+        assert_eq!(during_handoff.all(), 2);
+        assert_eq!(
+            (
+                during_handoff.free,
+                during_handoff.working,
+                during_handoff.held_back,
+                during_handoff.handing_on,
+                during_handoff.works_ended,
+            ),
+            (1, 0, 0, 1, 1)
+        );
+        assert_eq!(during_handoff.held_back_time, Duration::from_secs(2));
+        assert_eq!(during_handoff.work_time, Duration::from_secs(3));
+        assert_eq!(during_handoff.hand_on_time, Duration::from_secs(5));
+
+        // Drain triage and close input -> task finishes and returns its place to free.
+        assert!(triage_receiver.recv().await.is_some());
+        assert!(triage_receiver.recv().await.is_some());
+        drop(input);
+        assert_eq!(
+            runner.await.unwrap(),
+            DhtSampleInfoHashesWorkerExit::InputClosed
+        );
+        let finished = stats.places();
+        assert_eq!(finished.all(), 2);
+        assert_eq!(
+            (
+                finished.free,
+                finished.working,
+                finished.held_back,
+                finished.handing_on,
+                finished.works_ended,
+                finished.in_queue,
+                finished.queue_limit,
+            ),
+            (2, 0, 0, 0, 1, 0, 4)
+        );
+        assert_eq!(finished.held_back_time, Duration::from_secs(2));
+        assert_eq!(finished.work_time, Duration::from_secs(3));
+        assert_eq!(finished.hand_on_time, Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn places_conserve_on_shutdown_across_held_back_working_and_handing_on() {
+        let table = KTable::new(NodeId::ZERO);
+        let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(6);
+        let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
+        let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
+        let (mut core, stats) = core(receiver, table, triage, discovery, 3);
+
+        // Queue 4 nodes into a 3-place worker: 3 active + 1 waiting in_queue.
+        for i in 1..=4 {
+            input.send(node(i, 2000 + u16::from(i))).await.unwrap();
+        }
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let runner = tokio::spawn(async move {
+            core.run_with_admission(
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                || id(99),
+                move |remote| async move {
+                    if remote.port() == 2001 {
+                        // Stays held_back until aborted.
+                        pending::<Result<SocketAddr, DhtAddressBusy>>().await
+                    } else {
+                        Ok(remote)
+                    }
+                },
+                move |remote, _| async move {
+                    if remote.port() == 2002 {
+                        // Stays working until aborted.
+                        pending::<Result<SampleInfoHashesResult, ()>>().await
+                    } else {
+                        // Sends 2 novel hashes to a cap-1 triage queue -> stays handing_on.
+                        Ok(response([info_hash(10), info_hash(11)], [], 2, 60))
+                    }
+                },
+                |_, _| true,
+                Instant::now,
+                || tokio::time::Instant::now() + Duration::from_secs(60),
+                |_, _| {},
+                |_, _| {},
+            )
+            .await
+        });
+
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+
+        let active = stats.places();
+        assert_eq!(active.all(), 3);
+        assert_eq!(
+            (
+                active.free,
+                active.working,
+                active.held_back,
+                active.handing_on,
+                active.works_ended,
+                active.in_queue,
+                active.queue_limit,
+            ),
+            (0, 1, 1, 1, 1, 1, 6)
+        );
+        assert_eq!(active.held_back_time, Duration::from_secs(4));
+        assert_eq!(active.work_time, Duration::from_secs(4));
+        assert_eq!(active.hand_on_time, Duration::from_secs(4));
+
+        shutdown_tx.send(()).unwrap();
+        let exit = runner.await.unwrap();
+        assert!(matches!(
+            exit,
+            DhtSampleInfoHashesWorkerExit::Shutdown {
+                queued_dropped: 1,
+                tasks_cancelled: 3,
+                ..
+            }
+        ));
+
+        let after = stats.places();
+        assert_eq!(after.all(), 3);
+        assert_eq!(
+            (
+                after.free,
+                after.working,
+                after.held_back,
+                after.handing_on,
+                after.works_ended,
+            ),
+            (3, 0, 0, 0, 3)
+        );
+        assert_eq!(after.held_back_time, Duration::from_secs(4));
+        assert_eq!(after.work_time, Duration::from_secs(4));
+        assert_eq!(after.hand_on_time, Duration::from_secs(4));
+        drop(input);
     }
 
     #[allow(dead_code)]

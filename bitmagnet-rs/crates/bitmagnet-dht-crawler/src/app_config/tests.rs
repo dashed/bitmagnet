@@ -19,10 +19,11 @@ use super::{
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerObserveOnlyAppConfig,
     DhtCrawlerObserveOnlyAppProjection, DhtCrawlerObserveOnlyConfig, DhtInfoHashTriageConfig,
     DhtPeerWireMetaInfoRequesterConfig, DhtPersistTorrentWorkerConfig, DhtTorrentPlanConfig,
-    DEFAULT_BOOTSTRAP_NODES, DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY,
-    DEFAULT_METAINFO_KEY_MUTEX_SIZE, DEFAULT_METAINFO_REQUEST_TIMEOUT, DEFAULT_RESCRAPE_THRESHOLD,
-    DEFAULT_SAVE_FILES_THRESHOLD, DEFAULT_SAVE_PIECES, DEFAULT_SCALING_FACTOR,
-    DHT_CRAWLER_MAX_SCALING_FACTOR, EFFECTIVE_BOOTSTRAP_RESEED_INTERVAL,
+    DEFAULT_BLOCK_FILTER_REFRESH_INTERVAL, DEFAULT_BOOTSTRAP_NODES,
+    DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY, DEFAULT_METAINFO_KEY_MUTEX_SIZE,
+    DEFAULT_METAINFO_REQUEST_TIMEOUT, DEFAULT_RESCRAPE_THRESHOLD, DEFAULT_SAVE_FILES_THRESHOLD,
+    DEFAULT_SAVE_PIECES, DEFAULT_SCALING_FACTOR, DHT_CRAWLER_MAX_SCALING_FACTOR,
+    EFFECTIVE_BOOTSTRAP_RESEED_INTERVAL,
 };
 
 const HTTP_LISTEN_ENV: &str = "HTTP_SERVER_LOCAL_ADDRESS";
@@ -71,6 +72,8 @@ fn supported_args() -> Vec<&'static str> {
         "false",
         "--dht-crawler-rescrape-threshold",
         "720h",
+        "--dht-crawler-block-filter-refresh-interval",
+        "60s",
         "--metainfo-requester-request-timeout",
         "6s",
         "--metainfo-requester-key-mutex-size",
@@ -324,6 +327,10 @@ fn clap_defaults_match_the_effective_supported_contract() {
     assert_eq!(config.save_pieces(), DEFAULT_SAVE_PIECES);
     assert_eq!(config.rescrape_threshold(), DEFAULT_RESCRAPE_THRESHOLD);
     assert_eq!(
+        config.block_filter_refresh_interval(),
+        DEFAULT_BLOCK_FILTER_REFRESH_INTERVAL
+    );
+    assert_eq!(
         config.metainfo_request_timeout(),
         DEFAULT_METAINFO_REQUEST_TIMEOUT
     );
@@ -375,6 +382,10 @@ fn explicit_supported_cli_is_typed_validated_and_converts_without_side_effects()
     assert_eq!(config.save_files_threshold(), DEFAULT_SAVE_FILES_THRESHOLD);
     assert_eq!(config.save_pieces(), DEFAULT_SAVE_PIECES);
     assert_eq!(config.rescrape_threshold(), DEFAULT_RESCRAPE_THRESHOLD);
+    assert_eq!(
+        config.block_filter_refresh_interval(),
+        DEFAULT_BLOCK_FILTER_REFRESH_INTERVAL
+    );
     assert_eq!(
         config.metainfo_request_timeout(),
         DEFAULT_METAINFO_REQUEST_TIMEOUT
@@ -454,6 +465,10 @@ fn every_cli_field_has_an_explicit_go_compatible_environment_name() {
         environment_by_id,
         BTreeMap::from([
             (
+                "block_filter_refresh_interval".to_owned(),
+                "DHT_CRAWLER_BLOCK_FILTER_REFRESH_INTERVAL".to_owned()
+            ),
+            (
                 "bootstrap_nodes".to_owned(),
                 "DHT_CRAWLER_BOOTSTRAP_NODES".to_owned()
             ),
@@ -532,6 +547,7 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
             ("--dht-crawler-save-files-threshold", threshold),
             ("--dht-crawler-save-pieces", save_pieces),
             ("--dht-crawler-rescrape-threshold", "48h"),
+            ("--dht-crawler-block-filter-refresh-interval", "2m30s"),
             ("--metainfo-requester-request-timeout", "1500ms"),
             ("--metainfo-requester-encrypted-second-try", save_pieces),
         ] {
@@ -578,6 +594,10 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
                 rescrape_threshold: Duration::from_secs(48 * 60 * 60),
                 ..DhtInfoHashTriageConfig::default()
             }
+        );
+        assert_eq!(
+            downstream.block_filter_refresh_interval,
+            Duration::from_secs(150)
         );
         assert_eq!(
             downstream.persist_torrent,

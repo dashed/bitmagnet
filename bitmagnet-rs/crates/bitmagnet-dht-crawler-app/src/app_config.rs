@@ -300,10 +300,41 @@ mod tests {
     }
 
     #[test]
+    fn block_filter_refresh_interval_defaults_and_honors_positive_go_durations() {
+        let default = try_parse_without_ambient_env(required_args())
+            .unwrap()
+            .projection()
+            .unwrap();
+        assert_eq!(
+            default.crawler.downstream.block_filter_refresh_interval,
+            Duration::from_secs(60)
+        );
+        for (value, expected) in [
+            ("500ms", Duration::from_millis(500)),
+            ("2m30s", Duration::from_secs(150)),
+        ] {
+            let args = required_args()
+                .into_iter()
+                .chain(["--dht-crawler-block-filter-refresh-interval", value]);
+            let projection = try_parse_without_ambient_env(args)
+                .unwrap()
+                .projection()
+                .unwrap();
+            assert_eq!(
+                projection.crawler.downstream.block_filter_refresh_interval, expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn timers_stay_positive_and_a_negative_age_is_refused() {
         for option in [
             "--dht-server-query-timeout=0",
             "--dht-crawler-reseed-bootstrap-nodes-interval=0s",
+            "--dht-crawler-block-filter-refresh-interval=0",
+            "--dht-crawler-block-filter-refresh-interval=0s",
+            "--dht-crawler-block-filter-refresh-interval=-1s",
             "--metainfo-requester-request-timeout=0",
             "--dht-crawler-rescrape-threshold=-1s",
             "--dht-crawler-rescrape-threshold=0.9ns",
