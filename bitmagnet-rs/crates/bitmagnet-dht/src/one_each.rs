@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc;
@@ -135,6 +136,7 @@ impl<K: Copy + Eq + Hash, T> Deref for Held<K, T> {
 /// Three lanes that know of each other.
 pub(crate) struct OneEach<K: Copy + Eq + Hash, T> {
     lanes: [Lane<K, T>; 3],
+    next_lane: AtomicUsize,
 }
 
 /// Where the workers of a lane take their items.
@@ -153,15 +155,22 @@ impl<K: Copy + Eq + Hash, T> OneEach<K, T> {
             (lane, receiver)
         };
         let ((a, for_a), (b, for_b), (c, for_c)) = (lane(0), lane(1), lane(2));
-        (Self { lanes: [a, b, c] }, [for_a, for_b, for_c])
+        (
+            Self {
+                lanes: [a, b, c],
+                next_lane: AtomicUsize::new(0),
+            },
+            [for_a, for_b, for_c],
+        )
     }
 
     pub(crate) fn lanes(&self) -> &[Lane<K, T>; 3] {
         &self.lanes
     }
 
-    /// Queues the item in the lane that has room first, by chance if several have. It does so only if
-    /// none of them has the key. It answers with the number of the lane.
+    /// Queues the item in the lane that has room first, rotating the starting lane when several
+    /// have room so work spreads evenly and deterministically across open lanes. It does so only
+    /// if none of them has the key. It answers with the number of the lane.
     pub(crate) async fn offer_to_any(&self, key: K, item: T) -> Result<usize, NotQueued> {
         let [a, b, c] = &self.lanes;
         let with_workers = self.lanes.iter().filter(|lane| !lane.queue.is_closed());
@@ -169,11 +178,29 @@ impl<K: Copy + Eq + Hash, T> OneEach<K, T> {
             .permits
             .take(key, with_workers.map(|lane| lane.bit).sum())?;
         loop {
-            let (number, room) = tokio::select! {
-                room = a.queue.reserve(), if !a.queue.is_closed() => (0, room),
-                room = b.queue.reserve(), if !b.queue.is_closed() => (1, room),
-                room = c.queue.reserve(), if !c.queue.is_closed() => (2, room),
-                else => return Err(NotQueued::Closed),
+            let start = self.next_lane.fetch_add(1, Ordering::Relaxed) % 3;
+            let (number, room) = match start {
+                0 => tokio::select! {
+                    biased;
+                    room = a.queue.reserve(), if !a.queue.is_closed() => (0, room),
+                    room = b.queue.reserve(), if !b.queue.is_closed() => (1, room),
+                    room = c.queue.reserve(), if !c.queue.is_closed() => (2, room),
+                    else => return Err(NotQueued::Closed),
+                },
+                1 => tokio::select! {
+                    biased;
+                    room = b.queue.reserve(), if !b.queue.is_closed() => (1, room),
+                    room = c.queue.reserve(), if !c.queue.is_closed() => (2, room),
+                    room = a.queue.reserve(), if !a.queue.is_closed() => (0, room),
+                    else => return Err(NotQueued::Closed),
+                },
+                _ => tokio::select! {
+                    biased;
+                    room = c.queue.reserve(), if !c.queue.is_closed() => (2, room),
+                    room = a.queue.reserve(), if !a.queue.is_closed() => (0, room),
+                    room = b.queue.reserve(), if !b.queue.is_closed() => (1, room),
+                    else => return Err(NotQueued::Closed),
+                },
             };
             // Otherwise the workers of this lane are gone since, and it is left to the others.
             if let Ok(room) = room {

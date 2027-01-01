@@ -1365,7 +1365,7 @@ driver one_question::rust_one_question                          works  ok in 200
 driver one_question::rust_one_question_two_workers              works  ok in 200 runs, 9 of 11 actions
     never State::offer_gives_up, State::stop: two workers and one queue place hold all three addresses, so no offer waits
 driver one_question::bug_rust_has_no_permits                    works  diverges at State::offer in permits
-driver one_question::bug_rust_asks_who_is_gone                  works  diverges at State::node_is_silent in asking
+driver one_question::bug_rust_asks_who_is_gone                  works  diverges at State::offer in asking
 driver one_question::bug_rust_takes_the_same_again              works  diverges at State::producer_looks in answer
 driver one_question::bug_rust_keeps_the_permit_after_silence    works  diverges at State::node_is_silent in permits
 driver one_question::bug_rust_refuses_everything                works  diverges at State::offer in asking
