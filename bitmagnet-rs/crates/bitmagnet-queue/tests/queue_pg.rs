@@ -43,6 +43,8 @@ use tokio::sync::{oneshot, Mutex};
 
 #[path = "queue_pg/batch_settles.rs"]
 mod batch_settles;
+#[path = "queue_pg/claim_reporting.rs"]
+mod claim_reporting;
 #[path = "queue_pg/errors.rs"]
 mod errors;
 #[path = "queue_pg/lost_claims.rs"]

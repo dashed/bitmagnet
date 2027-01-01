@@ -2926,20 +2926,32 @@ evidence = [
     "harness bitmagnet_queue::claim::proofs::*",
 ]
 planted = ["planted/silent-claims.toml", "kani_controls.py"]
-controls = "Six Kani controls in `kani_controls.py` (`RESTING` and `CLAIM_SILENCE`) mutate `go_on_fate`, `rollback_fate`, `drop_fate`, and `claim_work_disposition` across both owners; all six are refuted for the predicted assertion, alongside the seven planted bugs in `planted/silent-claims.toml`."
-bounds = "Spock and driven runs test one worker with three connections, three jobs, and six cases for a poll (silence at one of five points). Kani proves connection disposal in `resting.rs` and post-poll note/done/connection disposition in `claim.rs` across all boolean outcome combinations."
-state = "Kani proves `resting.rs` never returns a timed-out or silent connection to the pool and always spawns a bounded rollback or closes on drop, and proves `claim.rs` never keeps a claim connection after a poll, takes back the start note whenever `held.end` does not succeed, and reports done only after a committed terminal settlement."
-missing = "The `process_torrent_batch` worker is not driven through a silence (it shares `Claimed` and `Resting`), and async socket/PostgreSQL I/O remains covered by `driver silent_claims::*` and `worker_pg::resting::*`."
-change = "Done: extracted pure connection-disposal and post-poll disposition functions in `resting.rs` and `claim.rs` and proved them with Kani."
-technique = "Zero-stub Kani proofs and controls on `resting.rs` and `claim.rs` paired with Spock model/driver and PostgreSQL resting tests."
-accept = "A design that keeps the claim's connection after a silence or reports done without a committed settlement is refused by the proof."
+controls = "Eight Kani controls in `kani_controls.py` (`RESTING` and `CLAIM_SILENCE`) mutate `go_on_fate`, `rollback_fate`, and `drop_fate` in `resting.rs` plus the production reporting and start-note take-back paths (`resolve_claim_work`, `settled_outcome`) in `claim.rs`; all eight are refuted for the predicted assertion, alongside the eight planted bugs in `planted/silent-claims.toml` (including reporting a lost `COMMIT` reply as `Processed`, caught by unit, live-PG proxy, and Spock driver regressions)."
+bounds = "Spock and driven runs test one worker with three connections, three jobs, and six cases for a poll (silence at one of five points). Kani proves `resting.rs` connection disposal (`go_on_fate`, `rollback_fate`, `drop_fate`) across all boolean inputs, and proves `claim.rs` post-`held.end` note take-back and exact reported outcome (`resolve_claim_work`, `settled_outcome`) across all four `WorkPhase` paths, all four `ClaimEnd` outcomes (`Committed`, `Failed`, `CommitUnknown`, `Cancelled`), and all five `Settlement` variants. `Claimed::work` consumes `Held` (and `Resting`) by value, so connection disposal after `go_on` and on `COMMIT`/pool return is owned by `bitmagnet-db` (`bounded.rs`, `connection.rs`), not `claim.rs`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+state = "Kani proves `resting.rs` never returns a timed-out or silent connection to the pool and always spawns a bounded rollback or closes on drop, and proves `claim.rs`'s actual `resolve_claim_work` / `settled_outcome` reporting path takes back the start note iff a note existed and `held.end` did not commit, never reports a settled outcome on a failed, timed-out, cancelled, cut-short, or `CommitUnknown` claim end, and reports `Processed` iff `held.end` confirmed `COMMIT` of `Settlement::Processed` on an active claim. Every path in `Claimed::work` executes both proven fields (`take_back_note` and `report` via `into_worked`), with no advisory or ignored proof fields."
+missing = "The `process_torrent_batch` worker is not driven through a silence (it shares `Claimed` and `Resting`). Async socket/PostgreSQL I/O, `BoundedTransaction::commit`'s `CommitError::Unknown` classification, and `Connection::drop`'s bounded `return_to_pool` stay at level 3 (`driver silent_claims::*`, `worker_pg::resting::*`, `bounded_pg`, `queue_pg::claim_reporting::*`, and `planted/silent-claims.toml`)."
+change = "Done: `Resting` owns resting connection disposal (`go_on_fate`, `rollback_fate`, `drop_fate`), and `Claimed::work` routes every exit path through `resolve_claim_work` + `into_worked` so both start-note take-back and reported worker outcomes are directly driven by Kani-proven code."
+technique = "Zero-stub Kani proofs and controls on `resting.rs` and `claim.rs` paired with Spock model/driver, unit reporting regressions, and live PostgreSQL resting and commit-proxy tests."
+accept = "A mutation that leaks a silent resting connection to the pool, skips taking back the start note on an unconfirmed settle, or reports completion on a lost commit reply, timeout, cancellation, cut-short claim, or abstention is refused by Kani and by the runtime regressions."
 priority = "P2"
 target = 5
 [guarantee.states]
 "harness bitmagnet_db::bounded::resting::proofs::resting_go_on_and_rollback_never_return_silent_connection_to_pool" = "A timed-out or silent `go_on` or `roll_back` always closes the connection instead of returning it to the pool."
 "harness bitmagnet_db::bounded::resting::proofs::resting_drop_closes_or_spawns_bounded_rollback_for_every_held_connection" = "Dropping a `Resting` transaction with a held connection always spawns a bounded rollback in a Tokio runtime or closes it immediately without one."
-"harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done" = "Whenever `held.end` fails, times out, or hits silence, the start note is taken back and the worker never says done."
-"harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement" = "A finished poll never keeps the claim connection and reports done only after the handler ran and `held.end` committed a terminal settlement."
+"harness bitmagnet_queue::claim::proofs::unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled" = "Whenever a claim is cut short or `held.end` fails, times out, hits a lost `COMMIT` reply (`CommitUnknown`), or is cancelled, `resolve_claim_work` takes back the start note iff one existed and never reports a settled or paused outcome."
+"harness bitmagnet_queue::claim::proofs::committed_claim_reports_exact_settlement_outcome_only_after_commit" = "`resolve_claim_work` and `settled_outcome` report `Processed` iff `held.end` confirmed `COMMIT` of `Settlement::Processed` on an active claim, and map every committed settlement variant to its exact reported outcome."
+[[guarantee.assumes]]
+what = "`Held::end` bounds settlement with `STEP`, maps `CommitError::Unknown` to `ClaimEnd::CommitUnknown`, and consumes `Held` (`Resting`) by value before `Claimed::work` returns"
+where = "bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs::Held"
+watched = ["driver silent_claims::three_silences_at_the_settle", "driver silent_claims::three_silences_at_the_commit", "planted/silent-claims.toml: a settle waits for as long as it takes"]
+[[guarantee.assumes]]
+what = "`BoundedTransaction::commit` returns `CommitError::Unknown` and closes the connection on any unanswered or ambiguous `COMMIT`, returning it to the pool only on confirmed commit or explicit refusal"
+where = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs::BoundedTransaction"
+watched = ["test bounded_pg::a_commit_without_an_answer_is_unknown", "test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown", "driver silent_claims::three_silences_at_the_commit"]
+[[guarantee.assumes]]
+what = "`Connection::drop` bounds `return_to_pool` with `ANSWERS_WITHIN` when in order and detaches/closes the connection immediately otherwise"
+where = "bitmagnet-rs/crates/bitmagnet-db/src/connection.rs::Connection"
+watched = ["planted/silent-claims.toml: the connection of a claim comes back for as long as it takes", "driver silent_claims::three_silences_on_the_way_back"]
 [guarantee.only_in]
 '\.rest\(\)' = ["bitmagnet-queue/src/claim.rs"]
 
