@@ -896,7 +896,7 @@ mod tests {
         assert!(!new.dropped());
 
         let work = receiver.recv_held().await.unwrap();
-        assert!(work.is_gone());
+        assert!(work.dispatch_addr().is_none());
         let NodeToAsk::Retained(queued) = &*work else {
             panic!("a node of the table was queued");
         };

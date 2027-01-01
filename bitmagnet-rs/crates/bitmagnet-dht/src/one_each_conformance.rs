@@ -539,16 +539,26 @@ impl Harness {
                         }
                     }
                 };
-                if held.is_gone() {
-                    drop(held);
-                    self.restore_live_if_unqueued(expected);
-                    seen.mark(true, "gone node dropped before query");
-                    self.record_snapshot(Some("DropGone"), None)?;
-                } else {
+                if let Some(remote) = held.dispatch_addr() {
+                    if lane_key(remote) != held.key() {
+                        return Err(Refusal::new(
+                            "dispatch_addr returned an address outside the held permit key",
+                            format!(
+                                "lane {}: remote={remote}, permit={:?}",
+                                LANE_NAMES[lane],
+                                held.key()
+                            ),
+                        ));
+                    }
                     self.asking[lane].push((expected, held));
                     self.asked_ever.insert(expected);
                     seen.mark(true, "worker started query");
                     self.record_snapshot(Some("StartWork"), None)?;
+                } else {
+                    drop(held);
+                    self.restore_live_if_unqueued(expected);
+                    seen.mark(true, "gone node dropped before query");
+                    self.record_snapshot(Some("DropGone"), None)?;
                 }
                 self.promote_waiter(lane, seen)?;
             }
