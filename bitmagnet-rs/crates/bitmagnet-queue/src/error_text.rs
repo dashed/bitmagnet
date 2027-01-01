@@ -13,7 +13,7 @@ const CUT: &str = "…";
 /// An error that PostgreSQL can store: without a zero byte, which its `text` can't hold, and no longer than
 /// [`LONGEST`]. A URL in it has no query, and no user or password. Making one from the text of another
 /// changes nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ErrorText(String);
 
 impl ErrorText {

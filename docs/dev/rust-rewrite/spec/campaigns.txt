@@ -1917,6 +1917,9 @@ test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test queue_pg::batch_settles::a_batch_that_is_not_settled_has_added_nothing  ok
 test queue_pg::batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try  ok
 test queue_pg::batch_settles::the_worker_settles_the_go_commands            ok
+test queue_pg::claim_reporting::cancellation_during_handler_never_reports_completion_and_clears_note  ok
+test queue_pg::claim_reporting::lost_commit_reply_never_reports_processed                             ok
+test queue_pg::claim_reporting::normal_committed_success_and_timeout_report_exact_outcome_and_committed_state  ok
 test queue_pg::lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs  ok
 test queue_pg::lost_claims::each_pause_is_longer_until_the_job_is_settled  ok
 test queue_pg::lost_claims::a_job_that_a_stop_drops_does_not_pause  ok
@@ -3270,8 +3273,8 @@ harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do 
 harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set    3 covers
 harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out      2 covers
 
-harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement  3 covers
-harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done            3 covers
+harness bitmagnet_queue::claim::proofs::committed_claim_reports_exact_settlement_outcome_only_after_commit  6 covers
+harness bitmagnet_queue::claim::proofs::unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled  6 covers
 
 harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day        2 covers
 harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day  3 covers

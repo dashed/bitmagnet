@@ -91,6 +91,7 @@ pub(crate) enum Said {
 
 /// What to write into the job's row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub(crate) enum Settlement {
     Processed {
         retries: i64,

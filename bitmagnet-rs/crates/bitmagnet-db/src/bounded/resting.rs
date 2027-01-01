@@ -100,7 +100,9 @@ impl Resting {
         let mut connection = self.connection();
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            debug_assert_eq!(go_on_fate(true, false), ConnectionFate::Close);
+            if go_on_fate(true, false) == ConnectionFate::ReturnToPool {
+                connection.give_back();
+            }
             return Err(BoundedError::TimedOut);
         }
         let settings = settings(left, connection.server_version_num());

@@ -50,10 +50,10 @@ use crate::{
 };
 
 mod held {
-    use bitmagnet_db::{OpenTransaction, Resting};
+    use bitmagnet_db::{CommitError, OpenTransaction, Resting};
     use tokio::time::Instant;
 
-    use super::{Instead, Plan, SettleSql};
+    use super::{ClaimEnd, Instead, Plan, SettleSql};
     use crate::backoff::Jitter;
     use crate::batch_handler::PlannedBatch;
     use crate::error_text::ErrorText;
@@ -122,13 +122,19 @@ mod held {
             settles: impl FnOnce(Instant),
             plan: Plan,
             note: Option<&Note>,
-        ) -> Result<(Settlement, ErrorText, Instead), QueuePgError> {
+        ) -> ClaimEnd<(Settlement, (ErrorText, Instead)), QueuePgError> {
             let until = Instant::now() + STEP;
             settles(until);
-            let mut claim = self.claim.go_on(until).await?;
+            let mut claim = match self.claim.go_on(until).await {
+                Ok(claim) => claim,
+                Err(error) => return ClaimEnd::Failed(error.into()),
+            };
             if matches!(plan, Plan::Ready(Settlement::Unchanged, ..)) {
                 if let Some(note) = note {
-                    claim = claim.execute(note.undo()).await?;
+                    claim = match claim.execute(note.undo()).await {
+                        Ok(claim) => claim,
+                        Err(error) => return ClaimEnd::Failed(error.into()),
+                    };
                 }
             }
             let done = claim.work(move |mut tx| Box::pin(async move {
@@ -165,7 +171,9 @@ mod held {
                     Settlement::Pause { seconds } => sqlx::query(self.settle.notes.pause)
                         .bind(id)
                         .bind(i64::from(seconds)),
-                    Settlement::Unchanged => return Ok::<_, QueuePgError>((settlement, error, instead)),
+                    Settlement::Unchanged => {
+                        return Ok::<_, QueuePgError>((settlement, (error, instead)))
+                    }
                 };
                 // The jobs of a batch are there already.
                 let children = match &instead {
@@ -180,9 +188,17 @@ mod held {
                     tx.execute(forget(self.settle.notes, id)).await?;
                 }
                 tx.execute(statement).await?;
-                Ok((settlement, error, instead))
-            })).await?;
-            Ok(done.commit().await?)
+                Ok((settlement, (error, instead)))
+            })).await;
+            let done = match done {
+                Ok(done) => done,
+                Err(error) => return ClaimEnd::Failed(error),
+            };
+            match done.commit().await {
+                Ok(settled) => ClaimEnd::Committed(settled),
+                Err(CommitError::RolledBack(error)) => ClaimEnd::Failed(error.into()),
+                Err(CommitError::Unknown(error)) => ClaimEnd::CommitUnknown(error.into()),
+            }
         }
     }
 }
@@ -479,33 +495,183 @@ const fn process_torrent_claim_sql(kind: ClaimKind) -> &'static str {
     }
 }
 
-/// Pure post-poll disposition for [`Claimed::work`]: whether the start note must be taken
-/// back, whether the worker may report the job settled, and whether the claim connection is kept.
+/// What happened when [`Held::end`] tried to finish a claim transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WorkDisposition {
-    take_back_note: bool,
-    says_done: bool,
-    keeps_connection: bool,
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+enum ClaimEnd<T, E> {
+    /// PostgreSQL confirmed `COMMIT`.
+    Committed(T),
+    /// Failed or timed out before `COMMIT`, or PostgreSQL confirmed rollback.
+    Failed(E),
+    /// `COMMIT` was sent, but no reply arrived (lost commit reply).
+    CommitUnknown(E),
+    /// Shutdown grace or timeout cut `held.end` short before it answered.
+    Cancelled,
 }
 
-/// Pure decision rule for [`Claimed::work`]: whenever `held.end` fails, times out, or is
-/// cancelled, the start note is taken back, the worker never reports the job settled, and the
-/// claim connection is never kept.
-const fn claim_work_disposition(
-    answer_ok: bool,
-    end_succeeded: bool,
-    is_terminal_settlement: bool,
-) -> WorkDisposition {
-    WorkDisposition {
-        take_back_note: !end_succeeded,
-        says_done: answer_ok && end_succeeded && is_terminal_settlement,
-        keeps_connection: false,
+/// Which path of [`Claimed::work`] reached `held.end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+enum WorkPhase<E> {
+    /// The job ended before its handler ran (`Begun::Ends`); no start note was written.
+    RefusedBeforeRun,
+    /// The job paused because its previous claim was lost (`Begun::Pauses`); no start note was written.
+    PausedBeforeRun { pauses: u32, settlement: Settlement },
+    /// The start note or handler was cut short before returning a verdict; a start note may exist.
+    /// `Some(error)` when noting the start failed, `None` when shutdown cut it short.
+    CutShort(Option<E>),
+    /// The handler ran after committing its start note and produced a verdict.
+    HandlerRan,
+}
+
+/// The concrete outcome category of a committed settlement, directly mapped to
+/// [`AdmittedConsumeOutcome`] by [`into_worked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+enum SettledOutcome<T> {
+    Processed(T),
+    RetryScheduled { wait_seconds: u64 },
+    Failed(T),
+    Abstained(T),
+}
+
+/// The exact report [`Claimed::work`] returns to its caller (`None`, `Some(Err)`, or `Some(Ok(Worked))`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+enum ClaimReport<T, E> {
+    /// Shutdown cut the poll short (`Claimed::work` returns `None`).
+    Dropped,
+    /// The poll failed, timed out, or lost its `COMMIT` reply (`Claimed::work` returns `Some(Err(error))`).
+    Error(E),
+    /// A lost-claim pause committed (`Claimed::work` returns `Some(Ok(Worked::Paused { .. }))`).
+    Paused { pauses: u32, settlement: Settlement },
+    /// A refusal or handler settlement committed (`Claimed::work` returns `Some(Ok(Worked::Ended(..)))`).
+    Ended(SettledOutcome<T>),
+}
+
+/// Post-`held.end` disposition of [`Claimed::work`]. Both fields are directly executed by
+/// [`Claimed::work`] — neither is advisory or ignored. Connection disposal itself is owned by
+/// `bitmagnet-db` (`Resting` / `BoundedTransaction` / `Connection`) because `Claimed::work`
+/// consumes `Held` by value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaimWorkOutcome<T, E> {
+    /// Whether [`Claimed::work`] must take back the start note on another connection.
+    take_back_note: bool,
+    /// The exact value [`Claimed::work`] returns to its caller.
+    report: ClaimReport<T, E>,
+}
+
+/// Maps a committed [`Settlement`] to its reported outcome category.
+fn settled_outcome<T>(settlement: Settlement, payload: T) -> SettledOutcome<T> {
+    match settlement {
+        Settlement::Processed { .. } => SettledOutcome::Processed(payload),
+        Settlement::Retry { wait_seconds, .. } => SettledOutcome::RetryScheduled { wait_seconds },
+        Settlement::Failed { .. } => SettledOutcome::Failed(payload),
+        // A handler that has run lets no job pause.
+        Settlement::Unchanged | Settlement::Pause { .. } => SettledOutcome::Abstained(payload),
     }
 }
 
-/// Whether `Claimed::work` must take back the start note after `held.end`.
-const fn should_take_back_note(answer_ok: bool, end_succeeded: bool) -> bool {
-    claim_work_disposition(answer_ok, end_succeeded, false).take_back_note
+/// Single authoritative post-`held.end` decision for [`Claimed::work`].
+///
+/// Every path through [`Claimed::work`] calls this function, executes `take_back_note`, and turns
+/// `report` directly into `Option<Result<Worked, QueuePgError>>` via [`into_worked`].
+fn resolve_claim_work<T: Default, E>(
+    phase: WorkPhase<E>,
+    end: ClaimEnd<(Settlement, T), E>,
+) -> ClaimWorkOutcome<T, E> {
+    match phase {
+        WorkPhase::RefusedBeforeRun => ClaimWorkOutcome {
+            take_back_note: false,
+            report: match end {
+                ClaimEnd::Committed((settlement, payload)) => {
+                    ClaimReport::Ended(settled_outcome(settlement, payload))
+                }
+                ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => {
+                    ClaimReport::Error(error)
+                }
+                ClaimEnd::Cancelled => ClaimReport::Dropped,
+            },
+        },
+        WorkPhase::PausedBeforeRun { pauses, settlement } => ClaimWorkOutcome {
+            take_back_note: false,
+            report: match end {
+                ClaimEnd::Committed(_) => ClaimReport::Paused { pauses, settlement },
+                ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => {
+                    ClaimReport::Error(error)
+                }
+                ClaimEnd::Cancelled => ClaimReport::Dropped,
+            },
+        },
+        WorkPhase::CutShort(error) => ClaimWorkOutcome {
+            take_back_note: !matches!(end, ClaimEnd::Committed(_)),
+            report: match error {
+                Some(error) => ClaimReport::Error(error),
+                None => ClaimReport::Dropped,
+            },
+        },
+        WorkPhase::HandlerRan => match end {
+            ClaimEnd::Committed((settlement, payload)) => ClaimWorkOutcome {
+                take_back_note: false,
+                report: ClaimReport::Ended(settled_outcome(settlement, payload)),
+            },
+            ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => ClaimWorkOutcome {
+                take_back_note: true,
+                report: ClaimReport::Error(error),
+            },
+            ClaimEnd::Cancelled => ClaimWorkOutcome {
+                take_back_note: true,
+                report: ClaimReport::Dropped,
+            },
+        },
+    }
+}
+
+/// Turns the proven [`ClaimReport`] directly into [`Claimed::work`]'s return value.
+fn into_worked(
+    report: ClaimReport<(ErrorText, Instead), QueuePgError>,
+    mut job: DequeuedJob,
+    stored_retries: u32,
+) -> Option<Result<Worked, QueuePgError>> {
+    match report {
+        ClaimReport::Dropped => None,
+        ClaimReport::Error(error) => Some(Err(error)),
+        ClaimReport::Paused { pauses, settlement } => {
+            Some(Ok(Worked::Paused { pauses, settlement }))
+        }
+        ClaimReport::Ended(settled) => Some(Ok(Worked::Ended(match settled {
+            SettledOutcome::Processed((_, instead)) => match instead {
+                Instead::Split(jobs) => AdmittedConsumeOutcome::Split {
+                    job,
+                    children: jobs.len(),
+                },
+                Instead::Batch { report, added } => AdmittedConsumeOutcome::Enqueued {
+                    job,
+                    report,
+                    already_active: report.jobs().saturating_sub(added),
+                },
+                Instead::Nothing => {
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
+                }
+            },
+            SettledOutcome::RetryScheduled { wait_seconds } => {
+                let delay = Duration::from_secs(wait_seconds);
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
+            }
+            SettledOutcome::Failed((error, _)) => {
+                let error = error.into();
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
+            }
+            SettledOutcome::Abstained((error, _)) => {
+                // As it is in the table.
+                job.retries = stored_retries;
+                AdmittedConsumeOutcome::Abstained {
+                    job,
+                    reason: error.into(),
+                }
+            }
+        }))),
+    }
 }
 
 /// A job that is claimed and whose handler has not run yet.
@@ -578,9 +744,38 @@ impl Claimed {
             mut job,
             seen,
         } = self;
+        let stored_retries = job.retries;
         let mut time_is_up = pin!(time_is_up);
-        let attempt = match seen.begin() {
-            Begun::Runs(attempt) => attempt,
+        let (phase, end, note) = match seen.begin() {
+            Begun::Runs(attempt) => {
+                let note = held.note();
+                job.retries = attempt.retries();
+                let answer = async {
+                    let started = note.commit(pool).await?;
+                    Ok::<_, QueuePgError>(answer_of(&started, handler, job.clone()).await)
+                };
+                match before(&mut time_is_up, answer).await {
+                    Some(Ok(verdict)) => {
+                        let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));
+                        let end = before(late(time_is_up), ended)
+                            .await
+                            .unwrap_or(ClaimEnd::Cancelled);
+                        (WorkPhase::HandlerRan, end, Some(note))
+                    }
+                    // The job is given back, and the note with it.
+                    cut_short => {
+                        let settlement = attempt.settle(Said::Leave, Jitter::draw());
+                        let no_error = ErrorText::new("");
+                        let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
+                        let ended = held.end(settles, plan, Some(&note));
+                        let end = tokio::time::timeout(LAST, ended)
+                            .await
+                            .unwrap_or(ClaimEnd::Cancelled);
+                        let error = cut_short.and_then(Result::err);
+                        (WorkPhase::CutShort(error), end, Some(note))
+                    }
+                }
+            }
             Begun::Ends { why, settlement } => {
                 let error = match why {
                     Refused::Expired => DEADLINE_ERROR.to_owned(),
@@ -591,98 +786,44 @@ impl Claimed {
                 };
                 let error = ErrorText::new(&error);
                 let plan = Plan::Ready(settlement, error, Instead::Nothing);
-                let ended = before(late(time_is_up), held.end(settles, plan, None)).await?;
-                return Some(ended.map(|(_, error, _)| {
-                    Worked::settled(ConsumeOutcome::Failed {
-                        job,
-                        error: error.into(),
-                    })
-                }));
+                let end = before(late(time_is_up), held.end(settles, plan, None))
+                    .await
+                    .unwrap_or(ClaimEnd::Cancelled);
+                (WorkPhase::RefusedBeforeRun, end, None)
             }
             Begun::Pauses { pauses, settlement } => {
                 let no_error = ErrorText::new("");
                 let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
                 let ended = held.end(settles, plan, None);
-                let ended = before(late(time_is_up), ended).await?;
-                return Some(ended.map(|_| Worked::Paused { pauses, settlement }));
+                let end = before(late(time_is_up), ended)
+                    .await
+                    .unwrap_or(ClaimEnd::Cancelled);
+                (WorkPhase::PausedBeforeRun { pauses, settlement }, end, None)
             }
         };
 
-        let note = held.note();
-        let stored_retries = job.retries;
-        job.retries = attempt.retries();
-        let answer = async {
-            let started = note.commit(pool).await?;
-            Ok::<_, QueuePgError>(answer_of(&started, handler, job.clone()).await)
-        };
-        let verdict = match before(&mut time_is_up, answer).await {
-            Some(Ok(verdict)) => verdict,
-            // The job is given back, and the note with it.
-            cut_short => {
-                let settlement = attempt.settle(Said::Leave, Jitter::draw());
-                let no_error = ErrorText::new("");
-                let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
-                let ended = held.end(settles, plan, Some(&note));
-                if should_take_back_note(
-                    false,
-                    matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(_))),
-                ) {
-                    note.take_back(pool).await;
-                }
-                return cut_short.and_then(Result::err).map(Err);
-            }
-        };
-        let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));
-        let ended = before(late(time_is_up), ended).await;
-        if should_take_back_note(true, matches!(ended, Some(Ok(_)))) {
+        let ClaimWorkOutcome {
+            take_back_note,
+            report,
+        } = resolve_claim_work(phase, end);
+        if let (true, Some(note)) = (take_back_note, note) {
             // The process lives, so this claim is not lost.
             note.take_back(pool).await;
         }
-        let (settlement, error, instead) = match ended? {
-            Ok(ended) => ended,
-            Err(error) => return Some(Err(error)),
-        };
-        Some(Ok(Worked::Ended(match settlement {
-            Settlement::Processed { .. } => match instead {
-                Instead::Split(jobs) => AdmittedConsumeOutcome::Split {
-                    job,
-                    children: jobs.len(),
-                },
-                Instead::Batch { report, added } => AdmittedConsumeOutcome::Enqueued {
-                    job,
-                    report,
-                    already_active: report.jobs().saturating_sub(added),
-                },
-                Instead::Nothing => {
-                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
-                }
-            },
-            Settlement::Retry { wait_seconds, .. } => {
-                let delay = Duration::from_secs(wait_seconds);
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
-            }
-            Settlement::Failed { .. } => {
-                let error = error.into();
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
-            }
-            // A handler that has run lets no job pause.
-            Settlement::Unchanged | Settlement::Pause { .. } => {
-                // As it is in the table.
-                job.retries = stored_retries;
-                AdmittedConsumeOutcome::Abstained {
-                    job,
-                    reason: error.into(),
-                }
-            }
-        })))
+        into_worked(report, job, stored_retries)
     }
 }
 
 /// The jobs that go on when a job is done.
+#[derive(Default)]
 enum Instead {
+    #[default]
     Nothing,
     Split(Vec<QueueJob>),
-    Batch { report: BatchReport, added: u64 },
+    Batch {
+        report: BatchReport,
+        added: u64,
+    },
 }
 
 /// A batch can be settled only after its jobs have been offered to PostgreSQL.
@@ -749,12 +890,6 @@ pub(crate) enum Worked {
         pauses: u32,
         settlement: Settlement,
     },
-}
-
-impl Worked {
-    const fn settled(outcome: ConsumeOutcome) -> Self {
-        Self::Ended(AdmittedConsumeOutcome::Settled(outcome))
-    }
 }
 
 /// When a settle has to be over, too.
@@ -858,59 +993,346 @@ mod tests {
             assert_eq!(sql.contains("priority <= $2"), is_bound, "{admission:?}");
         }
     }
+    #[test]
+    fn claim_work_reporting_path_distinguishes_committed_from_timeout_cancel_and_lost_commit_reply()
+    {
+        let sample_job = |retries| DequeuedJob {
+            id: "job-1".to_owned(),
+            fingerprint: "fp-1".to_owned(),
+            queue: PROCESS_TORRENT.to_owned(),
+            original_status: QueueJobStatus::Retry,
+            payload: "{}".to_owned(),
+            retries,
+            max_retries: 3,
+            priority: 1,
+        };
+        let timeout_err =
+            || QueuePgError::Database(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+
+        // 1. Normal committed success: Processed, Retry, Failed, Abstained (restores stored_retries).
+        let committed = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<_, QueuePgError>::Committed((
+                Settlement::Processed { retries: 2 },
+                (ErrorText::default(), Instead::Nothing),
+            )),
+        );
+        assert!(!committed.take_back_note);
+        assert!(matches!(
+            into_worked(committed.report, sample_job(2), 1),
+            Some(Ok(Worked::Ended(AdmittedConsumeOutcome::Settled(
+                ConsumeOutcome::Processed { job }
+            )))) if job.retries == 2
+        ));
+
+        let retried = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<_, QueuePgError>::Committed((
+                Settlement::Retry {
+                    retries: 2,
+                    wait_seconds: 30,
+                },
+                (ErrorText::new("temporary"), Instead::Nothing),
+            )),
+        );
+        assert!(!retried.take_back_note);
+        assert!(matches!(
+            into_worked(retried.report, sample_job(2), 1),
+            Some(Ok(Worked::Ended(AdmittedConsumeOutcome::Settled(
+                ConsumeOutcome::RetryScheduled { delay, .. }
+            )))) if delay == Duration::from_secs(30)
+        ));
+
+        let abstained = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<_, QueuePgError>::Committed((
+                Settlement::Unchanged,
+                (ErrorText::new("not mine"), Instead::Nothing),
+            )),
+        );
+        assert!(!abstained.take_back_note);
+        assert!(matches!(
+            into_worked(abstained.report, sample_job(2), 1),
+            Some(Ok(Worked::Ended(AdmittedConsumeOutcome::Abstained { job, reason })))
+                if job.retries == 1 && reason == "not mine"
+        ));
+
+        // 2. Timeout / failure before commit: takes back start note and reports error, never completion.
+        let timed_out = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<(Settlement, (ErrorText, Instead)), _>::Failed(timeout_err()),
+        );
+        assert!(
+            timed_out.take_back_note,
+            "timeout must take back the start note"
+        );
+        assert!(
+            matches!(
+                into_worked(timed_out.report, sample_job(2), 1),
+                Some(Err(QueuePgError::Database(_)))
+            ),
+            "timeout must never report completion"
+        );
+
+        // 3. Cancellation (shutdown cut settle or handler short): never reports completion.
+        let cancelled = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<(Settlement, (ErrorText, Instead)), QueuePgError>::Cancelled,
+        );
+        assert!(
+            cancelled.take_back_note,
+            "cancelled settle must take back the start note"
+        );
+        assert!(
+            into_worked(cancelled.report, sample_job(2), 1).is_none(),
+            "cancelled settle must drop the poll and never report completion"
+        );
+
+        let cut_short_undone = resolve_claim_work(
+            WorkPhase::CutShort(None),
+            ClaimEnd::<_, QueuePgError>::Committed((
+                Settlement::Unchanged,
+                (ErrorText::default(), Instead::Nothing),
+            )),
+        );
+        assert!(
+            !cut_short_undone.take_back_note,
+            "committed undo clears the start note"
+        );
+        assert!(
+            into_worked(cut_short_undone.report, sample_job(2), 1).is_none(),
+            "cut-short claim must never report completion"
+        );
+
+        // 4. Lost commit reply (CommitUnknown): takes back start note and returns Err, never completion.
+        let unknown = resolve_claim_work(
+            WorkPhase::HandlerRan,
+            ClaimEnd::<(Settlement, (ErrorText, Instead)), _>::CommitUnknown(timeout_err()),
+        );
+        assert!(
+            unknown.take_back_note,
+            "lost commit reply must take back the start note"
+        );
+        assert!(
+            matches!(
+                into_worked(unknown.report, sample_job(2), 1),
+                Some(Err(QueuePgError::Database(_)))
+            ),
+            "lost commit reply must never report completion"
+        );
+
+        // RefusedBeforeRun and PausedBeforeRun have no start note and also never announce completion on CommitUnknown.
+        let refused_unknown = resolve_claim_work(
+            WorkPhase::RefusedBeforeRun,
+            ClaimEnd::<(Settlement, (ErrorText, Instead)), _>::CommitUnknown(timeout_err()),
+        );
+        assert!(!refused_unknown.take_back_note);
+        assert!(matches!(
+            into_worked(refused_unknown.report, sample_job(1), 1),
+            Some(Err(QueuePgError::Database(_)))
+        ));
+
+        let paused_unknown = resolve_claim_work(
+            WorkPhase::PausedBeforeRun {
+                pauses: 1,
+                settlement: Settlement::Pause { seconds: 600 },
+            },
+            ClaimEnd::<(Settlement, (ErrorText, Instead)), _>::CommitUnknown(timeout_err()),
+        );
+        assert!(!paused_unknown.take_back_note);
+        assert!(matches!(
+            into_worked(paused_unknown.report, sample_job(1), 1),
+            Some(Err(QueuePgError::Database(_)))
+        ));
+    }
 }
 
 #[cfg(kani)]
 mod proofs {
-    use super::{claim_work_disposition, should_take_back_note};
+    use super::{resolve_claim_work, ClaimEnd, ClaimReport, SettledOutcome, Settlement, WorkPhase};
 
     #[kani::proof]
-    fn failed_or_silent_claim_end_always_takes_back_note_and_never_says_done() {
-        let answer_ok: bool = kani::any();
-        let end_succeeded: bool = kani::any();
-        let is_terminal_settlement: bool = kani::any();
+    fn unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled() {
+        let phase: WorkPhase<u8> = kani::any();
+        let end: ClaimEnd<(Settlement, ()), u8> = kani::any();
 
-        let disposition = claim_work_disposition(answer_ok, end_succeeded, is_terminal_settlement);
+        let outcome = resolve_claim_work(phase, end);
 
+        let has_note = matches!(phase, WorkPhase::HandlerRan | WorkPhase::CutShort(_));
+        let committed = matches!(end, ClaimEnd::Committed(_));
         assert!(
-            should_take_back_note(answer_ok, end_succeeded) == !end_succeeded,
-            "the start note must be taken back iff held.end did not succeed"
+            outcome.take_back_note == (has_note && !committed),
+            "the start note must be taken back iff a note existed and held.end did not commit"
         );
-        if !end_succeeded {
-            assert!(
-                disposition.take_back_note,
-                "a silent, timed-out, or failed claim end must take back the start note"
-            );
-            assert!(
-                !disposition.says_done,
-                "a silent, timed-out, or failed claim end must never say the job is done"
-            );
+
+        match (phase, end) {
+            (WorkPhase::CutShort(Some(err)), _) => {
+                assert!(
+                    outcome.report == ClaimReport::Error(err),
+                    "a cut-short claim with a start-note error must report that error and never settled"
+                );
+            }
+            (WorkPhase::CutShort(None), _) => {
+                assert!(
+                    outcome.report == ClaimReport::Dropped,
+                    "a shutdown-cut-short claim must report dropped and never settled"
+                );
+            }
+            (_, ClaimEnd::Failed(err) | ClaimEnd::CommitUnknown(err)) => {
+                assert!(
+                    outcome.report == ClaimReport::Error(err),
+                    "a failed, timed-out, or commit-unknown claim end must report an error and never settled"
+                );
+            }
+            (_, ClaimEnd::Cancelled) => {
+                assert!(
+                    outcome.report == ClaimReport::Dropped,
+                    "a cancelled claim end must report dropped and never settled"
+                );
+            }
+            (
+                WorkPhase::HandlerRan
+                | WorkPhase::RefusedBeforeRun
+                | WorkPhase::PausedBeforeRun { .. },
+                ClaimEnd::Committed(_),
+            ) => {}
         }
 
-        kani::cover!(!end_succeeded && answer_ok);
-        kani::cover!(!end_succeeded && !answer_ok);
-        kani::cover!(end_succeeded && disposition.says_done);
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan) && matches!(end, ClaimEnd::CommitUnknown(_)),
+            "lost commit reply after handler ran"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan) && matches!(end, ClaimEnd::Failed(_)),
+            "failed or timed-out settle after handler ran"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan) && matches!(end, ClaimEnd::Cancelled),
+            "cancelled settle after handler ran"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::CutShort(Some(_))) && matches!(end, ClaimEnd::Failed(_)),
+            "cut-short start-note failure with failed rollback"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::CutShort(None)) && matches!(end, ClaimEnd::Committed(_)),
+            "shutdown cut-short with committed note undo"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::RefusedBeforeRun)
+                && matches!(end, ClaimEnd::CommitUnknown(_)),
+            "lost commit reply on pre-run refusal"
+        );
     }
 
     #[kani::proof]
-    fn claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement() {
-        let answer_ok: bool = kani::any();
-        let end_succeeded: bool = kani::any();
-        let is_terminal_settlement: bool = kani::any();
+    fn committed_claim_reports_exact_settlement_outcome_only_after_commit() {
+        let phase: WorkPhase<u8> = kani::any();
+        let end: ClaimEnd<(Settlement, ()), u8> = kani::any();
 
-        let disposition = claim_work_disposition(answer_ok, end_succeeded, is_terminal_settlement);
+        let outcome = resolve_claim_work(phase, end);
 
-        assert!(
-            !disposition.keeps_connection,
-            "a finished poll must never keep the claim connection"
+        let is_processed = matches!(
+            outcome.report,
+            ClaimReport::Ended(SettledOutcome::Processed(()))
         );
         assert!(
-            disposition.says_done == (answer_ok && end_succeeded && is_terminal_settlement),
-            "the worker says done iff the handler ran, held.end committed, and the settlement is terminal"
+            is_processed
+                == (matches!(phase, WorkPhase::HandlerRan | WorkPhase::RefusedBeforeRun)
+                    && matches!(end, ClaimEnd::Committed((Settlement::Processed { .. }, ())))),
+            "the worker may report processed iff held.end committed a Processed settlement on an active claim"
         );
 
-        kani::cover!(disposition.says_done);
-        kani::cover!(!disposition.says_done && end_succeeded);
-        kani::cover!(!disposition.says_done && !end_succeeded);
+        if let ClaimEnd::Committed((settlement, ())) = end {
+            assert!(
+                !outcome.take_back_note,
+                "a committed claim end must never take back the start note"
+            );
+            match phase {
+                WorkPhase::HandlerRan | WorkPhase::RefusedBeforeRun => {
+                    let expected = match settlement {
+                        Settlement::Processed { .. } => SettledOutcome::Processed(()),
+                        Settlement::Retry { wait_seconds, .. } => {
+                            SettledOutcome::RetryScheduled { wait_seconds }
+                        }
+                        Settlement::Failed { .. } => SettledOutcome::Failed(()),
+                        Settlement::Unchanged | Settlement::Pause { .. } => {
+                            SettledOutcome::Abstained(())
+                        }
+                    };
+                    assert!(
+                        outcome.report == ClaimReport::Ended(expected),
+                        "a committed settlement must report the exact matching outcome variant"
+                    );
+                }
+                WorkPhase::PausedBeforeRun {
+                    pauses,
+                    settlement: pause_settlement,
+                } => {
+                    assert!(
+                        outcome.report
+                            == ClaimReport::Paused {
+                                pauses,
+                                settlement: pause_settlement,
+                            },
+                        "a committed lost-claim pause must report Paused"
+                    );
+                }
+                WorkPhase::CutShort(_) => {
+                    assert!(
+                        !matches!(
+                            outcome.report,
+                            ClaimReport::Ended(_) | ClaimReport::Paused { .. }
+                        ),
+                        "a cut-short claim must never report settled or paused"
+                    );
+                }
+            }
+        }
+
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan)
+                && matches!(
+                    outcome.report,
+                    ClaimReport::Ended(SettledOutcome::Processed(()))
+                ),
+            "committed Processed"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan)
+                && matches!(
+                    outcome.report,
+                    ClaimReport::Ended(SettledOutcome::RetryScheduled { .. })
+                ),
+            "committed RetryScheduled"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan)
+                && matches!(
+                    outcome.report,
+                    ClaimReport::Ended(SettledOutcome::Failed(()))
+                ),
+            "committed Failed"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::HandlerRan)
+                && matches!(
+                    outcome.report,
+                    ClaimReport::Ended(SettledOutcome::Abstained(()))
+                ),
+            "committed Abstained"
+        );
+        kani::cover!(
+            matches!(outcome.report, ClaimReport::Paused { .. }),
+            "committed Paused"
+        );
+        kani::cover!(
+            matches!(phase, WorkPhase::RefusedBeforeRun)
+                && matches!(
+                    outcome.report,
+                    ClaimReport::Ended(SettledOutcome::Failed(()))
+                ),
+            "committed pre-run refusal"
+        );
     }
 }

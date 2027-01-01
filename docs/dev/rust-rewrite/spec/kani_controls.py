@@ -1206,21 +1206,71 @@ CONTROLS = {
           "        (true, true) => DropFate::NothingHeld,")),
     ],
     CLAIM_SILENCE: [
-        ("failed claim end skips taking back the start note",
-         "failed_or_silent_claim_end_always_takes_back_note_and_never_says_done",
-         "the start note must be taken back iff held.end did not succeed",
-         ("        take_back_note: !end_succeeded,",
-          "        take_back_note: false,")),
-        ("silent claim end still says the job is done",
-         "claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement",
-         "the worker says done iff the handler ran, held.end committed, and the settlement is terminal",
-         ("        says_done: answer_ok && end_succeeded && is_terminal_settlement,",
-          "        says_done: answer_ok && is_terminal_settlement,")),
-        ("finished poll keeps the claim connection open",
-         "claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement",
-         "a finished poll must never keep the claim connection",
-         ("        keeps_connection: false,",
-          "        keeps_connection: !end_succeeded,")),
+        ("lost commit reply announces the job as processed",
+         "unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled",
+         "a failed, timed-out, or commit-unknown claim end must report an error and never settled",
+         ("            ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Error(error),\n"
+          "            },",
+          "            ClaimEnd::Failed(error) => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Error(error),\n"
+          "            },\n"
+          "            ClaimEnd::CommitUnknown(_) => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Ended(SettledOutcome::Processed(T::default())),\n"
+          "            },")),
+        ("cancelled settle announces the job as processed",
+         "unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled",
+         "a cancelled claim end must report dropped and never settled",
+         ("            ClaimEnd::Cancelled => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Dropped,\n"
+          "            },",
+          "            ClaimEnd::Cancelled => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Ended(SettledOutcome::Processed(T::default())),\n"
+          "            },")),
+        ("failed or silent claim end skips taking back the start note",
+         "unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled",
+         "the start note must be taken back iff a note existed and held.end did not commit",
+         ("            ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => ClaimWorkOutcome {\n"
+          "                take_back_note: true,\n"
+          "                report: ClaimReport::Error(error),\n"
+          "            },",
+          "            ClaimEnd::Failed(error) | ClaimEnd::CommitUnknown(error) => ClaimWorkOutcome {\n"
+          "                take_back_note: false,\n"
+          "                report: ClaimReport::Error(error),\n"
+          "            },")),
+        ("cut-short claim reports its rollback commit as settled",
+         "unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled",
+         "a shutdown-cut-short claim must report dropped and never settled",
+         ("        WorkPhase::CutShort(error) => ClaimWorkOutcome {\n"
+          "            take_back_note: !matches!(end, ClaimEnd::Committed(_)),\n"
+          "            report: match error {\n"
+          "                Some(error) => ClaimReport::Error(error),\n"
+          "                None => ClaimReport::Dropped,\n"
+          "            },\n"
+          "        },",
+          "        WorkPhase::CutShort(error) => match (error, end) {\n"
+          "            (None, ClaimEnd::Committed((settlement, payload))) => ClaimWorkOutcome {\n"
+          "                take_back_note: false,\n"
+          "                report: ClaimReport::Ended(settled_outcome(settlement, payload)),\n"
+          "            },\n"
+          "            (error, end) => ClaimWorkOutcome {\n"
+          "                take_back_note: !matches!(end, ClaimEnd::Committed(_)),\n"
+          "                report: match error {\n"
+          "                    Some(error) => ClaimReport::Error(error),\n"
+          "                    None => ClaimReport::Dropped,\n"
+          "                },\n"
+          "            },\n"
+          "        },")),
+        ("committed abstention is reported as processed",
+         "committed_claim_reports_exact_settlement_outcome_only_after_commit",
+         "the worker may report processed iff held.end committed a Processed settlement on an active claim",
+         ("        Settlement::Unchanged | Settlement::Pause { .. } => SettledOutcome::Abstained(payload),",
+          "        Settlement::Unchanged | Settlement::Pause { .. } => SettledOutcome::Processed(payload),")),
     ],
     RACER: [
         ("no connection is kept for second statements",
