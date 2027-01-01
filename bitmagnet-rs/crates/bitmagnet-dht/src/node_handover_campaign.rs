@@ -176,6 +176,7 @@ impl Harness {
             "queue": self.queue_len(),
             "receiverClosed": self.receiver_closed,
             "stopped": self.stopped,
+            "stopRetained": self.stopped,
             "activeHandovers": stats.active_handovers,
             "permitsHeld": stats.active_handovers,
             "inFlight": stats.in_flight,
@@ -353,9 +354,11 @@ fn play(history: &History) -> Result<Played, Refusal> {
                 if h.stopped {
                     continue;
                 }
+                let zero_receivers = h.handover.stop_receiver_count() == 0;
                 h.stopped = true;
                 h.runtime.block_on(h.handover.stop_and_drain());
                 h.settle();
+                seen.mark(zero_receivers, "stop with zero active receivers");
                 let cur = h.check_invariants(prev)?;
                 prev = Some(cur);
                 lean_states.push(h.observe_lean());
@@ -369,9 +372,11 @@ fn play(history: &History) -> Result<Played, Refusal> {
 
     // Always end with clean stop_and_drain so terminal drain invariants are verified.
     if !h.stopped {
+        let zero_receivers = h.handover.stop_receiver_count() == 0;
         h.stopped = true;
         h.runtime.block_on(h.handover.stop_and_drain());
         h.settle();
+        seen.mark(zero_receivers, "stop with zero active receivers");
         let cur = h.check_invariants(prev)?;
         prev = Some(cur);
         lean_states.push(h.observe_lean());
@@ -477,6 +482,7 @@ fn randomized_handover_histories_preserve_bounds_and_conservation() {
             ("dropped on stop", 1),
             ("offer after stop", 1),
             ("offer after close", 1),
+            ("stop with zero active receivers", 1),
             ("drained to zero", 1),
         ],
     );
@@ -554,6 +560,7 @@ fn handover_histories_conform_to_everystate_and_lean() {
             ("dropped on stop", 1),
             ("offer after stop", 1),
             ("offer after close", 1),
+            ("stop with zero active receivers", 1),
             ("drained to zero", 1),
         ],
     );
@@ -618,5 +625,50 @@ fn handover_histories_conform_to_everystate_and_lean() {
             .unwrap_or_else(PoisonError::into_inner)
             .accepts(true, &unbounded.lean_states),
         "Lean must reject active_handovers > max_handovers"
+    );
+
+    // 3. Corrupt a post-stop offer after a zero-receiver stop to enqueue nodes
+    // and leave an active task (the #777 missed-stop failure mode).
+    let zero_rx_stop = play(&History {
+        max_handovers: 1,
+        queue_cap: 1,
+        ops: vec![Op::Stop, Op::Offer(2)],
+    })
+    .expect("zero-receiver stop history");
+    assert!(everystate_allows(&zero_rx_stop).is_ok());
+    assert!(lean
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .accepts(true, &zero_rx_stop.lean_states));
+
+    let mut missed_stop = Played {
+        seen: Seen::nothing(),
+        lean_states: zero_rx_stop.lean_states.clone(),
+        tla_trace: zero_rx_stop.tla_trace.clone(),
+        max_handovers: zero_rx_stop.max_handovers,
+        queue_cap: zero_rx_stop.queue_cap,
+        max_offered: zero_rx_stop.max_offered,
+    };
+    missed_stop.lean_states[2]["queue"] = json!(1);
+    missed_stop.lean_states[2]["queued"] = json!(1);
+    missed_stop.lean_states[2]["active_handovers"] = json!(1);
+    missed_stop.lean_states[2]["in_flight"] = json!(1);
+    missed_stop.lean_states[2]["dropped_stopped"] = json!(0);
+    missed_stop.tla_trace[2]["state"]["queue"] = json!(1);
+    missed_stop.tla_trace[2]["state"]["queued"] = json!(1);
+    missed_stop.tla_trace[2]["state"]["activeHandovers"] = json!(1);
+    missed_stop.tla_trace[2]["state"]["permitsHeld"] = json!(1);
+    missed_stop.tla_trace[2]["state"]["inFlight"] = json!(1);
+    missed_stop.tla_trace[2]["state"]["droppedStopped"] = json!(0);
+    assert!(
+        everystate_allows(&missed_stop).is_err(),
+        "Everystate must reject post-stop forwarding after a zero-receiver stop"
+    );
+    assert!(
+        !lean
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .accepts(true, &missed_stop.lean_states),
+        "Lean must reject post-stop forwarding after a zero-receiver stop"
     );
 }

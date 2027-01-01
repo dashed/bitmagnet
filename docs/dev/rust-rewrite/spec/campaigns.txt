@@ -489,16 +489,18 @@ model crawler_stages::busy                                       ok in only 1 st
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 model crawler_stages::busy_in_doubt                              ok in only 1 states
 
-model node_handover::handover                ok
-model node_handover::handover_settled        ok
-model node_handover::handover_liveness       ok
-model node_handover::baseline_blocks_worker  invariant State::worker_never_blocked
-model node_handover::bug_unbounded_tasks     invariant State::bounded_handovers
-model node_handover::bug_leaks_permit        invariant State::permits_match_active
-model node_handover::bug_drops_silently      invariant State::exact_conservation
-model node_handover::bug_hangs_on_stop       property State::stop_drains
-model node_handover::driven                  ok in only 1 states
-model node_handover::driven_busy             ok in only 1 states
+model node_handover::handover                            ok
+model node_handover::handover_settled                    ok
+model node_handover::handover_liveness                   ok
+model node_handover::baseline_blocks_worker              invariant State::worker_never_blocked
+model node_handover::bug_unbounded_tasks                 invariant State::bounded_handovers
+model node_handover::bug_leaks_permit                    invariant State::permits_match_active
+model node_handover::bug_drops_silently                  invariant State::exact_conservation
+model node_handover::bug_hangs_on_stop                   property State::stop_drains
+model node_handover::bug_loses_stop_with_zero_receivers  step_property State::no_enqueue_after_stop
+model node_handover::driven                              ok in only 1 states
+model node_handover::driven_busy                         ok in only 1 states
+model node_handover::driven_stop_offer                   ok in only 1 states
 
 model cached_block_filter::fixed                                 ok
 model cached_block_filter::liveness                              ok
@@ -1149,12 +1151,13 @@ chart crawler_drain/bug_misses_route     invariant Accounted
 chart crawler_drain/bug_waits            liveness Progress
 chart crawler_drain/bug_waits_for_room   liveness Progress
 
-chart node_handover/handover             ok
-chart node_handover/bug_blocks_worker    invariant WorkerNeverBlocked
-chart node_handover/bug_unbounded_tasks  invariant BoundedHandovers
-chart node_handover/bug_leaks_permit     invariant PermitsMatchActive
-chart node_handover/bug_drops_silently   invariant ExactConservation
-chart node_handover/bug_hangs_on_stop    liveness StopDrains
+chart node_handover/handover                            ok
+chart node_handover/bug_blocks_worker                   invariant WorkerNeverBlocked
+chart node_handover/bug_unbounded_tasks                 invariant BoundedHandovers
+chart node_handover/bug_leaks_permit                    invariant PermitsMatchActive
+chart node_handover/bug_drops_silently                  invariant ExactConservation
+chart node_handover/bug_hangs_on_stop                   liveness StopDrains
+chart node_handover/bug_loses_stop_with_zero_receivers  invariant StoppedLeavesNoActive
 
 chart cached_block_filter/cached_block_filter                   ok
 chart cached_block_filter/bug_clears_local_on_stale_refresh     invariant LocalBlocksNeverLost
@@ -1468,11 +1471,12 @@ driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  d
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges at State::cut in over
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges at State::stop in clock_runs
 
-driver node_handover::real_handover            works  ok in 60 runs, 5 of 7 actions
+driver node_handover::real_handover                       works  ok in 60 runs, 5 of 7 actions
     never State::deliver, State::timeout: the driver settles immediate deliveries and advances the paused clock past the 1 s timeout in one step
-driver node_handover::bug_real_unbounded       works  diverges at State::offer in active_handovers
-driver node_handover::bug_real_drops_silently  works  diverges at State::advance_timeout in dropped_timed_out
-driver node_handover::bug_real_leaks_permit    works  diverges at State::offer in permits_held
+driver node_handover::bug_real_unbounded                  works  diverges at State::offer in active_handovers
+driver node_handover::bug_real_drops_silently             works  diverges at State::advance_timeout in dropped_timed_out
+driver node_handover::bug_real_leaks_permit               works  diverges at State::offer in permits_held
+driver node_handover::bug_real_loses_stop_zero_receivers  works  diverges at State::offer in queue
 
 driver cached_block_filter::real_cached_filter                      works  ok in 60 runs, 9 of 9 actions
 driver cached_block_filter::bug_real_clears_local_on_stale_refresh  works  diverges at State::refresh_ok in locally_blocked
@@ -2224,7 +2228,7 @@ generated crawler_sightings  passed 32 tests, seed 20261224
 generated node_handover_histories  passed 96 tests, seed 20261224
     reached drained a node; drained to zero; dropped on receiver close; dropped on stop
     reached dropped on timeout; dropped when full; empty offer; offer after close
-    reached offer after stop; queued nodes
+    reached offer after stop; queued nodes; stop with zero active receivers
 
 generated cached_block_filter_histories  passed 96 tests, seed 20261224
     reached concurrent local block preserved across stale refresh; expired TTL refresh started
@@ -2656,6 +2660,7 @@ theorem Bitmagnet.Crawler.NodeHandover.run_preserves_inv                        
 theorem Bitmagnet.Crawler.NodeHandover.step_monotone                             no axioms
 theorem Bitmagnet.Crawler.NodeHandover.step_preserves_inv                        Quot.sound, propext
 theorem Bitmagnet.Crawler.NodeHandover.stop_drains_all                           Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.stop_retains_for_late_offers              Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.Snapshot.fits_implies_safe           Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.checkHistory_sound                   Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.CachedBlockFilter.filter_fast_within_capture_ttl       propext

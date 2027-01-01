@@ -384,6 +384,31 @@ theorem stop_drains_all (s : State) (h : Inv s) :
     Nat.add_zero] at hcons ⊢
   exact ⟨trivial, trivial, hcons⟩
 
+/-- Stopping (including with zero active handovers) retains the stop for every
+subsequent offer: nothing is queued, nothing becomes active or in-flight, and
+every offered node is accounted in `droppedStopped`. -/
+theorem stop_retains_for_late_offers (s : State) (n : Nat) (h : Inv s) :
+    let afterStop := step s .stop
+    let afterOffer := step afterStop (.offer n)
+    afterOffer.queued = afterStop.queued ∧
+    afterOffer.activeHandovers = 0 ∧
+    afterOffer.inFlight = 0 ∧
+    afterOffer.droppedStopped = afterStop.droppedStopped + n := by
+  have h' := step_preserves_inv s .stop h
+  have hst : (step s .stop).stopped = true := by
+    simp only [step]
+    by_cases hs : s.stopped = true
+    · simp [hs]
+    · simp [hs]
+  have hempty : (step s .stop).active = [] := h'.2.2.2.2.1 hst
+  dsimp only
+  generalize step s .stop = afterStop at hst hempty ⊢
+  simp only [step]
+  by_cases hn : n = 0
+  · subst hn
+    simp [State.activeHandovers, State.inFlight, hempty]
+  · simp [hn, hst, State.activeHandovers, State.inFlight, hempty]
+
 /-- Closing the discovery receiver drains every active handover immediately. -/
 theorem close_drains_all (s : State) (h : Inv s) :
     let closed := step s .closeReceiver

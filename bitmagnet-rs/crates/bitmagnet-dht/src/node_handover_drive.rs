@@ -186,6 +186,13 @@ impl Drive {
                     return false;
                 }
                 self.stopped = true;
+                if self.setup.has_bug("lose-stop-zero-receivers")
+                    && self.handover.stop_receiver_count() == 0
+                {
+                    // Simulates watch::Sender::send(true) failing with zero active
+                    // receivers and leaving the stored watch value false.
+                    return true;
+                }
                 self.runtime.block_on(self.handover.stop_and_drain());
                 self.settle();
                 true
