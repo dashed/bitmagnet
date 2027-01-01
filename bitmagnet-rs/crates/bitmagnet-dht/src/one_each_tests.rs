@@ -555,3 +555,34 @@ fn many_at_once_are_one_of_each() {
     });
     assert_seen(&report, [("concurrent rush", 1)]);
 }
+
+#[tokio::test]
+async fn offer_to_any_rotates_deterministically_across_open_lanes() {
+    let room = NonZeroUsize::new(2).unwrap();
+    let (lanes, mut receivers) = OneEach::<u8, u8>::new([room; 3]);
+
+    // When all three lanes have room, consecutive offers rotate deterministically 0, 1, 2, 0, 1, 2
+    // and release the permits of the unchosen lanes.
+    let mut chosen = Vec::new();
+    for key in 0u8..6 {
+        let lane = lanes.offer_to_any(key, key).await.unwrap();
+        chosen.push(lane);
+        for other in 0..3 {
+            if other != lane {
+                assert!(!lanes.lanes()[other].keys().contains(&key));
+            }
+        }
+    }
+    assert_eq!(chosen, vec![0, 1, 2, 0, 1, 2]);
+
+    // Drain lane 1 and close lane 0; the next offer starts at lane 0 (closed -> skipped) and
+    // deterministically lands in lane 1 (open with room), releasing lane 2's permit.
+    let _ = receivers[0].try_recv().unwrap();
+    let _ = receivers[0].try_recv().unwrap();
+    receivers[0].close();
+    let _ = receivers[1].try_recv().unwrap();
+    assert_eq!(lanes.offer_to_any(9, 9).await, Ok(1));
+    assert!(!lanes.lanes()[0].keys().contains(&9));
+    assert!(lanes.lanes()[1].keys().contains(&9));
+    assert!(!lanes.lanes()[2].keys().contains(&9));
+}

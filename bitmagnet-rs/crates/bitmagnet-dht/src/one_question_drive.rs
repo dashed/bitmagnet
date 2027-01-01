@@ -197,6 +197,7 @@ struct Offer {
 
 struct Crawler {
     setup: Setup,
+    rng: fastrand::Rng,
     runtime: Runtime,
     clock: Arc<Clock>,
     table: KTable,
@@ -213,7 +214,7 @@ struct Crawler {
 }
 
 impl Crawler {
-    fn start(setup: Setup) -> Self {
+    fn start(setup: Setup, seed: u64) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -225,6 +226,7 @@ impl Crawler {
         let (stop, stopped) = watch::channel(false);
         let mut crawler = Self {
             setup,
+            rng: fastrand::Rng::with_seed(seed),
             runtime,
             clock,
             table,
@@ -490,7 +492,7 @@ impl Crawler {
                 let nodes = self.table.get_nodes_for_sample_infohashes(
                     takes,
                     |addr| !again && is_asked(addr),
-                    |left| fastrand::usize(..left),
+                    |left| self.rng.usize(..left),
                 );
                 let nodes = nodes
                     .iter()
@@ -662,7 +664,8 @@ fn drive() {
         let reply = match request["op"].as_str().unwrap() {
             "reset" => {
                 crawler = None;
-                let crawler = crawler.insert(Crawler::start(setup.clone()));
+                let seed = request["seed"].as_u64().expect("a seed");
+                let crawler = crawler.insert(Crawler::start(setup.clone(), seed));
                 json!({ "state": crawler.state() })
             }
             "step" => {
