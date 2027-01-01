@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 use tokio::sync::mpsc;
 
 use crate::one_each::{Held, Lane, NotQueued, OneEach, Place, Receiver};
+use crate::queue::QueueLength;
 use crate::{KTableNodeHandle, RoutingNode};
 
 /// An IP address without its port, and with the scope that IPv6 can have.
@@ -126,8 +127,22 @@ impl NodeLanes {
     pub(crate) fn new(
         capacities: [NonZeroUsize; 3],
     ) -> (Self, [DhtDiscoveredNodeRouteReceiver; 3]) {
-        let (lanes, receivers) = OneEach::new(capacities);
-        let receivers = receivers.map(|receiver| DhtDiscoveredNodeRouteReceiver { receiver });
+        let (lanes, [ping, find_node, sample_infohashes]) = OneEach::new(capacities);
+        let all = lanes.lanes();
+        let receivers = [
+            DhtDiscoveredNodeRouteReceiver {
+                receiver: ping,
+                length: all[0].length(),
+            },
+            DhtDiscoveredNodeRouteReceiver {
+                receiver: find_node,
+                length: all[1].length(),
+            },
+            DhtDiscoveredNodeRouteReceiver {
+                receiver: sample_infohashes,
+                length: all[2].length(),
+            },
+        ];
         (Self(lanes), receivers)
     }
 
@@ -212,9 +227,16 @@ impl DhtDiscoveredNodeRouteInput {
 /// Where the workers of one lane take their nodes.
 pub struct DhtDiscoveredNodeRouteReceiver {
     receiver: Receiver<NodeAddressKey, NodeToAsk>,
+    length: QueueLength,
 }
 
 impl DhtDiscoveredNodeRouteReceiver {
+    /// How many nodes wait in this lane, without keeping the lane open.
+    #[must_use]
+    pub(crate) fn length(&self) -> QueueLength {
+        self.length.clone()
+    }
+
     /// The next node. There is none if nobody can offer one any more, or if this is closed and empty.
     pub(crate) async fn recv_held(&mut self) -> Option<HeldNode> {
         self.receiver.recv().await

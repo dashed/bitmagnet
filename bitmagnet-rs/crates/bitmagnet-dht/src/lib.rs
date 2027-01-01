@@ -141,7 +141,8 @@ pub use dht_sample_infohashes_worker::{
 };
 pub use dht_send::{send_dht_reply, DatagramSender, DhtSendError};
 pub use dht_stage_places::{
-    DhtStagePlaces, GetPeersStage, RequestMetaInfoStage, SampleInfoHashesStage,
+    DhtCrawlerStagePlaces, DhtStagePlaces, GetPeersStage, RequestMetaInfoStage,
+    SampleInfoHashesStage,
 };
 pub use dht_tried_info_hashes::{
     DhtLookupEnd, DhtTriedInfoHashes, DhtTriedInfoHashesCounts, DhtWhichHashesRest,

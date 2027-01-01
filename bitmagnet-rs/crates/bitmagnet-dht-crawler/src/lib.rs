@@ -86,6 +86,7 @@ pub use app_config::{
 pub use batch_write::DhtBatchWriter;
 pub use blocked_torrents::{DhtOtherNameMarker, PgBlockedTorrents};
 pub use budget::{DhtBudgetStats, DhtHeldInfo};
+pub use cached_blocked_torrents::CachedBlockedTorrentsStats;
 pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
@@ -129,7 +130,7 @@ pub use routes::{
 pub use stage::{test_stage_stop, DhtCrawlerStagePlaces, StageStop};
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
-pub(crate) use cached_blocked_torrents::CachedBlockedTorrents;
+pub(crate) use cached_blocked_torrents::{CachedBlockedTorrents, CachedBlockedTorrentsStatsHandle};
 pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamConfigError,
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,

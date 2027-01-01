@@ -40,6 +40,8 @@ const DEFAULT_SAVE_PIECES: bool = false;
 #[cfg(test)]
 const DEFAULT_RESCRAPE_THRESHOLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 #[cfg(test)]
+const DEFAULT_BLOCK_FILTER_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
 const DEFAULT_METAINFO_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const DEFAULT_METAINFO_KEY_MUTEX_SIZE: usize = 1_000;
 const DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY: bool = false;
@@ -441,6 +443,15 @@ pub struct DhtCrawlerAppConfig {
     )]
     rescrape_threshold: Duration,
 
+    /// Refresh interval for the in-memory blocked-torrents Bloom filter cache, in Go duration syntax.
+    #[arg(
+        long = "dht-crawler-block-filter-refresh-interval",
+        env = "DHT_CRAWLER_BLOCK_FILTER_REFRESH_INTERVAL",
+        default_value = "60s",
+        value_parser = parse_go_duration
+    )]
+    block_filter_refresh_interval: Duration,
+
     /// Peer-wire metadata request timeout in Go duration syntax.
     #[arg(
         long = "metainfo-requester-request-timeout",
@@ -554,6 +565,7 @@ impl DhtCrawlerAppConfig {
                 rescrape_threshold: self.rescrape_threshold,
                 ..DhtInfoHashTriageConfig::default()
             },
+            block_filter_refresh_interval: self.block_filter_refresh_interval,
             persist_torrent: DhtPersistTorrentWorkerConfig {
                 plan_config: DhtTorrentPlanConfig {
                     save_files_threshold: self.save_files_threshold,
@@ -685,6 +697,11 @@ impl DhtCrawlerAppConfig {
 
     pub const fn metainfo_key_mutex_size(&self) -> usize {
         self.metainfo_key_mutex_size
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn block_filter_refresh_interval(&self) -> Duration {
+        self.block_filter_refresh_interval
     }
 
     #[cfg(test)]

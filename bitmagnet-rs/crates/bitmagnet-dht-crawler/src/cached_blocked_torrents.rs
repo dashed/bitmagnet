@@ -29,6 +29,7 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -110,6 +111,87 @@ impl CacheState {
     }
 }
 
+/// One non-transactional snapshot of [`CachedBlockedTorrents`] metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CachedBlockedTorrentsStats {
+    /// Triage filter calls satisfied from the in-memory Bloom snapshot without a DB read.
+    pub cache_hits: u64,
+    /// Authoritative `read_filter()` reloads that succeeded and installed a snapshot.
+    pub refreshes_ok: u64,
+    /// Authoritative `read_filter()` reloads that returned an error and failed closed.
+    pub refreshes_error: u64,
+    /// In-flight `read_filter()` reloads discarded without installing because either the read
+    /// exceeded `refresh_interval` before completion (failing closed) or an overflow eviction
+    /// occurred before installation (triggering a fresh reload).
+    pub refreshes_stale_discarded: u64,
+    /// Current number of locally committed block overrides held in RAM.
+    pub local_overrides: u64,
+    /// Total number of cap-overflow evictions that cleared local overrides and forced reload.
+    pub local_override_evictions: u64,
+}
+
+#[derive(Default)]
+struct CachedBlockedTorrentsStatsInner {
+    cache_hits: AtomicU64,
+    refreshes_ok: AtomicU64,
+    refreshes_error: AtomicU64,
+    refreshes_stale_discarded: AtomicU64,
+    local_overrides: AtomicU64,
+    local_override_evictions: AtomicU64,
+}
+
+/// Cloneable, sender-free view of [`CachedBlockedTorrents`] counters and gauge.
+#[derive(Clone, Default)]
+pub(crate) struct CachedBlockedTorrentsStatsHandle {
+    inner: Arc<CachedBlockedTorrentsStatsInner>,
+}
+
+impl CachedBlockedTorrentsStatsHandle {
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> CachedBlockedTorrentsStats {
+        let inner = &self.inner;
+        CachedBlockedTorrentsStats {
+            cache_hits: inner.cache_hits.load(Ordering::Relaxed),
+            refreshes_ok: inner.refreshes_ok.load(Ordering::Relaxed),
+            refreshes_error: inner.refreshes_error.load(Ordering::Relaxed),
+            refreshes_stale_discarded: inner.refreshes_stale_discarded.load(Ordering::Relaxed),
+            local_overrides: inner.local_overrides.load(Ordering::Relaxed),
+            local_override_evictions: inner.local_override_evictions.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_cache_hit(&self) {
+        increment_saturating(&self.inner.cache_hits);
+    }
+
+    fn record_refresh_ok(&self) {
+        increment_saturating(&self.inner.refreshes_ok);
+    }
+
+    fn record_refresh_error(&self) {
+        increment_saturating(&self.inner.refreshes_error);
+    }
+
+    fn record_refresh_stale_discarded(&self) {
+        increment_saturating(&self.inner.refreshes_stale_discarded);
+    }
+
+    fn set_local_overrides(&self, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.inner.local_overrides.store(count, Ordering::Relaxed);
+    }
+
+    fn record_local_override_eviction(&self) {
+        increment_saturating(&self.inner.local_override_evictions);
+    }
+}
+
+fn increment_saturating(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(1))
+    });
+}
+
 /// Bounded-TTL in-memory cache of the blocked-torrents Bloom filter with write-through local
 /// overrides and single-flight refresh.
 pub(crate) struct CachedBlockedTorrents<S = PgBlockedTorrents> {
@@ -118,6 +200,7 @@ pub(crate) struct CachedBlockedTorrents<S = PgBlockedTorrents> {
     max_local_overrides: usize,
     state: Mutex<CacheState>,
     refresh_lock: tokio::sync::Mutex<()>,
+    stats: CachedBlockedTorrentsStatsHandle,
 }
 
 impl<S> CachedBlockedTorrents<S> {
@@ -131,11 +214,17 @@ impl<S> CachedBlockedTorrents<S> {
             max_local_overrides: MAX_LOCAL_OVERRIDES,
             state: Mutex::new(CacheState::new()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            stats: CachedBlockedTorrentsStatsHandle::default(),
         }
     }
 
-    /// Overrides the snapshot refresh TTL (used in tests and formal verification drivers).
-    #[cfg(test)]
+    /// Returns a cloneable, sender-free handle to cache metrics.
+    #[must_use]
+    pub(crate) fn stats(&self) -> CachedBlockedTorrentsStatsHandle {
+        self.stats.clone()
+    }
+
+    /// Overrides the snapshot refresh TTL.
     #[must_use]
     pub(crate) fn with_refresh_interval(mut self, refresh_interval: Duration) -> Self {
         self.refresh_interval = refresh_interval;
@@ -180,9 +269,12 @@ impl<S> CachedBlockedTorrents<S> {
             state.locally_blocked.clear();
             state.snapshot = None;
             state.evicted_at_epoch = epoch;
+            self.stats.set_local_overrides(0);
+            self.stats.record_local_override_eviction();
             return;
         }
         state.locally_blocked.insert(id, epoch);
+        self.stats.set_local_overrides(state.locally_blocked.len());
     }
 
     #[cfg(test)]
@@ -200,7 +292,9 @@ impl<S> CachedBlockedTorrents<S> {
 
     #[cfg(test)]
     pub(crate) fn clear_local_overrides_for_bug_test(&self) {
-        self.lock_state().locally_blocked.clear();
+        let mut state = self.lock_state();
+        state.locally_blocked.clear();
+        self.stats.set_local_overrides(0);
     }
 
     #[cfg(test)]
@@ -288,19 +382,28 @@ impl<S: BlockedFilterSource> DhtInfoHashBlockFilter for CachedBlockedTorrents<S>
             return Ok(Vec::new());
         }
         if let Some(eligible) = self.try_filter_cached(info_hashes, Instant::now()) {
+            self.stats.record_cache_hit();
             return Ok(eligible);
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
         loop {
             if let Some(eligible) = self.try_filter_cached(info_hashes, Instant::now()) {
+                self.stats.record_cache_hit();
                 return Ok(eligible);
             }
             let load_start_epoch = self.lock_state().epoch;
             let load_started_at = Instant::now();
-            let loaded = self.source.read_filter().await?;
+            let loaded = match self.source.read_filter().await {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.stats.record_refresh_error();
+                    return Err(error);
+                }
+            };
             let finished_at = Instant::now();
             if finished_at.saturating_duration_since(load_started_at) >= self.refresh_interval {
+                self.stats.record_refresh_stale_discarded();
                 return Err(DhtLookupError::no_answer(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "blocked-torrents filter snapshot expired during read",
@@ -314,6 +417,7 @@ impl<S: BlockedFilterSource> DhtInfoHashBlockFilter for CachedBlockedTorrents<S>
                     // An overflow eviction cleared `locally_blocked` while `read_filter()` was
                     // in flight. Discard the stale read and reload so no evicted local block
                     // can be missed.
+                    self.stats.record_refresh_stale_discarded();
                     continue;
                 }
                 state.snapshot = Some(CachedSnapshot {
@@ -323,6 +427,8 @@ impl<S: BlockedFilterSource> DhtInfoHashBlockFilter for CachedBlockedTorrents<S>
                 state
                     .locally_blocked
                     .retain(|_, &mut entry_epoch| entry_epoch > load_start_epoch);
+                self.stats.set_local_overrides(state.locally_blocked.len());
+                self.stats.record_refresh_ok();
                 filter_not_locally_blocked(&state.locally_blocked, info_hashes)
             };
             return Ok(filter_against_bloom(filter.as_deref(), candidates));
@@ -781,6 +887,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slow_read_expired_on_arrival_increments_stale_discarded_and_conserves_counters() {
+        let source = Arc::new(MockSource::new());
+        let cache = Arc::new(
+            CachedBlockedTorrents::new(Arc::clone(&source))
+                .with_refresh_interval(Duration::from_secs(60)),
+        );
+        let stats = cache.stats();
+
+        // Slow read exceeding refresh_interval (65s > 60s): fails closed, does not install a
+        // snapshot, increments refreshes_stale_discarded, and preserves counter conservation.
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+        tokio::time::advance(Duration::from_secs(65)).await;
+        release.send(Ok(stale_snapshot)).unwrap();
+
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DhtLookupError::NoAnswer { .. }));
+        assert!(!cache.inspect_for_test().has_snapshot);
+        assert_eq!(
+            stats.snapshot(),
+            CachedBlockedTorrentsStats {
+                refreshes_stale_discarded: 1,
+                ..CachedBlockedTorrentsStats::default()
+            }
+        );
+
+        // Slow read at exact refresh_interval boundary (60s == 60s): also discarded fail-closed.
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2)]).await })
+        };
+        source.read_started.notified().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        release.send(Ok(stale_snapshot)).unwrap();
+
+        let err = refresh_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, DhtLookupError::NoAnswer { .. }));
+        assert!(!cache.inspect_for_test().has_snapshot);
+
+        // Subsequent DB error and fresh read round out all three outcomes.
+        source.fail_reads.store(true, Ordering::SeqCst);
+        assert!(cache.filter(&[hash(1), hash(2)]).await.is_err());
+        source.fail_reads.store(false, Ordering::SeqCst);
+        assert_eq!(
+            cache.filter(&[hash(1), hash(2)]).await.unwrap(),
+            [hash(1), hash(2)]
+        );
+        assert_eq!(
+            cache.filter(&[hash(1), hash(2)]).await.unwrap(),
+            [hash(1), hash(2)]
+        );
+
+        let snap = stats.snapshot();
+        assert_eq!(
+            snap,
+            CachedBlockedTorrentsStats {
+                cache_hits: 1,
+                refreshes_ok: 1,
+                refreshes_error: 1,
+                refreshes_stale_discarded: 2,
+                local_overrides: 0,
+                local_override_evictions: 0,
+            }
+        );
+        assert_eq!(
+            source.read_calls.load(Ordering::SeqCst) as u64,
+            snap.refreshes_ok + snap.refreshes_error + snap.refreshes_stale_discarded
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelled_slow_read_releases_refresh_lock_for_next_caller() {
         let source = Arc::new(MockSource::new());
         source.external_block(hash(1));
@@ -798,6 +982,118 @@ mod tests {
         // Dropping the timed-out future released refresh_lock so the next caller succeeds cleanly.
         assert_eq!(cache.filter(&[hash(1), hash(2)]).await.unwrap(), [hash(2)]);
         assert_eq!(source.read_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_account_exactly_for_hits_refreshes_errors_stale_discards_and_evictions() {
+        let source = Arc::new(MockSource::new());
+        let cache = Arc::new(
+            CachedBlockedTorrents::new(Arc::clone(&source))
+                .with_refresh_interval(Duration::from_secs(60))
+                .with_max_local_overrides(NonZeroUsize::new(2).unwrap()),
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.snapshot(), CachedBlockedTorrentsStats::default());
+
+        // Empty batch does not touch DB or count as a cache hit.
+        assert_eq!(cache.filter(&[]).await.unwrap(), []);
+        assert_eq!(stats.snapshot(), CachedBlockedTorrentsStats::default());
+
+        // Initial load failure increments refreshes_error only.
+        source.fail_reads.store(true, Ordering::SeqCst);
+        assert!(cache.filter(&[hash(1)]).await.is_err());
+        assert_eq!(
+            stats.snapshot(),
+            CachedBlockedTorrentsStats {
+                refreshes_error: 1,
+                ..CachedBlockedTorrentsStats::default()
+            }
+        );
+
+        // Concurrent single-flight load: leader increments refreshes_ok, coalesced waiter
+        // hits the newly installed snapshot and increments cache_hits.
+        source.fail_reads.store(false, Ordering::SeqCst);
+        let release = source.pause_next_read();
+        let initial_snapshot = source.snapshot_now();
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1)]).await })
+        };
+        source.read_started.notified().await;
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(2)]).await })
+        };
+        tokio::task::yield_now().await;
+        release.send(Ok(initial_snapshot)).unwrap();
+        assert_eq!(t1.await.unwrap().unwrap(), [hash(1)]);
+        assert_eq!(t2.await.unwrap().unwrap(), [hash(2)]);
+        assert_eq!(
+            stats.snapshot(),
+            CachedBlockedTorrentsStats {
+                cache_hits: 1,
+                refreshes_ok: 1,
+                refreshes_error: 1,
+                ..CachedBlockedTorrentsStats::default()
+            }
+        );
+
+        // Fast-path hit increments cache_hits.
+        assert_eq!(cache.filter(&[hash(1)]).await.unwrap(), [hash(1)]);
+        assert_eq!(stats.snapshot().cache_hits, 2);
+
+        // Local overrides gauge tracks exact map size; re-blocking same hash keeps count 1.
+        cache.block(hash(1)).await.unwrap();
+        assert_eq!(stats.snapshot().local_overrides, 1);
+        cache.block(hash(1)).await.unwrap();
+        assert_eq!(stats.snapshot().local_overrides, 1);
+        assert!(cache.mark_if_absent(hash(2), hash(1)).await.unwrap());
+        assert_eq!(stats.snapshot().local_overrides, 2);
+
+        // Expire TTL, start an in-flight refresh, and overflow max_local_overrides (2 -> 3rd key)
+        // while the read is in flight.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let release = source.pause_next_read();
+        let stale_snapshot = source.snapshot_now();
+        let refresh_task = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.filter(&[hash(1), hash(2), hash(3), hash(4)]).await })
+        };
+        source.read_started.notified().await;
+
+        cache.block(hash(3)).await.unwrap();
+        assert_eq!(stats.snapshot().local_overrides, 0);
+        assert_eq!(stats.snapshot().local_override_evictions, 1);
+
+        // Release stale read: must discard it (refreshes_stale_discarded == 1) and reload
+        // (refreshes_ok == 2).
+        release.send(Ok(stale_snapshot)).unwrap();
+        assert_eq!(refresh_task.await.unwrap().unwrap(), [hash(4)]);
+        assert_eq!(
+            stats.snapshot(),
+            CachedBlockedTorrentsStats {
+                cache_hits: 2,
+                refreshes_ok: 2,
+                refreshes_error: 1,
+                refreshes_stale_discarded: 1,
+                local_overrides: 0,
+                local_override_evictions: 1,
+            }
+        );
+
+        // Add one local override and refresh after TTL: override is pruned once absorbed.
+        cache.block(hash(5)).await.unwrap();
+        assert_eq!(stats.snapshot().local_overrides, 1);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(cache.filter(&[hash(4), hash(5)]).await.unwrap(), [hash(4)]);
+        assert_eq!(stats.snapshot().local_overrides, 0);
+        assert_eq!(stats.snapshot().refreshes_ok, 3);
+        assert_eq!(
+            source.read_calls.load(Ordering::SeqCst) as u64,
+            stats.snapshot().refreshes_ok
+                + stats.snapshot().refreshes_error
+                + stats.snapshot().refreshes_stale_discarded
+        );
     }
 
     #[async_trait]
