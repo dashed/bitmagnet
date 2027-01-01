@@ -20,7 +20,8 @@ mod versions;
 
 pub use deletion::{delete_and_block, Doomed};
 pub use filter::{
-    block_other_name, blocked, blocked_until_the_end, check_filter, BlockError, BlockStep,
+    block_other_name, blocked, blocked_until_the_end, check_filter, read_filter, BlockError,
+    BlockStep,
 };
 pub use seen::{delete_seen, NotDeleted};
 pub use versions::{input_versions, InputVersion, UnchangedTorrents, Written};

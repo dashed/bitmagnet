@@ -28,8 +28,8 @@ use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
-    dht_request_meta_info_channel_with_capacity, DhtCrawlerPipelinePlaces, DhtGetPeersWorker,
-    DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    dht_request_meta_info_channel_with_capacity, CachedBlockedTorrents, DhtCrawlerPipelinePlaces,
+    DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
     DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPeerWireMetaInfoRequester,
     DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
@@ -403,7 +403,9 @@ impl DhtCrawlerDownstreamComposition {
 
         let scrape_discovery = discovery.clone();
 
-        let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
+        let blocked = Arc::new(CachedBlockedTorrents::new(PgBlockedTorrents::new(
+            pool.clone(),
+        )));
         let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
         let blocker: Arc<dyn DhtInfoHashBlocker> = blocked.clone();
 

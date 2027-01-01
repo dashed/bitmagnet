@@ -9,7 +9,7 @@ use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
 use bitmagnet_blocking::{
-    blocked, blocked_until_the_end, delete_and_block, BlockError, BlockStep, Doomed,
+    blocked, blocked_until_the_end, delete_and_block, read_filter, BlockError, BlockStep, Doomed,
 };
 use bitmagnet_bloom::{StableBloomCodecError, StableBloomFilter, StableBloomGeometry};
 use bitmagnet_db::{OpenTransaction, Reader};
@@ -152,6 +152,10 @@ async fn deletes_and_blocks_at_once() {
         seed(&pool, &all).await;
         // Without a filter nothing is blocked.
         assert_eq!(are_blocked(&pool, &all).await, []);
+        assert!(read_filter(soon(&pool))
+            .await
+            .expect("read absent")
+            .is_none());
 
         // One of them twice, and one that no torrent has.
         let banned = [hash(4), hash(2), hash(2), hash(77)];
@@ -164,8 +168,13 @@ async fn deletes_and_blocks_at_once() {
         assert_eq!(are_blocked(&pool, &asked).await, expected);
         assert_eq!(torrents(&pool).await, 3);
         let filter = whole(&pool).await;
+        let read_back = read_filter(soon(&pool))
+            .await
+            .expect("read populated")
+            .expect("filter exists");
         for hash in &asked {
             assert_eq!(filter.test(hash.as_slice()), expected.contains(hash));
+            assert_eq!(read_back.test(hash.as_slice()), expected.contains(hash));
         }
 
         // Nothing to do is no reason to touch the filter.
@@ -190,10 +199,19 @@ async fn makes_the_first_filter() {
             sql(&pool, "DELETE FROM bloom_filters").await;
             sql(&pool, row).await;
             assert_eq!(are_blocked(&pool, &[hash(1)]).await, []);
+            assert!(read_filter(soon(&pool))
+                .await
+                .expect("read empty")
+                .is_none());
             delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
                 .await
                 .expect("block");
             assert_eq!(are_blocked(&pool, &[hash(1), hash(2)]).await, [hash(1)]);
+            let read_back = read_filter(soon(&pool))
+                .await
+                .expect("read created")
+                .expect("filter exists");
+            assert!(read_back.test(hash(1).as_slice()));
             assert!(whole(&pool).await.test(hash(1).as_slice()));
             let length: i32 = sqlx::query_scalar("SELECT length(lo_get($1))")
                 .bind(object(&pool).await)
@@ -341,6 +359,8 @@ async fn a_damaged_filter_stops_everything() {
             assert_eq!(torrents(&pool).await, 1, "{damage}");
             let error = blocked(soon(&pool), &[hash(1)]).await.unwrap_err();
             assert!(fits(&error), "{damage}: {error:?}");
+            let read_error = read_filter(soon(&pool)).await.unwrap_err();
+            assert!(fits(&read_error), "{damage} (read_filter): {read_error:?}");
             println!("{}", full(&error));
         }
         assert_eq!(object, self::object(&pool).await);

@@ -119,8 +119,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{
-        DhtInfoHashBlockFilter as _, DhtTorrentTriageLookup as _, DhtTorrentV2Lookup as _,
-        PgBlockedTorrents, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+        CachedBlockedTorrents, DhtInfoHashBlockFilter as _, DhtTorrentTriageLookup as _,
+        DhtTorrentV2Lookup as _, PgBlockedTorrents, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
     };
 
     use super::*;
@@ -149,6 +149,9 @@ mod tests {
         let pool = silent_database().await;
         let within = Duration::from_millis(20);
         let filter = PgBlockedTorrents::new(pool.clone()).with_answer_within(within);
+        let cached = CachedBlockedTorrents::new(
+            PgBlockedTorrents::new(pool.clone()).with_answer_within(within),
+        );
         let triage = PgDhtTorrentTriageLookup::new(pool.clone()).with_answer_within(within);
         let v2 = PgDhtTorrentV2Lookup::new(pool).with_answer_within(within);
         let hashes = [InfoHash::from([1; 20])];
@@ -156,12 +159,13 @@ mod tests {
         let answers = async {
             [
                 filter.filter(&hashes).await.map(drop),
+                cached.filter(&hashes).await.map(drop),
                 triage.lookup(&hashes).await.map(drop),
                 triage.saved_under_other_hash(&hashes).await.map(drop),
                 v2.lookup_existing_v2(&[[1; 32]]).await.map(drop),
             ]
         };
-        // All four deadlines must beat this timer, which must beat the pool's own timeout.
+        // All five deadlines must beat this timer, which must beat the pool's own timeout.
         // Otherwise the pool could give up for us and hide a missing deadline.
         let answers = tokio::time::timeout(Duration::from_secs(5), answers);
         for answer in answers.await.expect("each gives up") {

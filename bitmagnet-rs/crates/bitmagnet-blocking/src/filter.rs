@@ -59,6 +59,9 @@ const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
      WHERE f.key = $1::text";
+const READ_WHOLE_SQL: &str = "SELECT f.oid, \
+     CASE WHEN f.oid IS NULL THEN NULL ELSE pg_catalog.lo_get(f.oid) END AS bytes \
+     FROM public.bloom_filters f WHERE f.key = $1::text";
 const CREATE_SQL: &str = "SELECT pg_catalog.lo_create(0::oid)";
 const WRITE_SQL: &str = "SELECT pg_catalog.lo_put($1::oid, p.part * $2::bigint, p.bytes) \
      FROM unnest($3::bigint[], $4::bytea[]) AS p(part, bytes)";
@@ -201,6 +204,38 @@ pub async fn blocked(
     let question = Question::about(info_hashes);
     let rows = reader.fetch_all(question.query()).await;
     question.answer(&rows.map_err(|error| BlockError::filter("read")(error.into()))?)
+}
+
+/// Reads the entire filter of blocked torrents in one query, for a caller that keeps a
+/// read-only snapshot in memory between refreshes.
+///
+/// Returns `Ok(None)` when no filter row exists yet or its large object is `NULL`.
+/// Fails closed with [`BlockError::Damaged`] if the stored bytes are not a valid filter
+/// of the expected geometry, or [`BlockError::Filter`] on database or timeout errors.
+///
+/// Uses only `SELECT (key, oid)` on `public.bloom_filters` and `SELECT` on the large
+/// object. Whoever saves torrents still asks [`blocked_until_the_end`] directly against
+/// PostgreSQL.
+pub async fn read_filter(reader: Reader<'_>) -> Result<Option<StableBloomFilter>, BlockError> {
+    let query = sqlx::query(READ_WHOLE_SQL).bind(KEY);
+    let rows = reader
+        .fetch_all(query)
+        .await
+        .map_err(|error| BlockError::filter("read")(error.into()))?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let oid = row
+        .try_get::<Option<Oid>, _>("oid")
+        .map_err(BlockError::filter("read"))?;
+    if oid.is_none() {
+        return Ok(None);
+    }
+    let bytes = row
+        .try_get::<Vec<u8>, _>("bytes")
+        .map_err(BlockError::filter("read"))?;
+    let filter = StableBloomFilter::from_bytes(&bytes, geometry()).map_err(BlockError::Damaged)?;
+    Ok(Some(filter))
 }
 
 /// Which of these hashes are blocked, while nobody can block one more until `transaction` ends.

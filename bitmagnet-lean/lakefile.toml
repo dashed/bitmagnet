@@ -1,5 +1,5 @@
 name = "bitmagnet"
-defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape", "crawler-flow", "one-each", "node-handover"]
+defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape", "crawler-flow", "one-each", "node-handover", "cached-block-filter"]
 
 [leanOptions]
 autoImplicit = false
@@ -39,3 +39,7 @@ root = "Conformance.OneEach"
 [[lean_exe]]
 name = "node-handover"
 root = "Conformance.NodeHandover"
+
+[[lean_exe]]
+name = "cached-block-filter"
+root = "Conformance.CachedBlockFilter"

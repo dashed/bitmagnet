@@ -18,6 +18,7 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
+mod cached_blocked_torrents;
 mod chunks;
 mod closer_nodes;
 #[cfg(test)]
@@ -128,6 +129,7 @@ pub use routes::{
 pub use stage::{test_stage_stop, DhtCrawlerStagePlaces, StageStop};
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
+pub(crate) use cached_blocked_torrents::CachedBlockedTorrents;
 pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamConfigError,
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,

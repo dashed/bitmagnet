@@ -41,6 +41,10 @@ impl PgBlockedTorrents {
     fn deadline(&self) -> Instant {
         Instant::now() + self.answer_within
     }
+
+    pub(crate) fn reader(&self) -> Reader<'_> {
+        Reader::until(&self.pool, self.deadline())
+    }
 }
 
 #[async_trait]
