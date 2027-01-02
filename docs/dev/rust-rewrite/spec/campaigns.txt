@@ -2866,6 +2866,23 @@ theorem Bitmagnet.StorageOpt.FileFilter.triState_no_sound                       
 theorem Bitmagnet.StorageOpt.FileFilter.triState_no_unnecessary_fallback                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.StorageOpt.FileFilter.triState_yes_sound                                  Classical.choice, Quot.sound, propext
 
+theorem Bitmagnet.StorageOpt.ParetoMinimax.branch_and_bound_pareto_pruning_sound            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.branch_and_bound_pruning_sound                   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.cegis_admitted_sound_only                        no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.cegis_family_pruning_sound                       no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.cegis_refuted_never_sound                        no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.cegis_sound_never_pruned                         Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.cost_ratio_monotone                              no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.minimax_witness_optimal                          Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.negative_control_reversed_throughput_selects_dominated  Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.negative_control_unknown_as_sound_admits_invalid no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.pareto_dominates_asymm                           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.pareto_dominates_irrefl                          no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.pareto_dominates_trans                           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.pareto_frontier_nonempty                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.ParetoMinimax.throughput_penalty_antitone                      no axioms
+theorem Bitmagnet.StorageOpt.ParetoMinimax.throughput_penalty_strict_antitone               no axioms
+
 theorem Bitmagnet.StorageOpt.TextProjection.addField_cross_field_gap                        Quot.sound, propext
 theorem Bitmagnet.StorageOpt.TextProjection.addField_preserves_existing                     no axioms
 theorem Bitmagnet.StorageOpt.TextProjection.addField_within_field_adjacent                  Classical.choice, Quot.sound, propext
