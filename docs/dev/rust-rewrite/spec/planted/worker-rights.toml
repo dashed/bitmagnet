@@ -49,3 +49,43 @@ caught_by = [
   { program = "queue_pg", test = "rights::a_worker_is_refused_what_is_not_its_own", message = "rights_test_worker may: SELECT count(*) FROM public.queue_jobs" },
   { program = "queue_pg", test = "rights::the_batch_worker_needs_all_its_rights_and_no_more", message = "SELECT ON queue_jobs FROM rights_test_worker" },
 ]
+
+[[bugs]]
+name = "the process_torrent worker may not delete stale torrent_contents"
+file = "../testdata/roles/process_torrent.sql"
+edits = [
+  { old = "  SELECT,\n  INSERT,\n  DELETE,\n  UPDATE (", new = "  SELECT,\n  INSERT,\n  UPDATE (" },
+]
+caught_by = [
+  { program = "worker_pg", test = "rights::the_worker_needs_all_its_rights_and_no_more", message = "the rights are enough: " },
+]
+
+[[bugs]]
+name = "the process_torrent worker may not update bloom_filters when oid is null"
+file = "../testdata/roles/process_torrent.sql"
+edits = [
+  { old = "  SELECT (key, oid),\n  INSERT,\n  UPDATE (oid, updated_at)\nON public.bloom_filters TO {runtime};", new = "  SELECT (key, oid),\n  INSERT\nON public.bloom_filters TO {runtime};" },
+]
+caught_by = [
+  { program = "worker_pg", test = "rights::the_worker_needs_all_its_rights_and_no_more", message = "the rights are enough: " },
+]
+
+[[bugs]]
+name = "an ordinary producer may escalate due_now and reset retries"
+file = "../testdata/roles/dht_crawler.sql"
+edits = [
+  { old = "GRANT SELECT, INSERT, UPDATE (run_after) ON public.queue_jobs TO {runtime};", new = "GRANT SELECT, INSERT, UPDATE (status, retries, run_after, priority) ON public.queue_jobs TO {runtime};" },
+]
+caught_by = [
+  { program = "queue_pg", test = "rights::real_producer_and_due_now_roles_enforce_queue_boundaries", message = "ordinary producer rights_prod_crawler must not escalate due_now" },
+]
+
+[[bugs]]
+name = "the authorized due-now role lacks priority update on queue_jobs"
+file = "../testdata/roles/api_changes.sql"
+edits = [
+  { old = "  UPDATE (status, retries, run_after, priority),", new = "  UPDATE (status, retries, run_after)," },
+]
+caught_by = [
+  { program = "queue_pg", test = "rights::real_producer_and_due_now_roles_enforce_queue_boundaries", message = "authorized due-now caller rights_prod_api_changes must succeed" },
+]

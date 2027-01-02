@@ -484,3 +484,102 @@ turn the setting off. A Go image from before this metric does not show it. Its f
 start.
 
 `docs/dev/rust-rewrite/spec/queue_cleanup.spock` is the model of this, and drives both real cleaners.
+
+## Role-to-operation mapping and deployment drift detection
+
+Every queue worker, ordinary producer, and authorized `due_now` caller has a minimal PostgreSQL role
+definition in `testdata/roles/`:
+
+| Role file | Principal | Queue / capability privileges | Mapped paths | Refused operations (PostgreSQL) |
+| --- | --- | --- | --- | --- |
+| `testdata/roles/process_torrent_batch.sql` (`{runtime}`) | `bitmagnet-process-torrent-batch` | `USAGE ON SCHEMA public`; `EXECUTE` on 13 `SECURITY DEFINER` functions (`process_torrent_batch_claim_job`, `process_torrent_batch_settle_{processed,retry,failed}`, `process_torrent_batch_select_page`, `process_torrent_batch_enqueue_plan`, `process_torrent_batch_status_counts`, `queue_delete_overdue_jobs`, and 5 `process_torrent_batch_queue_job_*` note calls). Zero direct table privileges. | Claim, settlement (migration 47 retry-transition checks), page selection, child/continuation enqueue, lost-claim notes, overdue cleanup (`--cleanup`), queue-depth metrics scrape | All direct `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` on `queue_jobs`, `queue_job_starts`, `torrents`, `torrent_contents`, `bloom_filters`, `deleted_torrents` (`42501`); direct `ensure_process_torrent_jobs` (`42501`); cross-queue claim/settle/notes (`P0002`); illegal retry resets/jumps (`22023`); non-canonical page/plan parameters (`22023`); `SET ROLE {owner}` (`42501`); DDL (`42501`) |
+| `testdata/roles/process_torrent_batch.sql` (`{owner}`, `NOLOGIN`) | Owner of all 24 batch/cleanup/note functions | `USAGE` on `public` and `public.queue_job_status`; `SELECT` on `torrents`, `torrent_contents`; `SELECT, INSERT, UPDATE, DELETE` on `queue_jobs`, `queue_job_starts` | Executes `SECURITY DEFINER` bodies for batch claim/settle/select/enqueue/metrics, `queue_delete_overdue_jobs()`, and both queues' migration-46 note functions | `NOLOGIN`; runtime roles cannot `SET ROLE {owner}` (`42501`); all `SECURITY DEFINER` functions pin `search_path = pg_catalog, pg_temp` and revoke `PUBLIC` `EXECUTE` |
+| `testdata/roles/process_torrent.sql` (`{runtime}`) | `bitmagnet-process-torrent-worker` | `SELECT, INSERT, UPDATE (status, retries, ran_at, error, run_after)` on `queue_jobs`; `EXECUTE` on 5 `queue_job_*` note functions; table/column grants for classification & blocking (see `bitmagnet-processor/CONTRACT.md`) | Claim, settlement, split enqueue (`ensure_process_torrent_jobs` with `due_now => false`), lost-claim notes, classification persistence, stale `torrent_contents` delete, torrent delete + bloom-filter blocking; metrics are in-process | `DELETE`/`TRUNCATE` on `queue_jobs`, `UPDATE` on `queue`/`payload`/`fingerprint`/`priority`/`max_retries`, `due_now => true` retry reset, all `process_torrent_batch_*` / `queue_delete_overdue_jobs` / `ingest_shadow_*` / `queue_job_*_for` functions, direct `queue_job_starts` access, `torrent_tags` / `reprocess_batch_requests` writes, DDL (`42501`); cross-queue note calls (`P0002`) |
+| `testdata/roles/dht_crawler.sql`, `dht_crawler_blob_only.sql` (`{runtime}`) | `bitmagnet-dht-crawler-app` (ordinary producer) | `SELECT, INSERT, UPDATE (run_after)` on `queue_jobs` (plus torrent/source/blocking grants) | Ordinary `ensure_process_torrent_jobs(..., due_now => false)` in save transaction (locks waiting job via `UPDATE (run_after)`, adds copy if running) | `ensure_process_torrent_jobs(..., due_now => true)` retry reset (`42501`); `UPDATE` on `status`/`retries`/`priority`/`queue`, `DELETE`/`TRUNCATE` on `queue_jobs`; all worker/batch/cleanup/note/shadow functions; `queue_job_starts`; DDL (`42501`) |
+| `testdata/roles/api_import.sql` (`{runtime}`) | `bitmagnet-api` `/import` & CLI importer (ordinary producer) | Column-scoped `SELECT (fingerprint, status, run_after)`, `INSERT (...)`, `UPDATE (run_after)` on `queue_jobs` (plus import table grants) | Ordinary `ensure_process_torrent_jobs(..., due_now => false)` in import transaction | Same as crawler ordinary producer, plus `DELETE ON torrents` (`42501`) |
+| `testdata/roles/api_changes.sql` (`{runtime}`) | `bitmagnet-api` mutation & reprocess pool (authorized `due_now` caller) | `SELECT, INSERT, DELETE, UPDATE (status, retries, run_after, priority)` on `queue_jobs`; `SELECT, INSERT` on `reprocess_batch_requests`; `EXECUTE` on `ensure_process_torrent_jobs(...)` | User-requested `ensure_jobs_due_now` (resets waiting retry job to `pending`, `retries = 0`), queue purge (`DELETE`), durable batch reprocess receipt insert | Settlement tampering (`UPDATE` on `ran_at`/`error`/`queue`/`payload`), receipt mutation/deletion (`UPDATE`/`DELETE` on `reprocess_batch_requests`), prohibited deletions (`torrent_contents`, `torrent_hints`, `torrents_torrent_sources`, `deleted_torrents`, `bloom_filters`), all worker/batch/cleanup/note/shadow functions, `queue_job_starts`, DDL (`42501`) |
+| `bitmagnet-rs/crates/bitmagnet-api/rights.sql` (`bitmagnet_api`) | `bitmagnet-api` read-only pool | `SELECT` on `queue_jobs` (and read tables) | Queue inspection reads only | Direct `INSERT`/`UPDATE`/`DELETE` on `queue_jobs`, `ensure_process_torrent_jobs` (`due_now` false or true), all worker/batch/cleanup/note/shadow functions, DDL (`42501`) |
+
+Note on sequencing with [#295](https://github.com/dashed/bitmagnet/issues/295): while Go's
+`process_torrent` handler still coexists, `process_torrent.sql` and the ordinary producer roles
+retain `INSERT` (and for `process_torrent.sql`, `UPDATE` on claim/settle columns) on `queue_jobs`
+because `ensure_process_torrent_jobs` runs `SECURITY INVOKER` and `process_torrent` claims/settles
+directly. #295 tracks replacing direct `queue_jobs` writes with queue-scoped `SECURITY DEFINER`
+capabilities once Go's handler is retired.
+
+### Detecting grant drift in deployment (read-only)
+
+Inspect a live deployment without issuing any `GRANT`, `REVOKE`, or `ALTER` by running these
+read-only catalog queries and comparing the result against a freshly migrated disposable database
+initialized with the `testdata/roles/*.sql` files:
+
+```sql
+-- 1. Effective table, column, and function privileges for all deployed worker/producer roles
+--    (same catalog query as testdata/roles/rights.sql). Replace the array with deployed role names.
+SELECT rights.what, quote_ident(roles.rolname) AS whose
+FROM (
+  SELECT format('%s ON %s', acl.privilege_type, class.oid::regclass) AS what, acl.grantee
+  FROM pg_class AS class, aclexplode(class.relacl) AS acl
+  UNION ALL
+  SELECT format('%s (%I) ON %s', acl.privilege_type, attribute.attname, attribute.attrelid::regclass),
+         acl.grantee
+  FROM pg_attribute AS attribute, aclexplode(attribute.attacl) AS acl
+  UNION ALL
+  SELECT format('EXECUTE ON FUNCTION %s', function.oid::regprocedure), acl.grantee
+  FROM pg_proc AS function, aclexplode(function.proacl) AS acl
+  WHERE acl.grantee <> function.proowner
+) AS rights
+JOIN pg_roles AS roles ON roles.oid = rights.grantee
+WHERE roles.rolname = ANY(ARRAY[
+  'BATCH_OWNER', 'BATCH_WORKER', 'TORRENT_WORKER',
+  'DHT_CRAWLER', 'API_IMPORT', 'API_CHANGES', 'API_READER'
+])
+ORDER BY rights.what, whose;
+
+-- 2. Verify SECURITY DEFINER hardening and PUBLIC revocations (must return 0 rows).
+SELECT p.oid::regprocedure::text AS unsafe_definer
+FROM pg_proc AS p
+WHERE p.prosecdef AND p.pronamespace = 'public'::regnamespace
+  AND (NOT coalesce('search_path=pg_catalog, pg_temp' = ANY(p.proconfig), false)
+       OR has_function_privilege('public', p.oid, 'EXECUTE'))
+ORDER BY 1;
+
+-- 3. Verify internal queue-parameterized helpers and queue tables are not open to PUBLIC
+--    (must return 0 rows).
+SELECT p.oid::regprocedure::text AS exposed_helper
+FROM pg_proc AS p
+WHERE p.pronamespace = 'public'::regnamespace
+  AND (p.proname = 'queue_job_note_queue' OR p.proname LIKE 'queue_job_%_for')
+  AND has_function_privilege('public', p.oid, 'EXECUTE')
+UNION ALL
+SELECT format('%s ON %s (PUBLIC)', acl.privilege_type, c.oid::regclass)
+FROM pg_class AS c, aclexplode(c.relacl) AS acl
+WHERE c.relnamespace = 'public'::regnamespace
+  AND c.relname IN ('queue_jobs', 'queue_job_starts', 'reprocess_batch_requests')
+  AND acl.grantee = 0
+ORDER BY 1;
+
+-- 4. Verify function ownership of batch/cleanup/note capabilities matches the NOLOGIN owner role.
+SELECT p.oid::regprocedure::text AS function_sig, p.proowner::regrole::text AS owner
+FROM pg_proc AS p
+WHERE p.pronamespace = 'public'::regnamespace
+  AND (p.proname LIKE 'process_torrent_batch_%'
+       OR p.proname LIKE 'queue_job_%'
+       OR p.proname = 'queue_delete_overdue_jobs')
+ORDER BY 1;
+
+-- 5. Verify no deployed runtime/owner role is superuser, inherits unexpectedly, or belongs to
+--    unexpected parent roles (must return 0 rows for privileged flags / unexpected memberships).
+SELECT r.rolname, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication, r.rolbypassrls,
+       r.rolcanlogin, r.rolinherit,
+       array_remove(array_agg(m.roleid::regrole::text ORDER BY m.roleid), NULL) AS member_of
+FROM pg_roles AS r
+LEFT JOIN pg_auth_members AS m ON m.member = r.oid
+WHERE r.rolname = ANY(ARRAY[
+  'BATCH_OWNER', 'BATCH_WORKER', 'TORRENT_WORKER',
+  'DHT_CRAWLER', 'API_IMPORT', 'API_CHANGES', 'API_READER'
+])
+GROUP BY r.oid, r.rolname, r.rolsuper, r.rolcreaterole, r.rolcreatedb, r.rolreplication,
+         r.rolbypassrls, r.rolcanlogin, r.rolinherit
+ORDER BY r.rolname;
+```
