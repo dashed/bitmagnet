@@ -28,5 +28,6 @@ mod proxy;
 mod rights;
 mod rows;
 mod sources;
+mod sparse_identity;
 mod two_names;
 mod worker;

@@ -391,3 +391,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "pg_torrent_triage_lookup_sparse_identity.rs"]
+mod sparse_identity;
