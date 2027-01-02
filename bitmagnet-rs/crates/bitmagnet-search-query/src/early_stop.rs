@@ -28,17 +28,22 @@ use serde::{Deserialize, Serialize};
 use crate::order::{TorrentContentOrder, TorrentContentOrderField};
 
 /// Structural separation of search ranking regimes (#806).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SearchRankingMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchRankingMode {
     /// Exact relevance ranking over all eligible rows. Never cuts off by newest-N;
     /// early stop is allowed only with a proven unseen upper bound.
     ExactRelevance,
     /// Explicit index-orderable sort (`published_at`, `seeders`, `size`, etc.).
     ExplicitOrder,
     /// Path-index sidecar candidate search (separate freshness/fallback contract).
+    #[cfg(test)]
+    #[allow(dead_code)]
     PathSearch,
     /// Deliberately bounded Torznab newest-N ranking (filter BEFORE cutoff).
-    BoundedTorznabNewest { ranked: NonZeroU32 },
+    BoundedTorznabNewest {
+        #[cfg_attr(not(test), allow(dead_code))]
+        ranked: NonZeroU32,
+    },
 }
 
 impl SearchRankingMode {
@@ -47,7 +52,7 @@ impl SearchRankingMode {
     /// Empty orders default to `published_at DESC` (explicit order). Any search
     /// whose primary order is `Relevance` is strictly [`Self::ExactRelevance`].
     #[must_use]
-    pub fn from_search_orders(orders: &[TorrentContentOrder]) -> Self {
+    pub(crate) fn from_search_orders(orders: &[TorrentContentOrder]) -> Self {
         match orders.first() {
             Some(order) if order.field == TorrentContentOrderField::Relevance => {
                 Self::ExactRelevance
@@ -58,7 +63,10 @@ impl SearchRankingMode {
 
     /// Classify a Torznab search request with an explicit `ranked` window.
     #[must_use]
-    pub fn from_torznab_order(order: Option<TorrentContentOrder>, ranked: NonZeroU32) -> Self {
+    pub(crate) fn from_torznab_order(
+        order: Option<TorrentContentOrder>,
+        ranked: NonZeroU32,
+    ) -> Self {
         match order {
             Some(order) if order.field == TorrentContentOrderField::Relevance => {
                 Self::BoundedTorznabNewest { ranked }
@@ -72,13 +80,13 @@ impl SearchRankingMode {
     /// Only [`Self::ExplicitOrder`] with conditions has an ordering index to race
     /// against an all-hits plan. Exact relevance has no `ts_rank_cd` ordering index.
     #[must_use]
-    pub const fn supports_competing_order_plan(self, has_conditions: bool) -> bool {
+    pub(crate) const fn supports_competing_order_plan(self, has_conditions: bool) -> bool {
         has_conditions && matches!(self, Self::ExplicitOrder)
     }
 
     /// Whether an arbitrary newest-N cutoff is permitted under this mode's contract.
     #[must_use]
-    pub const fn allows_newest_cutoff(self) -> bool {
+    pub(crate) const fn allows_newest_cutoff(self) -> bool {
         matches!(self, Self::BoundedTorznabNewest { .. })
     }
 }
@@ -87,8 +95,9 @@ impl SearchRankingMode {
 ///
 /// Handles `-0.0 < +0.0`, subnormals, infinities, and NaN without floating-point
 /// precision loss or partial-order gaps.
+#[cfg(test)]
 #[must_use]
-pub const fn f32_to_sortable_u32(value: f32) -> u32 {
+pub(crate) const fn f32_to_sortable_u32(value: f32) -> u32 {
     let bits = value.to_bits();
     if (bits & 0x8000_0000) != 0 {
         !bits
@@ -123,7 +132,7 @@ impl RankedHit {
 
     /// Strict precedence in descending complete order (`self` comes strictly before `other`).
     #[must_use]
-    pub const fn precedes(&self, other: &Self) -> bool {
+    pub(crate) const fn precedes(&self, other: &Self) -> bool {
         if self.score != other.score {
             self.score > other.score
         } else if self.tie_secondary != other.tie_secondary {
@@ -141,7 +150,7 @@ impl RankedHit {
 
     /// Compare two hits in newest-first order (`published_at DESC, row_id DESC`), matching `newest.rs`.
     #[must_use]
-    pub fn cmp_newest(&self, other: &Self) -> Ordering {
+    pub(crate) fn cmp_newest(&self, other: &Self) -> Ordering {
         (other.published_at, other.row_id).cmp(&(self.published_at, self.row_id))
     }
 }
@@ -180,10 +189,11 @@ pub enum UnseenBound {
     },
 }
 
+#[cfg(test)]
 impl UnseenBound {
     /// Verify whether this bound validly upper-bounds an unseen eligible row `hit`.
     #[must_use]
-    pub const fn is_valid_for(&self, hit: &RankedHit) -> bool {
+    pub(crate) const fn is_valid_for(&self, hit: &RankedHit) -> bool {
         if !hit.eligible {
             return true;
         }
@@ -208,7 +218,7 @@ impl UnseenBound {
 
     /// Verify whether this bound validly upper-bounds every eligible row in `unseen`.
     #[must_use]
-    pub fn is_valid_for_all(&self, unseen: &[RankedHit]) -> bool {
+    pub(crate) fn is_valid_for_all(&self, unseen: &[RankedHit]) -> bool {
         unseen.iter().all(|hit| self.is_valid_for(hit))
     }
 }
@@ -231,7 +241,7 @@ pub struct ExactTopKOutcome {
 
 /// Streaming top-`k` state machine enforcing the Lean-verified early-stop condition.
 #[derive(Debug, Clone)]
-pub struct TopKScanState {
+pub(crate) struct TopKScanState {
     window: PageWindow,
     needed: usize,
     /// Descending-sorted buffer of at most `needed` eligible hits.
@@ -241,7 +251,7 @@ pub struct TopKScanState {
 
 impl TopKScanState {
     #[must_use]
-    pub fn new(window: PageWindow) -> Self {
+    pub(crate) fn new(window: PageWindow) -> Self {
         let needed = window.needed();
         Self {
             window,
@@ -252,7 +262,7 @@ impl TopKScanState {
     }
 
     /// Insert one scanned candidate (eligible or ineligible) into the bounded top-`k` buffer.
-    pub fn push(&mut self, hit: RankedHit) {
+    pub(crate) fn push(&mut self, hit: RankedHit) {
         self.scanned += 1;
         if !hit.eligible || self.needed == 0 {
             return;
@@ -272,7 +282,7 @@ impl TopKScanState {
 
     /// Weakest buffered hit (the `needed`-th best hit once full).
     #[must_use]
-    pub fn threshold(&self) -> Option<&RankedHit> {
+    pub(crate) fn threshold(&self) -> Option<&RankedHit> {
         if self.buf.len() < self.needed || self.needed == 0 {
             None
         } else {
@@ -290,7 +300,7 @@ impl TopKScanState {
     /// - For [`UnseenBound::WithTie`], requires strict dominance under the complete
     ///   total order `(score, tie_secondary, row_id)`.
     #[must_use]
-    pub fn can_early_stop(&self, bound: &UnseenBound) -> bool {
+    pub(crate) fn can_early_stop(&self, bound: &UnseenBound) -> bool {
         if self.needed == 0 {
             return true;
         }
@@ -310,7 +320,7 @@ impl TopKScanState {
 
     /// Extract `(items, has_next_page)` from the current buffer and record skipped count.
     #[must_use]
-    pub fn finish(self, skipped: usize) -> ExactTopKOutcome {
+    pub(crate) fn finish(self, skipped: usize) -> ExactTopKOutcome {
         let page = extract_page(&self.buf, self.window);
         ExactTopKOutcome {
             page,
@@ -323,7 +333,7 @@ impl TopKScanState {
 
 /// Extract `(items, has_next_page)` from a descending-sorted slice of eligible hits.
 #[must_use]
-pub fn extract_page(sorted: &[RankedHit], window: PageWindow) -> ExactPage {
+pub(crate) fn extract_page(sorted: &[RankedHit], window: PageWindow) -> ExactPage {
     let start = window.offset.min(sorted.len());
     let end = window.offset.saturating_add(window.limit).min(sorted.len());
     let items = sorted[start..end].to_vec();
@@ -387,9 +397,11 @@ pub fn torznab_newest_reference(
 }
 
 /// Representative query classes from `#806` and `docs/dev/psx-campaign-RESULTS.md`.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkloadClass {
+pub(crate) enum WorkloadClass {
     RareTerm,
     BroadCommonTerm,
     CommonWithZeroFilteredResults,
@@ -399,9 +411,10 @@ pub enum WorkloadClass {
 }
 
 /// Candidate execution strategy evaluated offline.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CandidatePlan {
+pub(crate) enum CandidatePlan {
     /// Baseline full-match-set rank + top-N sort.
     FullScanExactRelevance,
     /// Existing competing plans (`both_ways` via `Racer`: order index vs all-hits).
@@ -417,25 +430,29 @@ pub enum CandidatePlan {
 }
 
 /// Semantic equivalence verdict relative to exhaustive exact relevance.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EquivalenceVerdict {
+pub(crate) enum EquivalenceVerdict {
     Exact,
     RequiresProductDecision,
 }
 
 /// Honest performance & soundness finding for a candidate plan.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CandidateFinding {
+pub(crate) enum CandidateFinding {
     VerifiedSpeedup,
     HonestNoImprovement,
     RequiresProductDecision,
 }
 
 /// Synthetic workload probe for offline candidate comparison.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
-pub struct WorkloadSample {
+pub(crate) struct WorkloadSample {
     pub class: WorkloadClass,
     pub mode: SearchRankingMode,
     pub window: PageWindow,
@@ -449,8 +466,10 @@ pub struct WorkloadSample {
 
 /// Per-plan evaluation report capturing exact skipped work, connection/cancellation cost,
 /// latency quantiles, timeout fraction, and honest equivalence findings.
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CandidatePlanReport {
+pub(crate) struct CandidatePlanReport {
     pub class: WorkloadClass,
     pub plan: CandidatePlan,
     pub equivalence: EquivalenceVerdict,
@@ -469,6 +488,7 @@ pub struct CandidatePlanReport {
     pub timeout_fraction: f64,
 }
 
+#[cfg(test)]
 fn quantile(sorted: &[u64], num: usize, den: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -482,8 +502,9 @@ fn quantile(sorted: &[u64], num: usize, den: usize) -> u64 {
 /// Explicitly separates exact verified speedups, honest no-improvement findings
 /// (e.g. when no upper bound is established on `ts_rank_cd`), and policy-changing
 /// approximations (`BoundedTorznabNewest`).
+#[cfg(test)]
 #[must_use]
-pub fn evaluate_candidates(
+pub(crate) fn evaluate_candidates(
     class: WorkloadClass,
     samples: &[WorkloadSample],
 ) -> Vec<CandidatePlanReport> {

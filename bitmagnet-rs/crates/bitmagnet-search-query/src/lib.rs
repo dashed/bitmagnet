@@ -77,10 +77,8 @@ pub use criteria::{
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
 };
 pub use early_stop::{
-    evaluate_candidates, exact_top_k_scan, extract_page, f32_to_sortable_u32, full_scan_reference,
-    torznab_newest_reference, CandidateFinding, CandidatePlan, CandidatePlanReport,
-    EquivalenceVerdict, ExactPage, ExactTopKOutcome, PageWindow, RankedHit, SearchRankingMode,
-    TopKScanState, UnseenBound, WorkloadClass, WorkloadSample,
+    exact_top_k_scan, full_scan_reference, torznab_newest_reference, ExactPage, ExactTopKOutcome,
+    PageWindow, RankedHit, UnseenBound,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
 pub use files::{number_of_files, numbers_of_files};
