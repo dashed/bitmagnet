@@ -105,7 +105,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_of_which_nothing_was_written_stays", message = "it does not run again" },
-  { proof = "stopped_spec", loses = ["an_unknown_commit_runs_again"] },
+  { proof = "stopped_spec", loses = ["an_unknown_commit_runs_again", "whole_job_stops_never_split", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -127,7 +127,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
-  { proof = "without_spec", loses = ["a_split_is_smaller", "splitting_ends"] },
+  { proof = "without_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "all_refused_fails_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -138,7 +138,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
-  { proof = "one_by_one_spec", loses = ["a_split_is_smaller", "splitting_ends"] },
+  { proof = "one_by_one_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "singleton_and_repeated_hashes_fail_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -149,7 +149,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
-  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write"] },
+  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "mixed_refusal_splits_into_refused_and_rest", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -160,7 +160,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
-  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "a_split_is_smaller"] },
+  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "a_split_is_smaller", "split_preserves_order_and_coalescing", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -193,7 +193,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (Resolved, 7, 0) right: (Resolved, 0, 0)" },
-  { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says"] },
+  { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
 ]
 
 [[bugs]]
@@ -204,7 +204,28 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (AsNamed, 7, 0) right: (AsNamed, 7, 5)" },
-  { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says"] },
+  { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+]
+
+[[bugs]]
+name = "a split child keeps the unnamed workflow instead of the resolved one"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "Why::Failed | Why::Refused | Why::Rest | Why::Single => Workflow::Resolved,", new = "Why::Failed | Why::Refused | Why::Rest | Why::Single => Workflow::AsNamed," },
+]
+caught_by = [
+  { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (AsNamed, 0, 0) right: (Resolved, 0, 0)" },
+  { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+]
+
+[[bugs]]
+name = "a child job drops the classifier flags of its parent"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "        classifier_flags: request.classifier_flags.clone(),", new = "        classifier_flags: None," },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::the_jobs_that_follow_ask_for_the_same", message = "assertion `left == right` failed" },
 ]
 
 [[bugs]]

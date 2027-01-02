@@ -445,6 +445,8 @@ enum ByHand {
     RetriesImmediately,
     LosesAChild,
     LosesTheFlags,
+    /// Replaces a multi-torrent job with a single child carrying all parent hashes.
+    SelfReproducingSplit,
     /// It commits before it queues the children.
     SettlesFirst,
     GivesBack,
@@ -521,9 +523,14 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
         if how == ByHand::LosesAChild {
             hashes.pop();
         }
-        for hash in hashes {
+        let groups: Vec<Vec<String>> = if how == ByHand::SelfReproducingSplit {
+            vec![hashes]
+        } else {
+            hashes.into_iter().map(|hash| vec![hash]).collect()
+        };
+        for group in groups {
             let params: ProcessTorrentParams =
-                serde_json::from_str(&request.republished(&[hash])).expect("a payload");
+                serde_json::from_str(&request.republished(&group)).expect("a payload");
             let mut options = QueueJobOptions::default().with_priority(scenario.job.priority);
             if how == ByHand::DelaysChildren {
                 options = options.with_delay(std::time::Duration::from_secs(86_400));
@@ -651,6 +658,16 @@ fn broken_workers_are_rejected_for_what_they_do() {
     assert_eq!(missing.len(), 3);
     let has_flags = |rows: &[String]| rows.iter().all(|row| row.contains("local_search_enabled"));
     assert!(has_flags(missing) && !has_flags(unexpected));
+
+    // Self-reproducing split: queues the whole parent again instead of smaller children.
+    let self_repro = settled_by_hand(&sides, &split, ByHand::SelfReproducingSplit).objections;
+    assert!(
+        self_repro
+            .iter()
+            .any(|o| matches!(o, Objection::Queue { .. })),
+        "{self_repro:#?}"
+    );
+    assert!(refusal(&self_repro).is_some(), "{self_repro:#?}");
 
     // Settled early: the database ends as it should, so only the order tells.
     let early = settled_by_hand(&sides, &split, ByHand::SettlesFirst).objections;
