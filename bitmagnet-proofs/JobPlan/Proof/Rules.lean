@@ -355,4 +355,82 @@ theorem afterWrite_smaller (seen : Hash → Seen) :
     x ∈ (torrents named).filter fun h => !(seen h).hasFailed)
   omega
 
+/-! ## Order preservation, coalescing by identity, and single-identity jobs -/
+
+/-- If every name in a job is the same hash, there is at most one distinct torrent. -/
+theorem torrents_length_le_one_of_const {a : Hash} (same : ∀ h ∈ named, h = a) :
+    (torrents named).length ≤ 1 := by
+  have nodup := nodup_torrents named
+  match ht : torrents named with
+  | [] => simp
+  | [_] => simp
+  | x :: y :: rest =>
+    have hx : x = a := same x (mem_torrents.1 (by simp [ht]))
+    have hy : y = a := same y (mem_torrents.1 (by simp [ht]))
+    rw [ht, List.nodup_cons] at nodup
+    exact absurd (by simp [hx, hy]) nodup.1
+
+theorem oneByOne_child_sublist :
+    ∀ c ∈ (oneByOne named).verdict.children, c.torrents.Sublist (torrents named) := by
+  unfold oneByOne
+  split
+  · simp [whole, Verdict.children]
+  · simp only [Verdict.children, List.mem_map]
+    rintro c ⟨h, hh, rfl⟩
+    exact List.singleton_sublist.2 hh
+
+theorem oneByOne_children_flatMap (two : ¬ (torrents named).length < 2) :
+    ((oneByOne named).verdict.children.flatMap Child.torrents) = torrents named := by
+  unfold oneByOne
+  rw [ite_eq_right two]
+  simp [Verdict.children, List.flatMap_map]
+
+theorem without_child_sublist (refused : Hash → Bool) :
+    ∀ c ∈ (without named refused).verdict.children, c.torrents.Sublist (torrents named) := by
+  unfold without
+  split
+  · exact oneByOne_child_sublist
+  split
+  · simp [whole, Verdict.children]
+  · simp only [Verdict.children, List.mem_cons, List.not_mem_nil, or_false]
+    rintro c (rfl | rfl)
+    · exact List.filter_sublist
+    · exact List.filter_sublist
+
+theorem stopped_child_sublist (sole : Bool) (stop : Stop Hash) :
+    ∀ c ∈ (stopped named sole stop).verdict.children, c.torrents.Sublist (torrents named) := by
+  unfold stopped
+  split
+  · simp [whole, Verdict.children]
+  · simp [whole, Verdict.children]
+  · simp [whole, Verdict.children]
+  split
+  · split
+    · simp [whole, Verdict.children]
+    · exact without_child_sublist _
+    · exact oneByOne_child_sublist
+  · simp [whole, Verdict.children]
+
+omit [DecidableEq Hash] in
+/-- Duplicate occurrences of the same hash receive the exact same fate whenever fates are mapped by hash. -/
+theorem map_same_hash_same_fate {f : Hash → Fate} {i j : Nat}
+    (hi : i < named.length) (hj : j < named.length) (same : named[i] = named[j]) :
+    (named.map f)[i]? = (named.map f)[j]? := by
+  rw [List.getElem?_map, List.getElem?_map, List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hj, same]
+
+theorem afterWrite_same_hash_same_fate (seen : Hash → Seen) {i j : Nat}
+    (hi : i < named.length) (hj : j < named.length) (same : named[i] = named[j]) :
+    (afterWrite named seen).fates[i]? = (afterWrite named seen).fates[j]? := by
+  unfold afterWrite whole
+  split
+  · exact map_same_hash_same_fate hi hj same
+  · exact map_same_hash_same_fate hi hj same
+
+theorem stopped_same_hash_same_fate (sole : Bool) (stop : Stop Hash) {i j : Nat}
+    (hi : i < named.length) (hj : j < named.length) (same : named[i] = named[j]) :
+    (stopped named sole stop).fates[i]? = (stopped named sole stop).fates[j]? := by
+  unfold stopped without oneByOne whole
+  repeat' split
+  all_goals exact map_same_hash_same_fate hi hj same
+
 end Bitmagnet.JobPlan

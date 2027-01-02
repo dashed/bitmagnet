@@ -336,4 +336,241 @@ theorem a_child_runs_as_its_reason_says (c : Child) :
   · unfold Child.impl.priority; cases h : c.why <;> simp [spec_ok]
   · unfold Child.pause; cases h : c.why <;> simp [spec_ok]
 
+/-! ## 5. Well-founded progress, order, coalescing, and deterministic split policy -/
+
+/-- The distinct-torrent measure of a job. Every deterministic split strictly decreases it. -/
+def splitMeasure (s : Slice RawHash) : Nat := (JobPlan.torrents s.val).length
+
+/-- **Recursive deterministic splitting is well-founded:** the reverse split relation strictly decreases
+`splitMeasure`, so no infinite chain of splits can exist. -/
+theorem splitting_is_well_founded :
+    WellFounded (fun b a : Slice RawHash => SplitsInto O a b) := by
+  refine Subrelation.wf (r := InvImage (· < ·) splitMeasure) ?_ (InvImage.wf splitMeasure Nat.lt_wfRel.wf)
+  intro b a h
+  obtain ⟨priority, options, stop, consumer, p, children, hp, done, c, hc, hb⟩ := h
+  have hsmall := a_split_is_smaller (named := a) (priority := priority) (options := options)
+    (stop := stop) (consumer := consumer)
+  rw [hp, spec_ok] at hsmall
+  have hlt := (hsmall children done).2.1 c hc
+  have hle := JobPlan.length_torrents_le b.val
+  change (JobPlan.torrents b.val).length < (JobPlan.torrents a.val).length
+  rw [hb] at hlt
+  omega
+
+/-- **Splits preserve first-occurrence order and coalesce duplicate identities:** every child's torrents form a
+sublist of `torrents named`, an unnamed split emits singleton children in exact `torrents named` order, and
+duplicate occurrences of the same hash always receive the same fate. -/
+theorem split_preserves_order_and_coalescing {stop : Stop} {consumer : Consumer} :
+    stopped named priority options stop consumer ⦃ p =>
+      (∀ children, p.verdict = .Done children →
+        (∀ c ∈ children.val, c.torrents.val.Sublist (JobPlan.torrents named.val)) ∧
+        (stop = .Refused .Unnamed →
+          children.val.flatMap (fun c => c.torrents.val) = JobPlan.torrents named.val)) ∧
+      (∀ i j, ∀ hi : i < named.val.length, ∀ hj : j < named.val.length,
+        named.val[i] = named.val[j] → p.means.fates[i]? = p.means.fates[j]?) ⦄ := by
+  apply spec_mono (every_plan_without_a_write named priority options stop consumer)
+  rintro p ⟨hp, _, _⟩
+  refine ⟨?_, ?_⟩
+  · intro children done
+    have hv : p.means.verdict = .done (children.val.map Child.means) := by
+      unfold Plan.means; rw [done]; rfl
+    refine ⟨fun c hc => ?_, fun hunnamed => ?_⟩
+    · have hc' : c.means ∈ (JobPlan.stopped named.val consumer.isSole stop.means).verdict.children := by
+        rw [← hp, hv]; exact List.mem_map_of_mem hc
+      exact JobPlan.stopped_child_sublist _ _ c.means hc'
+    · subst hunnamed
+      cases consumer with
+      | Shared =>
+        have hv' := congrArg JobPlan.Plan.verdict hp
+        simp [hv, Stop.means, JobPlan.stopped, Consumer.isSole, JobPlan.whole] at hv'
+      | Sole =>
+        have hv' := congrArg JobPlan.Plan.verdict hp
+        simp only [hv, Stop.means, JobPlan.stopped, Consumer.isSole, ite_true] at hv'
+        have htwo : ¬ (JobPlan.torrents named.val).length < 2 := by
+          intro hlt
+          simp [JobPlan.oneByOne, hlt, JobPlan.whole] at hv'
+        have hflat := JobPlan.oneByOne_children_flatMap htwo
+        rw [← hv'] at hflat
+        simpa [JobPlan.Verdict.children, List.flatMap_map, Child.means] using hflat
+  · intro i j hi hj same
+    rw [hp]
+    exact JobPlan.stopped_same_hash_same_fate _ _ hi hj same
+
+/-- **Coalescing after a write:** duplicate occurrences of the same hash always receive the same fate, while every
+distinct hash in `named` remains accounted for independently. -/
+theorem after_write_preserves_coalescing {seen : Slice (RawHash × Seen)} :
+    afterWrite named priority options seen ⦃ p =>
+      ∀ i j, ∀ hi : i < named.val.length, ∀ hj : j < named.val.length,
+        named.val[i] = named.val[j] → p.means.fates[i]? = p.means.fates[j]? ⦄ := by
+  apply spec_mono (every_plan_after_a_write named priority options seen)
+  rintro p ⟨hp, _, _⟩ i j hi hj same
+  rw [hp]
+  exact JobPlan.afterWrite_same_hash_same_fate _ hi hj same
+
+/-- **Empty, singleton, and repeated-identical-hash jobs terminate as `Failed` without splitting** on any sole
+worker refusal, so they can never self-reproduce. -/
+theorem singleton_and_repeated_hashes_fail_without_splitting {a : RawHash}
+    (same : ∀ h ∈ named.val, h = a) (refusal : Refusal) :
+    stopped named priority options (.Refused refusal) .Sole ⦃ p =>
+      p.verdict = .Failed ∧ ∀ f ∈ p.means.fates, f = .failedForGood ⦄ := by
+  apply spec_mono (every_plan_without_a_write named priority options (.Refused refusal) .Sole)
+  rintro p ⟨hp, _, _⟩
+  have hle : (JobPlan.torrents named.val).length < 2 :=
+    Nat.lt_of_le_of_lt (JobPlan.torrents_length_le_one_of_const same) (by decide)
+  have hplan : p.means = JobPlan.whole named.val .failed .failedForGood := by
+    rw [hp]
+    cases refusal with
+    | Payload => rfl
+    | Unnamed => simp [Stop.means, JobPlan.stopped, Consumer.isSole, JobPlan.oneByOne, hle]
+    | Torrents refused =>
+      simp only [Stop.means, JobPlan.stopped, Consumer.isSole, ite_true]
+      unfold JobPlan.without
+      split
+      · simp [JobPlan.oneByOne, hle]
+      split
+      · rfl
+      · rename_i hnotnone hnotall
+        exfalso
+        simp only [not_forall, Bool.not_eq_false, Bool.not_eq_true] at hnotnone hnotall
+        obtain ⟨x, hx, hrx⟩ := hnotnone
+        obtain ⟨y, hy, hry⟩ := hnotall
+        rw [same x hx] at hrx
+        rw [same y hy] at hry
+        rw [hrx] at hry
+        simp at hry
+  refine ⟨?_, ?_⟩
+  · have hv := congrArg JobPlan.Plan.verdict hplan
+    unfold Plan.means at hv
+    cases hv' : p.verdict <;> simp [hv', Verdict.means, JobPlan.whole] at hv ⊢
+  · intro f hf
+    rw [hplan] at hf
+    simp only [JobPlan.whole, List.mem_map] at hf
+    obtain ⟨_, _, rfl⟩ := hf
+    rfl
+
+/-- **All-refused jobs terminate as `Failed` without splitting** under a sole consumer. -/
+theorem all_refused_fails_without_splitting {refused : alloc.vec.Vec RawHash}
+    (all : ∀ h ∈ named.val, refusedOf refused.val h = true) :
+    stopped named priority options (.Refused (.Torrents refused)) .Sole ⦃ p =>
+      p.verdict = .Failed ∧ ∀ f ∈ p.means.fates, f = .failedForGood ⦄ := by
+  apply spec_mono (every_plan_without_a_write named priority options (.Refused (.Torrents refused)) .Sole)
+  rintro p ⟨hp, _, _⟩
+  have hplan : p.means = JobPlan.whole named.val .failed .failedForGood := by
+    rw [hp]
+    simp only [Stop.means, JobPlan.stopped, Consumer.isSole, ite_true]
+    unfold JobPlan.without
+    split
+    · rename_i hnone
+      have hempty : named.val = [] := by
+        cases hn : named.val with
+        | nil => rfl
+        | cons x xs =>
+          have h1 := all x (by simp [hn])
+          have h2 := hnone x (by simp [hn])
+          rw [h1] at h2; simp at h2
+      simp [hempty, JobPlan.oneByOne, JobPlan.torrents]
+    · rfl
+  refine ⟨?_, ?_⟩
+  · have hv := congrArg JobPlan.Plan.verdict hplan
+    unfold Plan.means at hv
+    cases hv' : p.verdict <;> simp [hv', Verdict.means, JobPlan.whole] at hv ⊢
+  · intro f hf
+    rw [hplan] at hf
+    simp only [JobPlan.whole, List.mem_map] at hf
+    obtain ⟨_, _, rfl⟩ := hf
+    rfl
+
+/-- **Mixed refusal splits deterministically into exactly `[Refused, Rest]`**, both non-empty, strictly smaller
+than the job, preserving first-occurrence order, priority, and options. -/
+theorem mixed_refusal_splits_into_refused_and_rest {refused : alloc.vec.Vec RawHash}
+    (hasRefused : ∃ a ∈ named.val, refusedOf refused.val a = true)
+    (hasRest : ∃ b ∈ named.val, refusedOf refused.val b = false) :
+    stopped named priority options (.Refused (.Torrents refused)) .Sole ⦃ p =>
+      p.options = options ∧
+      ∃ children c0 c1, p.verdict = .Done children ∧ children.val = [c0, c1] ∧
+        c0.why = .Refused ∧ c1.why = .Rest ∧
+        c0.priority = priority ∧ c1.priority = priority ∧
+        c0.torrents.val = (JobPlan.torrents named.val).filter (refusedOf refused.val) ∧
+        c1.torrents.val = (JobPlan.torrents named.val).filter (fun h => !refusedOf refused.val h) ∧
+        0 < c0.torrents.val.length ∧ c0.torrents.val.length < (JobPlan.torrents named.val).length ∧
+        0 < c1.torrents.val.length ∧ c1.torrents.val.length < (JobPlan.torrents named.val).length ⦄ := by
+  apply spec_mono (every_plan_without_a_write named priority options (.Refused (.Torrents refused)) .Sole)
+  rintro p ⟨hp, hopt, hprio⟩
+  have hnotnone : ¬ ∀ h ∈ named.val, refusedOf refused.val h = false := by
+    intro h; obtain ⟨a, ha, hra⟩ := hasRefused; have := h a ha; rw [hra] at this; simp at this
+  have hnotall : ¬ ∀ h ∈ named.val, refusedOf refused.val h = true := by
+    intro h; obtain ⟨b, hb, hrb⟩ := hasRest; have := h b hb; rw [hrb] at this; simp at this
+  have hplan : p.means =
+      { verdict := .done
+          [⟨.refused, (JobPlan.torrents named.val).filter (refusedOf refused.val)⟩,
+           ⟨.rest, (JobPlan.torrents named.val).filter fun h => !refusedOf refused.val h⟩]
+        fates := named.val.map fun h => .inChild (if refusedOf refused.val h then 0 else 1) } := by
+    rw [hp]
+    simp only [Stop.means, JobPlan.stopped, Consumer.isSole, ite_true, JobPlan.without,
+      hnotnone, hnotall, ite_false]
+  have hv := congrArg JobPlan.Plan.verdict hplan
+  unfold Plan.means at hv
+  cases hpv : p.verdict with
+  | Again | Leave | Failed => simp [hpv, Verdict.means] at hv
+  | Done children =>
+    simp only [hpv, Verdict.means, JobPlan.Verdict.done.injEq] at hv
+    match hcv : children.val with
+    | [] | [_] | _ :: _ :: _ :: _ => simp [hcv] at hv
+    | [c0, c1] =>
+      simp only [hcv, List.map_cons, List.map_nil, List.cons.injEq, and_true] at hv
+      have hw0 : c0.why = .Refused := by
+        have := congrArg JobPlan.Child.why hv.1
+        cases hw : c0.why <;> simp [Child.means, hw, Why.means] at this ⊢
+      have hw1 : c1.why = .Rest := by
+        have := congrArg JobPlan.Child.why hv.2
+        cases hw : c1.why <;> simp [Child.means, hw, Why.means] at this ⊢
+      have ht0 : c0.torrents.val = (JobPlan.torrents named.val).filter (refusedOf refused.val) :=
+        congrArg JobPlan.Child.torrents hv.1
+      have ht1 : c1.torrents.val = (JobPlan.torrents named.val).filter (fun h => !refusedOf refused.val h) :=
+        congrArg JobPlan.Child.torrents hv.2
+      have hperm := List.filter_append_perm (refusedOf refused.val) (JobPlan.torrents named.val)
+      have hsum := hperm.length_eq
+      rw [List.length_append, ← ht0, ← ht1] at hsum
+      obtain ⟨a, ha, hra⟩ := hasRefused
+      obtain ⟨b, hb, hrb⟩ := hasRest
+      have hp0 : 0 < c0.torrents.val.length := by
+        rw [ht0]; exact List.length_pos_of_mem (List.mem_filter.2 ⟨JobPlan.mem_torrents.2 ha, hra⟩)
+      have hp1 : 0 < c1.torrents.val.length := by
+        rw [ht1]; exact List.length_pos_of_mem (List.mem_filter.2 ⟨JobPlan.mem_torrents.2 hb, by simp [hrb]⟩)
+      refine ⟨hopt, children, c0, c1, rfl, hcv, hw0, hw1,
+        hprio children hpv c0 (by simp [hcv]), hprio children hpv c1 (by simp [hcv]),
+        ht0, ht1, hp0, by omega, hp1, by omega⟩
+
+/-- **Whole-job retry and defer stay separate from deterministic splitting:** transient errors, unknown commits,
+`NotNow`, and shared-consumer refusals never split or fail for good. -/
+theorem whole_job_stops_never_split {consumer : Consumer} (refusal : Refusal) :
+    stopped named priority options .Transient consumer ⦃ p =>
+        p.verdict = .Again ∧ ∀ f ∈ p.means.fates, f = .inParent ⦄ ∧
+      stopped named priority options .Unknown consumer ⦃ p =>
+        p.verdict = .Again ∧ ∀ f ∈ p.means.fates, f = .inParent ⦄ ∧
+      stopped named priority options .NotNow consumer ⦃ p =>
+        p.verdict = .Leave ∧ ∀ f ∈ p.means.fates, f = .inParent ⦄ ∧
+      stopped named priority options (.Refused refusal) .Shared ⦃ p =>
+        p.verdict = .Leave ∧ ∀ f ∈ p.means.fates, f = .inParent ⦄ := by
+  have of_whole (stop : Stop) (c : Consumer) (v : Verdict) (v' : JobPlan.Verdict RawHash)
+      (hv : ∀ u : Verdict, u.means = v' → u = v)
+      (hspec : JobPlan.stopped named.val c.isSole stop.means = JobPlan.whole named.val v' .inParent) :
+      stopped named priority options stop c ⦃ p =>
+        p.verdict = v ∧ ∀ f ∈ p.means.fates, f = .inParent ⦄ := by
+    apply spec_mono (every_plan_without_a_write named priority options stop c)
+    rintro p ⟨hp, _, _⟩
+    rw [hspec] at hp
+    refine ⟨hv p.verdict (congrArg JobPlan.Plan.verdict hp), fun f hf => ?_⟩
+    rw [hp] at hf
+    simp only [JobPlan.whole, List.mem_map] at hf
+    obtain ⟨_, _, rfl⟩ := hf
+    rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · exact of_whole .Transient consumer .Again .again (fun u hu => by cases u <;> simp [Verdict.means] at hu ⊢) rfl
+  · exact of_whole .Unknown consumer .Again .again (fun u hu => by cases u <;> simp [Verdict.means] at hu ⊢) rfl
+  · exact of_whole .NotNow consumer .Leave .leave (fun u hu => by cases u <;> simp [Verdict.means] at hu ⊢) rfl
+  · exact of_whole (.Refused refusal) .Shared .Leave .leave
+      (fun u hu => by cases u <;> simp [Verdict.means] at hu ⊢)
+      (by cases refusal <;> rfl)
+
 end bitmagnet_job_plan

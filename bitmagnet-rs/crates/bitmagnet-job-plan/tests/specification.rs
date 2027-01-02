@@ -310,3 +310,131 @@ fn a_child_runs_as_its_reason_says() {
     ];
     assert_eq!(met, all);
 }
+
+fn job_work(distinct: usize) -> usize {
+    if distinct == 0 {
+        1
+    } else {
+        2 * distinct - 1
+    }
+}
+
+/// Empty jobs, singletons, identical repeated hashes, payload refusals, and all-refused jobs
+/// always terminate as `Verdict::Failed` under a sole consumer without self-reproducing.
+#[test]
+fn singleton_repeated_and_all_refused_fail_without_splitting() {
+    let a = hash(0);
+    let b = hash(1);
+    let c = hash(2);
+
+    for named in [vec![], vec![a], vec![a, a], vec![a, a, a, a]] {
+        for refusal in [
+            Refusal::Payload,
+            Refusal::Unnamed,
+            Refusal::Torrents(vec![]),
+            Refusal::Torrents(vec![a]),
+            Refusal::Torrents(vec![b]),
+        ] {
+            let plan =
+                Job::new(&named, PRIORITY, "opts").stopped(Stop::Refused(refusal), Consumer::Sole);
+            assert!(
+                matches!(plan.verdict(), Verdict::Failed),
+                "expected Failed for {named:?}"
+            );
+            assert_eq!(plan.fates().len(), named.len());
+            assert!(plan
+                .fates()
+                .iter()
+                .all(|f| matches!(f, Fate::FailedForGood)));
+        }
+    }
+
+    // All distinct torrents refused (even with duplicates and extra stranger hashes in refused).
+    let named = [b, a, b, c, a];
+    let plan = Job::new(&named, PRIORITY, "opts").stopped(
+        Stop::Refused(Refusal::Torrents(vec![hash(STRANGER), c, a, b])),
+        Consumer::Sole,
+    );
+    assert!(matches!(plan.verdict(), Verdict::Failed));
+    assert!(plan
+        .fates()
+        .iter()
+        .all(|f| matches!(f, Fate::FailedForGood)));
+}
+
+/// Mixed refusals and unlocalized splits preserve first-occurrence order, coalesce duplicates
+/// without concealing distinct torrents, and strictly decrease the global worklist measure
+/// `2 * distinct - 1` on every deterministic split and terminal failure.
+#[test]
+fn mixed_splits_preserve_order_coalescing_and_well_founded_measure() {
+    let a = hash(0);
+    let b = hash(1);
+    let c = hash(2);
+    let named = [c, a, c, b, a];
+
+    // Mixed refusal: `a` is refused, `c` and `b` are not. First-occurrence order is [c, a, b].
+    let plan = Job::new(&named, PRIORITY, "opts")
+        .stopped(Stop::Refused(Refusal::Torrents(vec![a])), Consumer::Sole);
+    let Verdict::Done(children) = plan.verdict() else {
+        panic!("mixed refusal must split");
+    };
+    assert_eq!(
+        shown(children),
+        vec![(Why::Refused, vec![a]), (Why::Rest, vec![c, b])]
+    );
+    // Duplicate occurrences share exact fates without concealing any distinct torrent.
+    assert_eq!(
+        plan.fates(),
+        &[
+            Fate::InChild(1),
+            Fate::InChild(0),
+            Fate::InChild(1),
+            Fate::InChild(1),
+            Fate::InChild(0),
+        ]
+    );
+
+    // Multi-step deterministic worklist termination bound: measure strictly decreases every step.
+    let mut pending: Vec<Vec<Hash>> = vec![named.to_vec()];
+    let mut failed: Vec<Vec<Hash>> = Vec::new();
+    let initial_measure = job_work(Job::new(&named, PRIORITY, ()).torrents().len());
+    let mut steps = 0usize;
+    while let Some(current) = pending.pop() {
+        let before: usize = pending
+            .iter()
+            .chain(std::iter::once(&current))
+            .map(|j| job_work(Job::new(j, PRIORITY, ()).torrents().len()))
+            .sum();
+        let refusal = if steps == 0 {
+            Refusal::Torrents(vec![a])
+        } else {
+            Refusal::Unnamed
+        };
+        let plan =
+            Job::new(&current, PRIORITY, "opts").stopped(Stop::Refused(refusal), Consumer::Sole);
+        match plan.verdict() {
+            Verdict::Done(children) => {
+                for child in children {
+                    assert_eq!(child.workflow(), Workflow::Resolved);
+                    assert_eq!(child.priority(), PRIORITY);
+                    assert_eq!(child.pause(), 0);
+                    pending.push(child.torrents().to_vec());
+                }
+            }
+            Verdict::Failed => failed.push(current),
+            other => panic!("unexpected verdict on sole refusal: {other:?}"),
+        }
+        let after: usize = pending
+            .iter()
+            .map(|j| job_work(Job::new(j, PRIORITY, ()).torrents().len()))
+            .sum();
+        assert!(after < before, "worklist measure must strictly decrease");
+        steps += 1;
+    }
+    assert!(
+        steps <= initial_measure,
+        "steps {steps} exceeded bound {initial_measure}"
+    );
+    let conserved: BTreeSet<Hash> = failed.into_iter().flatten().collect();
+    assert_eq!(conserved, BTreeSet::from([a, b, c]));
+}

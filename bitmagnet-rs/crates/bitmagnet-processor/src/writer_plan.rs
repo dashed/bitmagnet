@@ -1762,4 +1762,253 @@ mod tests {
             Err(WriterPlanError::DuplicatePersistenceId { .. })
         ));
     }
+
+    #[test]
+    fn ephyra_deterministic_splits_preserve_work_flags_and_progress() {
+        use bitmagnet_campaign::prelude::*;
+        use bitmagnet_campaign::{
+            assert_seen, run, Refusal as CampaignRefusal, Seen as CampaignSeen,
+        };
+        use bitmagnet_queue::{verdict_of, JobVerdict};
+
+        #[derive(Clone, Debug)]
+        struct SplitCase {
+            hashes: Vec<&'static str>,
+            priority: i32,
+            classify_mode: i32,
+            workflow: &'static str,
+            flags: Option<BTreeMap<String, Value>>,
+            kind: u8,
+            refused_mask: u8,
+        }
+
+        let pool = [HASH_A, HASH_B, HASH_C, HASH_D];
+        let gen_case = move |g: &mut Source| -> SplitCase {
+            let len = g.int(0..=6);
+            let mut hashes = Vec::with_capacity(len);
+            for _ in 0..len {
+                hashes.push(*g.pick(&pool));
+            }
+            let priority = *g.pick(&[0, 4, 7, 10, 20]);
+            let classify_mode = *g.pick(&[0, 1]);
+            let workflow = *g.pick(&["", "default", "custom"]);
+            let flags = if g.bool() {
+                Some(BTreeMap::from([
+                    ("apis_enabled".to_owned(), Value::Bool(g.bool())),
+                    ("local_search_enabled".to_owned(), Value::Bool(g.bool())),
+                    ("tmdb_enabled".to_owned(), Value::Bool(g.bool())),
+                ]))
+            } else {
+                None
+            };
+            let kind = g.int(0..=5);
+            let refused_mask = g.int(0..=15);
+            SplitCase {
+                hashes,
+                priority,
+                classify_mode,
+                workflow,
+                flags,
+                kind,
+                refused_mask,
+            }
+        };
+
+        let check_split_verdict = |parent: &ProcessTorrentParams,
+                                   priority: i32,
+                                   verdict: &JobVerdict|
+         -> Result<(), CampaignRefusal> {
+            let mut parent_distinct = Vec::new();
+            for h in parent.info_hashes.iter() {
+                if !parent_distinct.contains(h) {
+                    parent_distinct.push(*h);
+                }
+            }
+            let expected_wf = if parent.classifier_workflow.is_empty() {
+                "default"
+            } else {
+                parent.classifier_workflow.as_str()
+            };
+            let JobVerdict::Split(children) = verdict else {
+                return Ok(());
+            };
+            if children.len() < 2 {
+                return Err(CampaignRefusal::new(
+                    "split produced fewer than two children",
+                    format!("children={}", children.len()),
+                ));
+            }
+            let mut covered = BTreeSet::new();
+            for child in children {
+                let decoded: ProcessTorrentParams = serde_json::from_str(&child.payload)
+                    .map_err(|err| CampaignRefusal::new("invalid child payload", err))?;
+                if decoded.info_hashes.is_empty()
+                    || decoded.info_hashes.len() >= parent_distinct.len()
+                {
+                    return Err(CampaignRefusal::new(
+                        "self-reproducing or empty child split",
+                        format!(
+                            "child_len={} parent_distinct={}",
+                            decoded.info_hashes.len(),
+                            parent_distinct.len()
+                        ),
+                    ));
+                }
+                if decoded.classifier_flags != parent.classifier_flags {
+                    return Err(CampaignRefusal::new(
+                        "child changed classifier_flags",
+                        format!(
+                            "got={:?} want={:?}",
+                            decoded.classifier_flags, parent.classifier_flags
+                        ),
+                    ));
+                }
+                if decoded.classify_mode != parent.classify_mode
+                    || decoded.classifier_workflow != expected_wf
+                    || child.priority != priority
+                    || child.delay != Duration::ZERO
+                {
+                    return Err(CampaignRefusal::new(
+                        "child changed execution options",
+                        format!(
+                            "child={decoded:?} prio={} delay={:?}",
+                            child.priority, child.delay
+                        ),
+                    ));
+                }
+                // Verify strict order preservation relative to parent_distinct.
+                let mut last_pos = None;
+                for h in decoded.info_hashes.iter() {
+                    let Some(pos) = parent_distinct.iter().position(|p| p == h) else {
+                        return Err(CampaignRefusal::new(
+                            "child fabricated unrequested torrent",
+                            format!("{h:?}"),
+                        ));
+                    };
+                    if let Some(prev) = last_pos {
+                        if pos <= prev {
+                            return Err(CampaignRefusal::new(
+                                "child violated first-occurrence order or duplicated hash",
+                                format!("pos={pos} prev={prev}"),
+                            ));
+                        }
+                    }
+                    last_pos = Some(pos);
+                    if !covered.insert(*h) {
+                        return Err(CampaignRefusal::new(
+                            "torrent appeared in multiple split children",
+                            format!("{h:?}"),
+                        ));
+                    }
+                }
+            }
+            let want: BTreeSet<_> = parent_distinct.iter().copied().collect();
+            if covered != want {
+                return Err(CampaignRefusal::new(
+                    "omitted group or missing torrent in split",
+                    format!("covered={} want={}", covered.len(), want.len()),
+                ));
+            }
+            Ok(())
+        };
+
+        let config = Config::default()
+            .name("queue_splits_248")
+            .seed(20_270_248)
+            .tests(200)
+            .no_regressions();
+        let report = run(&config, gen_case, |case| {
+            let mut seen = CampaignSeen::nothing();
+            let params = ProcessTorrentParams {
+                classifier_workflow: case.workflow.to_owned(),
+                classify_mode: case.classify_mode,
+                classifier_flags: case.flags.clone(),
+                info_hashes: ids(&case.hashes).into(),
+            };
+            let refused_hashes: Vec<[u8; 20]> = pool
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| (case.refused_mask & (1u8 << idx)) != 0)
+                .map(|(_, h)| *ids(&[*h])[0].as_bytes())
+                .collect();
+            let (stop, consumer) = match case.kind {
+                0 => (
+                    Stop::Refused(Refusal::Torrents(refused_hashes)),
+                    Consumer::Sole,
+                ),
+                1 => (Stop::Refused(Refusal::Unnamed), Consumer::Sole),
+                2 => (Stop::Refused(Refusal::Payload), Consumer::Sole),
+                3 => (Stop::Transient, Consumer::Sole),
+                4 => (Stop::Unknown, Consumer::Sole),
+                _ => (Stop::Refused(Refusal::Unnamed), Consumer::Shared),
+            };
+            let plan = job_plan(&params, case.priority).stopped(stop, consumer);
+            let verdict = verdict_of(&plan, "stopped".to_owned(), job_of);
+            check_split_verdict(&params, case.priority, &verdict)?;
+            seen.mark(matches!(verdict, JobVerdict::Split(_)), "split");
+            seen.mark(matches!(verdict, JobVerdict::FailNow(_)), "failed_for_good");
+            seen.mark(matches!(verdict, JobVerdict::Fail(_)), "whole_job_retry");
+            seen.mark(matches!(verdict, JobVerdict::Abstain(_)), "shared_abstain");
+            let distinct = job_plan(&params, case.priority).torrents().len();
+            seen.mark(
+                distinct < case.hashes.len() && matches!(verdict, JobVerdict::Split(_)),
+                "split_with_duplicates",
+            );
+            Ok(seen)
+        });
+        assert_seen(
+            &report,
+            [
+                ("split", 1),
+                ("failed_for_good", 1),
+                ("whole_job_retry", 1),
+                ("shared_abstain", 1),
+                ("split_with_duplicates", 1),
+            ],
+        );
+
+        // Negative controls: self-reproducing split, omitted group, and changed child flag must fail.
+        let parent = ProcessTorrentParams {
+            classifier_workflow: String::new(),
+            classify_mode: 1,
+            info_hashes: ids(&[HASH_A, HASH_B, HASH_C]).into(),
+            ..supported_params()
+        };
+        let valid_plan = job_plan(&parent, 7).stopped(
+            Stop::Refused(Refusal::Torrents(vec![*ids(&[HASH_A])[0].as_bytes()])),
+            Consumer::Sole,
+        );
+        let valid_verdict = verdict_of(&valid_plan, "stopped".to_owned(), job_of);
+        check_split_verdict(&parent, 7, &valid_verdict).expect("valid split passes");
+
+        let JobVerdict::Split(valid_children) = valid_verdict else {
+            panic!("expected split");
+        };
+
+        // 1. Omitted group fails.
+        let omitted = JobVerdict::Split(vec![valid_children[0].clone()]);
+        assert!(check_split_verdict(&parent, 7, &omitted).is_err());
+
+        // 2. Self-reproducing split (child has all parent hashes) fails.
+        let mut self_repro_params = parent.clone();
+        self_repro_params.classifier_workflow = "default".to_owned();
+        let self_repro_job = bitmagnet_queue::process_torrent_job(
+            &self_repro_params,
+            bitmagnet_queue::QueueJobOptions::default().with_priority(7),
+        )
+        .expect("job");
+        let self_repro = JobVerdict::Split(vec![self_repro_job, valid_children[0].clone()]);
+        let err = check_split_verdict(&parent, 7, &self_repro).unwrap_err();
+        assert_eq!(err.reason(), "self-reproducing or empty child split");
+
+        // 3. Changed child flag fails.
+        let mut bad_flag_children = valid_children;
+        let mut bad_params: ProcessTorrentParams =
+            serde_json::from_str(&bad_flag_children[0].payload).expect("payload");
+        bad_params.classifier_flags = None;
+        bad_flag_children[0].payload = serde_json::to_string(&bad_params).expect("encode");
+        let err =
+            check_split_verdict(&parent, 7, &JobVerdict::Split(bad_flag_children)).unwrap_err();
+        assert_eq!(err.reason(), "child changed classifier_flags");
+    }
 }
