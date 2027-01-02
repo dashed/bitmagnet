@@ -50,8 +50,9 @@ These are all that there are. Each has a reason, or an end.
 | `internal/blobmigration/queue/handler.go` | 6 | `torrents.files_data`, `file_extensions`, the summary, its own progress and its next job | one for each chunk | in the same transaction, for each migrated or repaired torrent |
 | `internal/blobmigration/extfix/extfix.go` | 4 | `torrents.files_data`, the summary | one for each chunk | in the same transaction, for each repaired torrent |
 | `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary's `compressed_bytes` to nothing | one for each torrent | none on purpose (avoids classifying a cleared blob; the subsequent blob migration asks in its commit transaction) |
+| `internal/blobmigration/consistency/verification_record.go` | 2 | advisory lock and `SHARE` table writer fence during cleanup revalidation (changes no rows) | cleanup's transaction | none, changes no torrent |
 | `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
-| `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |
+| `internal/app/cmd/blobmigrationcmd/command.go` | 9 | the migration's jobs, progress and durable verification record. Drops `torrent_files` only when all gates pass | cleanup revalidates under its writer fence; verification record saved or invalidated in its own transaction | none |
 | `internal/processor/persist.go` | 5 | saves content, associations and tags and queues any failed subset | one classified batch including any held deletion | one job for the failed subset in the same transaction, unless an equal job already exists |
 | `internal/processor/batch/queue/handler.go` | 1 | the next chunk of a batch | together with the jobs of its pages | the pages, in the same transaction |
 | `internal/blocking/manager.go` | 10 | deletes torrents, writes the filter of blocked ones, and limits its own session | its own | none, there is nothing left to read |

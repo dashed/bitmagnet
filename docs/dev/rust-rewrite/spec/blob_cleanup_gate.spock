@@ -1,0 +1,502 @@
+// Full-corpus blob parity verification record and writer-fenced cleanup gate.
+//
+// Authoritative Go implementation:
+//   - `internal/blobmigration/consistency/verification_record.go`
+//   - `internal/blobmigration/consistency/checker.go` (`CheckFullParity`)
+//   - `internal/app/cmd/blobmigrationcmd/command.go` (`verifyCmd`, `cleanupCmdWithOptions`, `evaluateCleanupGates`)
+//
+// Lifecycle modeled:
+//   verify (full parity vs diagnostic --sample-rate / --strict-e)
+//     -> intervening save / live repair / migration / restart / clock skew / schema change
+//     -> pre-fence cleanup check -> writer-fenced revalidation & retirement.
+//
+// Writers to modeled state:
+//   - `epoch`, `corpus_valid`: `intervening_save`, `intervening_live_repair`, `complete_migration_or_repair`
+//   - `record`: `finish_full_verify` (writes full-parity record or invalidates on failure/concurrent change),
+//               `run_sampled_diagnostic` / `run_strict_e_diagnostic` (only under bug flags),
+//               `record_ages_or_skews`, `schema_or_db_changes`
+//   - `scan`: `begin_full_verify`, `finish_full_verify`, `intervening_*` (sets `saw_change`), `restart`
+//   - `cleanup_phase`: `cleanup_prefence_check`, `cleanup_execute_fenced`, `restart`
+//   - `dropped`, `dropped_unsafely`: `cleanup_execute_fenced`
+
+const MAX_EPOCH: Nat;
+const ALLOW_SAMPLED_AUTH: Bool;
+const ALLOW_STRICT_E_AUTH: Bool;
+const IGNORE_INTERVENING_SAVE: Bool;
+const SKIP_WRITER_FENCE: Bool;
+const ACCEPT_STALE_OR_FUTURE: Bool;
+const REJECT_VALID_NO_BLOB: Bool;
+const QUIESCED_PROGRESS: Bool;
+
+type VerifyMode =
+    | FullParity
+    | Sampled
+    | StrictExt
+
+type TimeState =
+    | Fresh
+    | Stale
+    | Future
+
+struct Record {
+    mode: VerifyMode,
+    verified_epoch: 1..=MAX_EPOCH,
+    schema_ok: Bool,
+    db_ok: Bool,
+    time_state: TimeState,
+    concurrent_change: Bool,
+    invalidated: Bool,
+}
+
+type ScanState =
+    | NoScan
+    | ScanningFull { start_epoch: 1..=MAX_EPOCH, saw_change: Bool }
+
+type CleanupPhase =
+    | Idle
+    | PreFenceChecked
+
+struct State {
+    epoch: 1..=MAX_EPOCH,
+    corpus_valid: Bool,
+    // Dataset contains legitimate `single` / `over_threshold` torrents without `files_data`.
+    has_valid_no_blob: Bool,
+    status_completed: Bool,
+    drop_compatible_reads: Bool,
+    confirmed: Bool,
+    scan: ScanState,
+    record: Option<Record>,
+    cleanup_phase: CleanupPhase,
+    restarted: Bool,
+    dropped: Bool,
+    dropped_unsafely: Bool,
+}
+
+impl State {
+    action init() -> State {
+        if QUIESCED_PROGRESS {
+            // Nonempty valid dataset containing legitimate `single` and `over_threshold`
+            // torrents without blobs, ready to verify and progress through cleanup.
+            State {
+                epoch: 1,
+                corpus_valid: true,
+                has_valid_no_blob: true,
+                status_completed: true,
+                drop_compatible_reads: true,
+                confirmed: true,
+                scan: NoScan,
+                record: None,
+                cleanup_phase: Idle,
+                restarted: false,
+                dropped: false,
+                dropped_unsafely: false,
+            }
+        } else {
+            let valid = one_of({false, true});
+            State {
+                epoch: 1,
+                corpus_valid: valid,
+                has_valid_no_blob: true,
+                status_completed: true,
+                drop_compatible_reads: true,
+                confirmed: true,
+                scan: NoScan,
+                record: None,
+                cleanup_phase: Idle,
+                restarted: false,
+                dropped: false,
+                dropped_unsafely: false,
+            }
+        }
+    }
+
+    // Authoritative safety condition: live corpus is valid AND backed by a current,
+    // non-invalidated, fresh, full-parity record matching the exact current epoch,
+    // database identity, and schema version, plus runtime and confirmation gates.
+    fn truly_safe_to_drop(self) -> Bool {
+        self.status_completed
+        && self.corpus_valid
+        && self.drop_compatible_reads
+        && self.confirmed
+        && match self.record {
+            Some(r) => {
+                r.mode == FullParity
+                && r.verified_epoch == self.epoch
+                && r.schema_ok
+                && r.db_ok
+                && r.time_state == Fresh
+                && !r.concurrent_change
+                && !r.invalidated
+            },
+            None => false,
+        }
+    }
+
+    // Implementation gate check (subject to fault flags for bug models).
+    fn gate_allows(self) -> Bool {
+        let elig_ok = !(REJECT_VALID_NO_BLOB && self.has_valid_no_blob);
+        self.status_completed
+        && self.drop_compatible_reads
+        && self.confirmed
+        && elig_ok
+        && match self.record {
+            Some(r) => {
+                let mode_ok = r.mode == FullParity
+                || (ALLOW_SAMPLED_AUTH && r.mode == Sampled)
+                || (ALLOW_STRICT_E_AUTH && r.mode == StrictExt);
+                let epoch_ok = IGNORE_INTERVENING_SAVE || r.verified_epoch == self.epoch;
+                let meta_ok = ACCEPT_STALE_OR_FUTURE
+                || (r.time_state == Fresh && r.schema_ok && r.db_ok);
+                mode_ok && epoch_ok && meta_ok && !r.concurrent_change && !r.invalidated
+            },
+            None => false,
+        }
+    }
+
+    // Mark any in-flight full scan as having observed a concurrent corpus mutation.
+    fn mark_scan_changed(self) -> ScanState {
+        match self.scan {
+            NoScan => NoScan,
+            ScanningFull { start_epoch,.. } => ScanningFull { start_epoch, saw_change: true, },
+        }
+    }
+
+    // Invalidate an existing durable verification record on a failed full verification.
+    fn invalidated_record(self) -> Option<Record> {
+        match self.record {
+            Some(r) => Some(Record {
+                ..r,
+                invalidated: true,
+            }),
+            None => None,
+        }
+    }
+
+    // Start `blob-migration verify --full` capturing pre-scan watermark (`start_epoch`).
+    action begin_full_verify(self) -> State {
+        require !self.dropped;
+        require self.scan == NoScan;
+        Self {
+            ..self,
+            scan: ScanningFull { start_epoch: self.epoch, saw_change: false, },
+        }
+    }
+
+    // Finish `blob-migration verify --full`: persist durable record only when full parity
+    // holds and pre/post watermarks match; otherwise invalidate any prior record.
+    action finish_full_verify(self) -> State {
+        require !self.dropped;
+        require let ScanningFull { start_epoch, saw_change, } = self.scan;
+        if self.corpus_valid && !saw_change && start_epoch == self.epoch {
+            Self {
+                ..self,
+                scan: NoScan,
+                record:
+                    Some(Record {
+                        mode: FullParity,
+                        verified_epoch: self.epoch,
+                        schema_ok: true,
+                        db_ok: true,
+                        time_state: Fresh,
+                        concurrent_change: false,
+                        invalidated: false,
+                    }),
+            }
+        } else {
+            Self {
+                ..self,
+                scan: NoScan,
+                record: self.invalidated_record(),
+            }
+        }
+    }
+
+    // Diagnostic `--sample-rate` run: can pass even when an unsampled torrent mismatches.
+    // Must NEVER write or refresh the cleanup verification record.
+    action run_sampled_diagnostic(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        if ALLOW_SAMPLED_AUTH {
+            Self {
+                ..self,
+                record:
+                    Some(Record {
+                        mode: Sampled,
+                        verified_epoch: self.epoch,
+                        schema_ok: true,
+                        db_ok: true,
+                        time_state: Fresh,
+                        concurrent_change: false,
+                        invalidated: false,
+                    }),
+            }
+        } else {
+            self
+        }
+    }
+
+    // Diagnostic `--strict-e` run: checks raw blob `e` only, so right-extension/wrong-size
+    // passes. Must NEVER write or refresh the cleanup verification record.
+    action run_strict_e_diagnostic(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        if ALLOW_STRICT_E_AUTH {
+            Self {
+                ..self,
+                record:
+                    Some(Record {
+                        mode: StrictExt,
+                        verified_epoch: self.epoch,
+                        schema_ok: true,
+                        db_ok: true,
+                        time_state: Fresh,
+                        concurrent_change: false,
+                        invalidated: false,
+                    }),
+            }
+        } else {
+            self
+        }
+    }
+
+    // Intervening crawler/importer save mutates `torrents`/`torrent_files`/`torrent_file_summary`,
+    // advancing the corpus watermark (`epoch`).
+    action intervening_save(self, becomes_valid: Bool) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        require self.epoch < MAX_EPOCH;
+        Self {
+            ..self,
+            epoch: self.epoch + 1,
+            corpus_valid: becomes_valid,
+            scan: self.mark_scan_changed(),
+        }
+    }
+
+    // Intervening live repair clears `files_data` & `compressed_bytes` (even without bumping
+    // updated_at), advancing `xmin`/watermark and making the corpus ineligible until re-migrated.
+    action intervening_live_repair(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        require self.epoch < MAX_EPOCH;
+        Self {
+            ..self,
+            epoch: self.epoch + 1,
+            corpus_valid: false,
+            scan: self.mark_scan_changed(),
+        }
+    }
+
+    // Backfill / repair completes, restoring corpus parity at a newer epoch.
+    action complete_migration_or_repair(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        require !self.corpus_valid;
+        require self.epoch < MAX_EPOCH;
+        Self {
+            ..self,
+            epoch: self.epoch + 1,
+            corpus_valid: true,
+            status_completed: true,
+            scan: self.mark_scan_changed(),
+        }
+    }
+
+    // Process restart: durable DB state and durable verification record survive, while
+    // transient in-flight scan and pre-fence state reset.
+    action restart(self) -> State {
+        require !self.dropped;
+        require !self.restarted;
+        Self {
+            ..self,
+            scan: NoScan,
+            cleanup_phase: Idle,
+            restarted: true,
+        }
+    }
+
+    // Clock advance or skew makes a stored record stale (>24h) or future-dated.
+    action record_ages_or_skews(self, next_ts: TimeState) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        require next_ts != Fresh;
+        require let Some(r) = self.record;
+        require r.time_state == Fresh;
+        Self {
+            ..self,
+            record:
+                Some(Record {
+                    ..r,
+                    time_state: next_ts,
+                }),
+        }
+    }
+
+    // Schema migration or restore into a different DB invalidates DB/schema binding.
+    action schema_or_db_changes(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.dropped;
+        require let Some(r) = self.record;
+        require r.schema_ok;
+        Self {
+            ..self,
+            record:
+                Some(Record {
+                    ..r,
+                    schema_ok: false,
+                }),
+        }
+    }
+
+    // Pre-fence gate check (models checking before acquiring the cleanup writer fence).
+    action cleanup_prefence_check(self) -> State {
+        require !self.dropped;
+        require self.cleanup_phase == Idle;
+        require self.gate_allows();
+        Self {
+            ..self,
+            cleanup_phase: PreFenceChecked,
+        }
+    }
+
+    // Acquire writer fence, revalidate against live state (unless SKIP_WRITER_FENCE),
+    // and retire `torrent_files` only when all gates still hold.
+    action cleanup_execute_fenced(self) -> State {
+        require !self.dropped;
+        require self.cleanup_phase == PreFenceChecked;
+        if SKIP_WRITER_FENCE || self.gate_allows() {
+            Self {
+                ..self,
+                cleanup_phase: Idle,
+                dropped: true,
+                dropped_unsafely: !self.truly_safe_to_drop(),
+            }
+        } else {
+            Self {
+                ..self,
+                cleanup_phase: Idle,
+            }
+        }
+    }
+
+    action done(self) -> State {
+        require self.dropped;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.begin_full_verify(),
+            self.finish_full_verify(),
+            self.run_sampled_diagnostic(),
+            self.run_strict_e_diagnostic(),
+            self.intervening_save(false),
+            self.intervening_save(true),
+            self.intervening_live_repair(),
+            self.complete_migration_or_repair(),
+            self.restart(),
+            self.record_ages_or_skews(Stale),
+            self.record_ages_or_skews(Future),
+            self.schema_or_db_changes(),
+            self.cleanup_prefence_check(),
+            self.cleanup_execute_fenced(),
+            self.done(),
+        }
+    }
+
+    // ---- Safety invariants ----
+
+    // Cleanup NEVER retires `torrent_files` unless live corpus parity, full-parity record,
+    // exact current watermark, DB/schema identity, and fresh timestamps all hold under the fence.
+    fn no_unsafe_drop(self) -> Bool {
+        !self.dropped_unsafely
+    }
+
+    // Diagnostic runs (`--sample-rate`, `--strict-e`) NEVER persist a cleanup-authorizing record.
+    fn diagnostics_never_write_record(self) -> Bool {
+        match self.record {
+            Some(r) => r.mode == FullParity,
+            None => true,
+        }
+    }
+
+    // ---- Progress property (rules out permanent refusal of valid no-blob datasets) ----
+
+    fn valid_dataset_can_drop() -> Temporal {
+        eventually(fn(s: State) { s.dropped })
+    }
+}
+
+model cleanup_gate {
+    const MAX_EPOCH = 3;
+    const ALLOW_SAMPLED_AUTH = false;
+    const ALLOW_STRICT_E_AUTH = false;
+    const IGNORE_INTERVENING_SAVE = false;
+    const SKIP_WRITER_FENCE = false;
+    const ACCEPT_STALE_OR_FUTURE = false;
+    const REJECT_VALID_NO_BLOB = false;
+    const QUIESCED_PROGRESS = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_unsafe_drop,
+        State::diagnostics_never_write_record,
+    ];
+    deadlock = false;
+}
+
+model valid_no_blob_progress {
+    ..cleanup_gate;
+    const QUIESCED_PROGRESS = true;
+    invariants = [State::no_unsafe_drop];
+    properties = [State::valid_dataset_can_drop];
+    fairness = [
+        weakly_fair(fn(s: State) { s.begin_full_verify() }),
+        weakly_fair(fn(s: State) { s.finish_full_verify() }),
+        weakly_fair(fn(s: State) { s.cleanup_prefence_check() }),
+        weakly_fair(fn(s: State) { s.cleanup_execute_fenced() }),
+    ];
+}
+
+model bug_accepts_sampled {
+    ..cleanup_gate;
+    const ALLOW_SAMPLED_AUTH = true;
+    invariants = [State::no_unsafe_drop];
+    expect = invariant(State::no_unsafe_drop);
+}
+
+model bug_accepts_strict_e {
+    ..cleanup_gate;
+    const ALLOW_STRICT_E_AUTH = true;
+    invariants = [State::no_unsafe_drop];
+    expect = invariant(State::no_unsafe_drop);
+}
+
+model bug_ignores_intervening_save {
+    ..cleanup_gate;
+    const IGNORE_INTERVENING_SAVE = true;
+    invariants = [State::no_unsafe_drop];
+    expect = invariant(State::no_unsafe_drop);
+}
+
+model bug_skips_writer_fence {
+    ..cleanup_gate;
+    const SKIP_WRITER_FENCE = true;
+    invariants = [State::no_unsafe_drop];
+    expect = invariant(State::no_unsafe_drop);
+}
+
+model bug_accepts_stale_or_future {
+    ..cleanup_gate;
+    const ACCEPT_STALE_OR_FUTURE = true;
+    invariants = [State::no_unsafe_drop];
+    expect = invariant(State::no_unsafe_drop);
+}
+
+model bug_rejects_valid_no_blob {
+    ..valid_no_blob_progress;
+    const REJECT_VALID_NO_BLOB = true;
+    invariants = [];
+    properties = [State::valid_dataset_can_drop];
+    expect = property(State::valid_dataset_can_drop);
+}
