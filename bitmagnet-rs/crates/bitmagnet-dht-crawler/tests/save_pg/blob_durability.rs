@@ -16,16 +16,15 @@ use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, BlobEncoderHook, DhtBatchWriter, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtTorrentPlanConfig, DhtTorrentWrite, FileListWriteMode, PgDhtTorrentBatchWriter,
-    PgDhtTorrentV2Lookup, PgSaveLimits,
+    PgDhtTorrentV2Lookup,
 };
 use bitmagnet_model::{deserialize_files, serialize_files, BlobFile};
 use bitmagnet_queue::JobVerdict;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row as _};
-use tokio::sync::oneshot;
 
-use super::commit_proxy::{CommitProxy, Fate};
-use super::crawler::{hashes, hybrid_info, pool_through, request, server};
+use super::commit_proxy::Fate;
+use super::crawler::{hashes, hybrid_info, request, Counted, Crawler, Stop};
 use super::database::{in_copy, Database};
 use super::worker;
 
@@ -408,48 +407,6 @@ async fn blob_only_encoder_failure_refuses_atomically_preserving_prior_and_sibli
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn blob_only_handles_rollback_lost_reply_cancellation_and_concurrent_replacement() {
     in_copy("blob_only_lifecycle", async |db| {
-        let plan_config = DhtTorrentPlanConfig {
-            save_pieces: true,
-            save_files_threshold: 100,
-            file_list_write_mode: FileListWriteMode::BlobOnly,
-        };
-
-        let start_blob_crawler = async |name: &str, batch_limit: usize| {
-            let proxy = CommitProxy::before_transactions(server(db).await).await;
-            let app_name = format!("crawler {name}");
-            let pool = pool_through(&proxy, db, &app_name);
-            let writer = PgDhtTorrentBatchWriter::new(pool)
-                .with_file_list_write_mode(FileListWriteMode::BlobOnly)
-                .with_limits(PgSaveLimits {
-                    work: 10 * TIMEOUT,
-                    lock: 10 * TIMEOUT,
-                    answer: 10 * TIMEOUT,
-                });
-            let (input, requests) = dht_persist_torrent_channel();
-            let (scrape, _scrapes) = dht_scrape_channel();
-            let (worker, stats) = DhtPersistTorrentWorker::with_config(
-                requests,
-                scrape,
-                db.other_names(),
-                Arc::new(PgDhtTorrentV2Lookup::new(db.crawler_pool.clone())),
-                Arc::new(writer),
-                DhtPersistTorrentWorkerConfig {
-                    batch_limit: NonZeroUsize::new(batch_limit).unwrap(),
-                    batch_interval: Duration::from_secs(3_600),
-                    pause: Duration::from_millis(1),
-                    plan_config,
-                    ..DhtPersistTorrentWorkerConfig::default()
-                },
-            );
-            let (stop_tx, stop_rx) = oneshot::channel::<()>();
-            let task = tokio::spawn(worker.run(bitmagnet_dht_crawler::test_stage_stop(
-                async move {
-                    let _ = stop_rx.await;
-                },
-            )));
-            (app_name, proxy, input, stats, stop_tx, task)
-        };
-
         // 1. Rollback -> Retry -> Lost Reply -> Retry -> Acknowledged.
         let item = request(&hybrid_info(
             "Synthetic BlobOnly Lifecycle",
@@ -457,54 +414,33 @@ async fn blob_only_handles_rollback_lost_reply_cancellation_and_concurrent_repla
             21,
         ));
         let item_hex = hashes(std::slice::from_ref(&item))[0].clone();
-        let (name, mut proxy, input, stats, stop_tx, task) =
-            start_blob_crawler("lifecycle", 1).await;
-        input.send(item.clone()).await.expect("send");
-        // Attempt 1: RolledBack -> zero committed rows, zero jobs.
-        proxy.begin().expect("begin 1").go();
-        let held = tokio::time::timeout(TIMEOUT, proxy.held())
-            .await
-            .expect("commit 1");
-        held.end(Fate::RolledBack).await;
-        db.no_transaction_of(&name).await;
+        let mut crawler = Crawler::start_blob_only(db, "lifecycle", 1).await;
+
+        // Attempt 1: RolledBack -> zero committed rows, zero jobs, zero scrapes.
+        assert_eq!(
+            crawler.save(db, std::slice::from_ref(&item)).await,
+            Stop::Commits
+        );
+        assert_eq!(crawler.end(db, Fate::RolledBack).await, Stop::Rests);
+        assert_eq!(crawler.counted(), Counted::default());
+        assert!(crawler.scraped().is_empty());
         assert!(db.torrents().await.is_empty());
         assert!(db.jobs().await.is_empty());
 
-        // Attempt 2: ReplyLost -> committed with blob + summary + job (version 1).
-        loop {
-            if let Some(b) = proxy.begin() {
-                b.go();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let held = tokio::time::timeout(TIMEOUT, proxy.held())
-            .await
-            .expect("commit 2");
-        held.end(Fate::ReplyLost).await;
-        db.no_transaction_of(&name).await;
+        // Attempt 2: ReplyLost -> committed with blob + summary + job (version 1), still no scrape.
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        assert_eq!(crawler.end(db, Fate::ReplyLost).await, Stop::Rests);
+        assert_eq!(crawler.counted(), Counted::default());
+        assert!(crawler.scraped().is_empty());
         assert_eq!(db.torrents().await[&item_hex].version, 1);
         assert_eq!(db.torrents().await[&item_hex].parts, [0, 1, 1, 1]);
         assert_eq!(db.jobs().await.len(), 1);
 
-        // Attempt 3: Acknowledged -> version 2, still 1 waiting job, 0 torrent_files rows.
-        loop {
-            if let Some(b) = proxy.begin() {
-                b.go();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let held = tokio::time::timeout(TIMEOUT, proxy.held())
-            .await
-            .expect("commit 3");
-        held.end(Fate::Acknowledged).await;
-        db.no_transaction_of(&name).await;
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        while stats.snapshot().projected_persisted < 1 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // Attempt 3: Acknowledged -> version 2, still 1 waiting job, 0 torrent_files rows, 1 scrape.
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+        assert_eq!(crawler.counted().saved, 1);
+        assert_eq!(crawler.scraped().len(), 1);
         assert_eq!(db.torrents().await[&item_hex].version, 2);
         assert_eq!(db.torrents().await[&item_hex].parts, [0, 1, 1, 1]);
         assert_eq!(db.jobs().await.len(), 1);
@@ -512,22 +448,12 @@ async fn blob_only_handles_rollback_lost_reply_cancellation_and_concurrent_repla
         // 2. Cancellation during held commit leaves clean rolled-back state for a new torrent.
         let canceled = multi_file_request("Synthetic Canceled", &[("dir/c.mkv", 2_048)], 22);
         let canceled_hex = hashes(std::slice::from_ref(&canceled))[0].clone();
-        input.send(canceled).await.expect("send canceled");
-        loop {
-            if let Some(b) = proxy.begin() {
-                b.go();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let held = tokio::time::timeout(TIMEOUT, proxy.held())
-            .await
-            .expect("commit canceled");
-        let _ = stop_tx.send(());
-        let exit = tokio::time::timeout(TIMEOUT, task)
-            .await
-            .expect("stops")
-            .expect("no panic");
+        assert_eq!(
+            crawler.save(db, std::slice::from_ref(&canceled)).await,
+            Stop::Commits
+        );
+        let held = crawler.held();
+        let (exit, _) = crawler.stop().await;
         assert!(matches!(
             exit,
             DhtPersistTorrentWorkerExit::Shutdown {
@@ -536,53 +462,30 @@ async fn blob_only_handles_rollback_lost_reply_cancellation_and_concurrent_repla
             }
         ));
         held.end(Fate::RolledBack).await;
-        db.no_transaction_of(&name).await;
+        db.no_transaction_of(&crawler.name).await;
         assert!(!db.torrents().await.contains_key(&canceled_hex));
-        proxy.cut().await;
 
         // 3. Concurrent replacement of the same torrent by two BlobOnly crawlers without deadlock.
-        let (n1, mut p1, i1, s1, st1, t1) = start_blob_crawler("conc1", 1).await;
-        let (n2, mut p2, i2, s2, st2, t2) = start_blob_crawler("conc2", 1).await;
-        i1.send(item.clone()).await.expect("send c1");
-        i2.send(item.clone()).await.expect("send c2");
-        loop {
-            if let Some(b) = p1.begin() {
-                b.go();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        let h1 = tokio::time::timeout(TIMEOUT, p1.held())
-            .await
-            .expect("c1 holds commit");
-        loop {
-            if let Some(b) = p2.begin() {
-                b.go();
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        // Let c1 commit while c2 waits on row lock, then commit c2.
-        h1.end(Fate::Acknowledged).await;
-        db.no_transaction_of(&n1).await;
-        let h2 = tokio::time::timeout(TIMEOUT, p2.held())
-            .await
-            .expect("c2 reaches commit");
-        h2.end(Fate::Acknowledged).await;
-        db.no_transaction_of(&n2).await;
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        while s1.snapshot().projected_persisted < 1 || s2.snapshot().projected_persisted < 1 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        let mut one = Crawler::start_blob_only(db, "conc1", 1).await;
+        let mut two = Crawler::start_blob_only(db, "conc2", 1).await;
+        let stops = tokio::join!(
+            one.save(db, std::slice::from_ref(&item)),
+            two.save(db, std::slice::from_ref(&item)),
+        );
+        let (first, second) = match stops {
+            (Stop::Commits, Stop::Waits) => (&mut one, &mut two),
+            (Stop::Waits, Stop::Commits) => (&mut two, &mut one),
+            other => panic!("unexpected concurrent stops: {other:?}"),
+        };
+        assert_eq!(first.end(db, Fate::Acknowledged).await, Stop::Ended);
+        assert_eq!(second.go_on(db).await, Stop::Commits);
+        assert_eq!(second.end(db, Fate::Acknowledged).await, Stop::Ended);
+        assert_eq!(one.counted().saved, 1);
+        assert_eq!(two.counted().saved, 1);
         assert_eq!(db.torrents().await[&item_hex].version, 4);
         assert_eq!(db.torrents().await[&item_hex].parts, [0, 1, 1, 1]);
-        let _ = st1.send(());
-        let _ = st2.send(());
-        let _ = t1.await;
-        let _ = t2.await;
-        p1.cut().await;
-        p2.cut().await;
+        one.kill(db).await;
+        two.kill(db).await;
     })
     .await;
 }

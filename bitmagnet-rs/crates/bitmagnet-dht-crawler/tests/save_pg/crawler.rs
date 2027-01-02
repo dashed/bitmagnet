@@ -131,6 +131,22 @@ impl Crawler {
         Self::start_with(database, name, batch_limit, with_time).await
     }
 
+    /// As [`Self::start`], using `FileListWriteMode::BlobOnly` for both planner and writer.
+    pub(super) async fn start_blob_only(
+        database: &Database,
+        name: &str,
+        batch_limit: usize,
+    ) -> Self {
+        let plan_config = DhtTorrentPlanConfig {
+            file_list_write_mode: FileListWriteMode::BlobOnly,
+            ..PLAN
+        };
+        Self::start_as(database, name, batch_limit, false, plan_config, |writer| {
+            with_time(writer).with_file_list_write_mode(FileListWriteMode::BlobOnly)
+        })
+        .await
+    }
+
     /// As [`Self::start`], with another setting of its writer.
     pub(super) async fn start_with(
         database: &Database,
@@ -138,7 +154,7 @@ impl Crawler {
         batch_limit: usize,
         set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
     ) -> Self {
-        Self::start_as(database, name, batch_limit, false, set).await
+        Self::start_as(database, name, batch_limit, false, PLAN, set).await
     }
 
     /// As [`Self::start`], with a mistake: it goes on without an answer, as if we had none of the torrents.
@@ -147,7 +163,7 @@ impl Crawler {
         name: &str,
         batch_limit: usize,
     ) -> Self {
-        Self::start_as(database, name, batch_limit, true, with_time).await
+        Self::start_as(database, name, batch_limit, true, PLAN, with_time).await
     }
 
     async fn start_as(
@@ -155,6 +171,7 @@ impl Crawler {
         name: &str,
         batch_limit: usize,
         goes_on: bool,
+        plan_config: DhtTorrentPlanConfig,
         set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
     ) -> Self {
         let (questions, options) = Proxy::start(database.crawler_options.clone()).await;
@@ -184,7 +201,7 @@ impl Crawler {
                 batch_limit: NonZeroUsize::new(batch_limit).expect("a batch"),
                 batch_interval: Duration::from_secs(3_600),
                 pause: Duration::from_millis(1),
-                plan_config: PLAN,
+                plan_config,
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
