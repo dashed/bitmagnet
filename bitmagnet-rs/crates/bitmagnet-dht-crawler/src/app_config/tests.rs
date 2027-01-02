@@ -663,6 +663,7 @@ fn file_list_write_mode_flag_selects_dual_write_or_blob_only_and_rejects_unknown
     ] {
         let args = [supported_args(), args].concat();
         let config = parse_without_environment(&args);
+        assert_eq!(config.file_list_write_mode(), expected, "{args:?}");
         let downstream = config.downstream_config().expect("mode is supported");
         assert_eq!(
             downstream.persist_torrent.plan_config.file_list_write_mode, expected,

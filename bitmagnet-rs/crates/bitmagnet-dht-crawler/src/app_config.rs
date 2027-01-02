@@ -716,10 +716,6 @@ impl DhtCrawlerAppConfig {
         self.save_pieces
     }
 
-    pub const fn file_list_write_mode(&self) -> FileListWriteMode {
-        self.file_list_write_mode.into_mode()
-    }
-
     pub const fn rescrape_threshold(&self) -> Duration {
         self.rescrape_threshold
     }
@@ -740,6 +736,11 @@ impl DhtCrawlerAppConfig {
     #[cfg(test)]
     pub(crate) const fn metainfo_encrypted_second_try(&self) -> bool {
         self.metainfo_encrypted_second_try
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn file_list_write_mode(&self) -> FileListWriteMode {
+        self.file_list_write_mode.into_mode()
     }
 }
 
