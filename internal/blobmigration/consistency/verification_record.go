@@ -49,10 +49,10 @@ const (
 // database, and schema it verified so records copied or restored from another
 // database are rejected.
 type DatabaseIdentity struct {
-	DatabaseName     string `json:"database_name"`
-	DatabaseOID      string `json:"database_oid"`
-	CurrentSchema    string `json:"current_schema"`
-	SystemIdentifier string `json:"system_identifier,omitempty"`
+	DatabaseName     string `gorm:"column:database_name"     json:"database_name"`
+	DatabaseOID      string `gorm:"column:database_oid"      json:"database_oid"`
+	CurrentSchema    string `gorm:"column:current_schema"    json:"current_schema"`
+	SystemIdentifier string `gorm:"column:system_identifier" json:"system_identifier,omitempty"`
 }
 
 // CorpusWatermark captures a mutation-sensitive snapshot across all tables
@@ -600,16 +600,21 @@ func CaptureDatabaseIdentity(ctx context.Context, db *gorm.DB) (DatabaseIdentity
 	var id DatabaseIdentity
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			current_database() AS database_name,
-			(SELECT oid::text FROM pg_database WHERE datname = current_database()) AS database_oid,
-			current_schema() AS current_schema
-	`).Scan(&id).Error; err != nil {
+			current_database(),
+			(SELECT oid::text FROM pg_database WHERE datname = current_database()),
+			current_schema(),
+			CASE
+				WHEN has_function_privilege('pg_control_system()', 'EXECUTE')
+				THEN (SELECT system_identifier::text FROM pg_control_system())
+				ELSE ''
+			END
+	`).Row().Scan(
+		&id.DatabaseName,
+		&id.DatabaseOID,
+		&id.CurrentSchema,
+		&id.SystemIdentifier,
+	); err != nil {
 		return DatabaseIdentity{}, fmt.Errorf("reading database identity: %w", err)
-	}
-
-	var sysID string
-	if err := db.WithContext(ctx).Raw(`SELECT system_identifier::text FROM pg_control_system()`).Scan(&sysID).Error; err == nil {
-		id.SystemIdentifier = sysID
 	}
 
 	return id, nil
@@ -620,7 +625,7 @@ func CaptureSchemaVersion(ctx context.Context, db *gorm.DB) (int64, error) {
 	var version int64
 	if err := db.WithContext(ctx).Raw(
 		`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied = true`,
-	).Scan(&version).Error; err != nil {
+	).Row().Scan(&version); err != nil {
 		return 0, fmt.Errorf("reading schema version: %w", err)
 	}
 
@@ -630,7 +635,7 @@ func CaptureSchemaVersion(ctx context.Context, db *gorm.DB) (int64, error) {
 // CaptureDBTime reads the current database server clock in UTC.
 func CaptureDBTime(ctx context.Context, db *gorm.DB) (time.Time, error) {
 	var now time.Time
-	if err := db.WithContext(ctx).Raw(`SELECT now()`).Scan(&now).Error; err != nil {
+	if err := db.WithContext(ctx).Raw(`SELECT now()`).Row().Scan(&now); err != nil {
 		return time.Time{}, fmt.Errorf("reading database clock: %w", err)
 	}
 
@@ -642,114 +647,99 @@ func CaptureDBTime(ctx context.Context, db *gorm.DB) (time.Time, error) {
 func CaptureCorpusWatermark(ctx context.Context, db *gorm.DB) (CorpusWatermark, error) {
 	var wm CorpusWatermark
 
-	var tRow struct {
-		TorrentsCount         int64
-		TorrentsWithBlobCount int64
-		TorrentsMultiCount    int64
-		TorrentsMaxUpdatedAt  *time.Time
-		TorrentsMaxCreatedAt  *time.Time
-		TorrentsBlobBytesSum  int64
-		TorrentsXminMax       int64
-		TorrentsXminXOR       int64
-	}
+	var (
+		tMaxUpdated *time.Time
+		tMaxCreated *time.Time
+	)
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			COUNT(*)::bigint AS torrents_count,
-			COUNT(files_data)::bigint AS torrents_with_blob_count,
-			COUNT(*) FILTER (WHERE files_status = 'multi')::bigint AS torrents_multi_count,
-			MAX(updated_at) AS torrents_max_updated_at,
-			MAX(created_at) AS torrents_max_created_at,
-			COALESCE(SUM(octet_length(files_data)), 0)::bigint AS torrents_blob_bytes_sum,
-			COALESCE(MAX(xmin::text::bigint), 0)::bigint AS torrents_xmin_max,
-			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint AS torrents_xmin_xor
+			COUNT(*)::bigint,
+			COUNT(files_data)::bigint,
+			COUNT(*) FILTER (WHERE files_status = 'multi')::bigint,
+			MAX(updated_at),
+			MAX(created_at),
+			COALESCE(SUM(octet_length(files_data)), 0)::bigint,
+			COALESCE(MAX(xmin::text::bigint), 0)::bigint,
+			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint
 		FROM torrents
-	`).Scan(&tRow).Error; err != nil {
+	`).Row().Scan(
+		&wm.TorrentsCount,
+		&wm.TorrentsWithBlobCount,
+		&wm.TorrentsMultiCount,
+		&tMaxUpdated,
+		&tMaxCreated,
+		&wm.TorrentsBlobBytesSum,
+		&wm.TorrentsXminMax,
+		&wm.TorrentsXminXOR,
+	); err != nil {
 		return CorpusWatermark{}, fmt.Errorf("capturing torrents watermark: %w", err)
 	}
 
-	wm.TorrentsCount = tRow.TorrentsCount
-	wm.TorrentsWithBlobCount = tRow.TorrentsWithBlobCount
-	wm.TorrentsMultiCount = tRow.TorrentsMultiCount
-	wm.TorrentsMaxUpdatedAt = normalizeOptionalTime(tRow.TorrentsMaxUpdatedAt)
-	wm.TorrentsMaxCreatedAt = normalizeOptionalTime(tRow.TorrentsMaxCreatedAt)
-	wm.TorrentsBlobBytesSum = tRow.TorrentsBlobBytesSum
-	wm.TorrentsXminMax = tRow.TorrentsXminMax
-	wm.TorrentsXminXOR = tRow.TorrentsXminXOR
+	wm.TorrentsMaxUpdatedAt = normalizeOptionalTime(tMaxUpdated)
+	wm.TorrentsMaxCreatedAt = normalizeOptionalTime(tMaxCreated)
 
-	var tfRow struct {
-		TorrentFilesCount       int64
-		TorrentFilesHashesCount int64
-		TorrentFilesMaxUpdated  *time.Time
-		TorrentFilesSizeSum     string
-		TorrentFilesXminMax     int64
-		TorrentFilesXminXOR     int64
-	}
+	var tfMaxUpdated *time.Time
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			COUNT(*)::bigint AS torrent_files_count,
-			COUNT(DISTINCT info_hash)::bigint AS torrent_files_hashes_count,
-			MAX(updated_at) AS torrent_files_max_updated,
-			COALESCE(SUM(size), 0)::text AS torrent_files_size_sum,
-			COALESCE(MAX(xmin::text::bigint), 0)::bigint AS torrent_files_xmin_max,
-			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint AS torrent_files_xmin_xor
+			COUNT(*)::bigint,
+			COUNT(DISTINCT info_hash)::bigint,
+			MAX(updated_at),
+			COALESCE(SUM(size), 0)::text,
+			COALESCE(MAX(xmin::text::bigint), 0)::bigint,
+			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint
 		FROM torrent_files
-	`).Scan(&tfRow).Error; err != nil {
+	`).Row().Scan(
+		&wm.TorrentFilesCount,
+		&wm.TorrentFilesHashesCount,
+		&tfMaxUpdated,
+		&wm.TorrentFilesSizeSum,
+		&wm.TorrentFilesXminMax,
+		&wm.TorrentFilesXminXOR,
+	); err != nil {
 		return CorpusWatermark{}, fmt.Errorf("capturing torrent_files watermark: %w", err)
 	}
 
-	wm.TorrentFilesCount = tfRow.TorrentFilesCount
-	wm.TorrentFilesHashesCount = tfRow.TorrentFilesHashesCount
-	wm.TorrentFilesMaxUpdated = normalizeOptionalTime(tfRow.TorrentFilesMaxUpdated)
-	wm.TorrentFilesSizeSum = tfRow.TorrentFilesSizeSum
-	wm.TorrentFilesXminMax = tfRow.TorrentFilesXminMax
-	wm.TorrentFilesXminXOR = tfRow.TorrentFilesXminXOR
+	wm.TorrentFilesMaxUpdated = normalizeOptionalTime(tfMaxUpdated)
 
-	var sRow struct {
-		SummaryCount          int64
-		SummaryWithBytesCount int64
-		SummaryMaxUpdatedAt   *time.Time
-		SummaryBytesSum       int64
-		SummaryTotalSizeSum   string
-		SummaryXminMax        int64
-		SummaryXminXOR        int64
-	}
+	var sMaxUpdated *time.Time
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			COUNT(*)::bigint AS summary_count,
-			COUNT(compressed_bytes)::bigint AS summary_with_bytes_count,
-			MAX(updated_at) AS summary_max_updated_at,
-			COALESCE(SUM(compressed_bytes), 0)::bigint AS summary_bytes_sum,
-			COALESCE(SUM(total_size), 0)::text AS summary_total_size_sum,
-			COALESCE(MAX(xmin::text::bigint), 0)::bigint AS summary_xmin_max,
-			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint AS summary_xmin_xor
+			COUNT(*)::bigint,
+			COUNT(compressed_bytes)::bigint,
+			MAX(updated_at),
+			COALESCE(SUM(compressed_bytes), 0)::bigint,
+			COALESCE(SUM(total_size), 0)::text,
+			COALESCE(MAX(xmin::text::bigint), 0)::bigint,
+			COALESCE(BIT_XOR(xmin::text::bigint), 0)::bigint
 		FROM torrent_file_summary
-	`).Scan(&sRow).Error; err != nil {
+	`).Row().Scan(
+		&wm.SummaryCount,
+		&wm.SummaryWithBytesCount,
+		&sMaxUpdated,
+		&wm.SummaryBytesSum,
+		&wm.SummaryTotalSizeSum,
+		&wm.SummaryXminMax,
+		&wm.SummaryXminXOR,
+	); err != nil {
 		return CorpusWatermark{}, fmt.Errorf("capturing torrent_file_summary watermark: %w", err)
 	}
 
-	wm.SummaryCount = sRow.SummaryCount
-	wm.SummaryWithBytesCount = sRow.SummaryWithBytesCount
-	wm.SummaryMaxUpdatedAt = normalizeOptionalTime(sRow.SummaryMaxUpdatedAt)
-	wm.SummaryBytesSum = sRow.SummaryBytesSum
-	wm.SummaryTotalSizeSum = sRow.SummaryTotalSizeSum
-	wm.SummaryXminMax = sRow.SummaryXminMax
-	wm.SummaryXminXOR = sRow.SummaryXminXOR
+	wm.SummaryMaxUpdatedAt = normalizeOptionalTime(sMaxUpdated)
 
-	var dRow struct {
-		DeletedTorrentsCount int64
-		DeletedTorrentsMaxAt *time.Time
-	}
+	var dMaxAt *time.Time
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			COUNT(*)::bigint AS deleted_torrents_count,
-			MAX(deleted_at) AS deleted_torrents_max_at
+			COUNT(*)::bigint,
+			MAX(deleted_at)
 		FROM deleted_torrents
-	`).Scan(&dRow).Error; err != nil {
+	`).Row().Scan(
+		&wm.DeletedTorrentsCount,
+		&dMaxAt,
+	); err != nil {
 		return CorpusWatermark{}, fmt.Errorf("capturing deleted_torrents watermark: %w", err)
 	}
 
-	wm.DeletedTorrentsCount = dRow.DeletedTorrentsCount
-	wm.DeletedTorrentsMaxAt = normalizeOptionalTime(dRow.DeletedTorrentsMaxAt)
+	wm.DeletedTorrentsMaxAt = normalizeOptionalTime(dMaxAt)
 
 	return wm, nil
 }
@@ -768,18 +758,22 @@ func CheckEligibility(ctx context.Context, db *gorm.DB) (EligibilityReport, erro
 
 	if err := db.WithContext(ctx).Raw(`
 		SELECT
-			COUNT(*)::bigint AS total_torrents,
+			COUNT(*)::bigint,
 			COUNT(*) FILTER (
 				WHERE t.files_data IS NULL
 				  AND t.files_status IN ('no_info', 'single', 'over_threshold')
 				  AND NOT EXISTS (SELECT 1 FROM torrent_files tf WHERE tf.info_hash = t.info_hash)
-			)::bigint AS valid_without_blob,
+			)::bigint,
 			COUNT(*) FILTER (
 				WHERE t.files_status = 'multi'
 				  AND (t.files_data IS NULL OR octet_length(t.files_data) = 0)
-			)::bigint AS missing_required_multi_blobs
+			)::bigint
 		FROM torrents t
-	`).Scan(&rep).Error; err != nil {
+	`).Row().Scan(
+		&rep.TotalTorrents,
+		&rep.ValidWithoutBlob,
+		&rep.MissingRequiredMultiBlobs,
+	); err != nil {
 		return EligibilityReport{}, fmt.Errorf("checking torrent eligibility: %w", err)
 	}
 
@@ -788,7 +782,7 @@ func CheckEligibility(ctx context.Context, db *gorm.DB) (EligibilityReport, erro
 		FROM torrent_files tf
 		LEFT JOIN torrents t ON t.info_hash = tf.info_hash
 		WHERE t.info_hash IS NULL OR t.files_data IS NULL OR octet_length(t.files_data) = 0
-	`).Scan(&rep.RowOnlyLegacyTorrents).Error; err != nil {
+	`).Row().Scan(&rep.RowOnlyLegacyTorrents); err != nil {
 		return EligibilityReport{}, fmt.Errorf("checking retained legacy torrent_files rows: %w", err)
 	}
 
@@ -802,7 +796,7 @@ func CheckEligibility(ctx context.Context, db *gorm.DB) (EligibilityReport, erro
 			OR s.compressed_bytes IS NULL
 			OR s.compressed_bytes != octet_length(t.files_data)
 		  )
-	`).Scan(&rep.MissingOrStaleSummaries).Error; err != nil {
+	`).Row().Scan(&rep.MissingOrStaleSummaries); err != nil {
 		return EligibilityReport{}, fmt.Errorf("checking blob summaries: %w", err)
 	}
 
