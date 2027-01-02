@@ -4,6 +4,7 @@
 
 mod benchmark;
 mod cli;
+pub mod internal_keys;
 mod inventory;
 pub mod pg_summary_compare;
 mod reconcile;

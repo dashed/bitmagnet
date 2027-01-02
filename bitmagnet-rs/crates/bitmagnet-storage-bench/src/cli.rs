@@ -16,6 +16,7 @@ use bitmagnet_db::{connect, DbConfig};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::benchmark::{inspect_target_database, run_benchmark, BenchmarkMode, BenchmarkOptions};
+use crate::internal_keys::{evaluate_key_representations, KeyCorpusProfile};
 use crate::inventory::{run_inventory, InventoryOptions};
 use crate::pg_summary_compare::run_pg_candidate_comparison;
 use crate::reconcile::compare_against_historical_baselines;
@@ -49,6 +50,8 @@ enum Command {
     SummaryBench(SummaryBenchArgs),
     /// Run live disposable PostgreSQL footprint & EXPLAIN comparison across file-summary candidates (#802).
     PgSummaryCompare(PgSummaryCompareArgs),
+    /// Run the #808 offline narrower internal keys cost & tradeoff evaluator.
+    InternalKeysEval(InternalKeysEvalArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -257,6 +260,23 @@ struct PgSummaryCompareArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliKeyProfile {
+    Pre801Legacy,
+    Post804Primary48m,
+    Post804Compact20m,
+}
+
+#[derive(Debug, Args)]
+struct InternalKeysEvalArgs {
+    /// Corpus profile to evaluate.
+    #[arg(long, value_enum, default_value_t = CliKeyProfile::Post804Primary48m)]
+    profile: CliKeyProfile,
+    /// Output JSON path (prints to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 /// Runs the parsed CLI command and returns a process [`ExitCode`].
 pub async fn run_cli(cli: Cli) -> ExitCode {
     match execute(cli).await {
@@ -423,6 +443,19 @@ async fn execute(cli: Cli) -> Result<()> {
             let report =
                 run_pg_candidate_comparison(&pool, args.seed, args.corpus_torrents, timeout)
                     .await?;
+            emit_json(&report, args.out.as_deref())
+        }
+        Command::InternalKeysEval(args) => {
+            let corpus = match args.profile {
+                CliKeyProfile::Pre801Legacy => KeyCorpusProfile::pre_801_legacy(),
+                CliKeyProfile::Post804Primary48m => {
+                    KeyCorpusProfile::post_801_802_804_primary_48m()
+                }
+                CliKeyProfile::Post804Compact20m => {
+                    KeyCorpusProfile::post_801_802_804_compact_20m()
+                }
+            };
+            let report = evaluate_key_representations(&corpus);
             emit_json(&report, args.out.as_deref())
         }
     }
