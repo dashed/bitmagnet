@@ -38,8 +38,15 @@ async fn sql_and_jsonb_extension_filters_agree_under_recorded_locale() {
     .fetch_one(&pool)
     .await
     .expect("query database locale");
-    eprintln!("recorded PostgreSQL locale: datctype={lc_ctype:?} datcollate={lc_collate:?}");
-    let is_c_locale = lc_ctype.eq_ignore_ascii_case("C") || lc_ctype.eq_ignore_ascii_case("POSIX");
+    let (pg_lower_kelvin, pg_lower_dotted_i): (String, String) =
+        sqlx::query_as("SELECT lower('\u{212a}'), lower('\u{0130}')")
+            .fetch_one(&pool)
+            .await
+            .expect("probe PostgreSQL Unicode lower()");
+    eprintln!(
+        "recorded PostgreSQL locale: datctype={lc_ctype:?} datcollate={lc_collate:?} \
+         lower(U+212A)={pg_lower_kelvin:?} lower(U+0130)={pg_lower_dotted_i:?}"
+    );
 
     let doc: serde_json::Value = serde_json::from_str(FIXTURES_JSON).expect("parse fixtures");
     let cases = doc["cases"].as_array().expect("cases array");
@@ -107,8 +114,9 @@ async fn sql_and_jsonb_extension_filters_agree_under_recorded_locale() {
                 .fetch_one(&pool)
                 .await
                 .expect("select generated extension");
-        let is_non_ascii_casefold = path.contains('\u{212a}') || path.contains('\u{0130}');
-        if !(is_c_locale && is_non_ascii_casefold) {
+        let pg_folds_single_file = (!path.contains('\u{212a}') || pg_lower_kelvin == "k")
+            && (!path.contains('\u{0130}') || pg_lower_dotted_i == "i");
+        if pg_folds_single_file {
             assert_eq!(
                 pg_generated.as_deref().unwrap_or(""),
                 expected,
@@ -124,7 +132,7 @@ async fn sql_and_jsonb_extension_filters_agree_under_recorded_locale() {
         };
 
         // Inclusion under expected extension (scoped to these two hashes).
-        if !expected.is_empty() && !(is_c_locale && is_non_ascii_casefold) {
+        if !expected.is_empty() {
             let options = SearchOptions::default()
                 .with_filter(Criteria::and([
                     Criteria::torrent_content_info_hash_in([single_hash, multi_hash]),
@@ -140,10 +148,15 @@ async fn sql_and_jsonb_extension_filters_agree_under_recorded_locale() {
             )
             .await
             .expect("search expected extension");
+            let expected_matches = if pg_folds_single_file { 2 } else { 1 };
             assert_eq!(
                 result.items.len(),
-                2,
-                "case {name:?}: expected both single-file and multi-file JSONB match under {expected:?}"
+                expected_matches,
+                "case {name:?} (locale {lc_ctype:?}): expected {expected_matches} match(es) under {expected:?}"
+            );
+            assert!(
+                result.items.iter().any(|item| item.info_hash == multi_hash),
+                "case {name:?}: multi-file JSONB row must always match {expected:?}"
             );
         }
 
