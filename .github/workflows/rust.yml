@@ -415,7 +415,7 @@ jobs:
             "postgres://postgres:postgres@localhost:5432/$restore_db?sslmode=disable" up
           BITMAGNET_RETIREMENT_REHEARSAL_DSN="postgres://postgres:postgres@localhost:5432/$rehearsal_db?sslmode=disable" \
           BITMAGNET_RETIREMENT_RESTORE_DSN="postgres://postgres:postgres@localhost:5432/$restore_db?sslmode=disable" \
-            cargo test -p bitmagnet-service --test torrent_files_retirement_pg -- --ignored --test-threads=1 --nocapture
+            cargo test -p bitmagnet-service --test torrent_files_retirement_pg -- --ignored --test-threads=1 --show-output
       - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
