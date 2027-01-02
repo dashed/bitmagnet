@@ -40,6 +40,12 @@ publish the images that their checks build. Nothing is deployed by a push.
 engineering rules, and [docs/dev/rust-rewrite](docs/dev/rust-rewrite) has the plan for the move from
 Go to Rust.
 
+For local PostgreSQL integration tests without a container, `nix develop` provides stock upstream
+PostgreSQL 16 (`postgresql_16`) with `btree_gin` and `pg_trgm` (see
+[CLAUDE.md](CLAUDE.md#local-postgresql-16-for-tests-no-container-required)). Avoid non-stock
+packages such as `@embedded-postgres/linux-x64`, which add `pg_attver` options to
+`pg_attribute.attoptions` and `pg_dump --schema-only`.
+
 ## Jujutsu (jj)
 
 jj can be used beside Git in the same checkout. It is optional.

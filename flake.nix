@@ -24,6 +24,7 @@
             jekyll
             nodejs_22
             nodePackages.prettier
+            postgresql_16
             prometheus.cli
             protobuf
             protoc-gen-go

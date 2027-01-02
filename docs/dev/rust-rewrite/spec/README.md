@@ -185,6 +185,33 @@ docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind;
 docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
 ```
 
+### Local PostgreSQL 16 without a container
+
+CI runs every PostgreSQL job on stock `postgres:16-alpine`. For local driver, migration, and schema
+runs without Docker or root, use a **stock PostgreSQL 16** that ships `btree_gin` and `pg_trgm`:
+
+- **Nix (`nix develop`)**: `flake.nix` provides stock upstream `postgresql_16` (with `btree_gin`
+  and `pg_trgm` built in). Start an unprivileged cluster with `initdb` and `pg_ctl`:
+
+  ```sh
+  PGDATA="$(mktemp -d)"
+  initdb -D "$PGDATA" -U postgres --auth=trust
+  pg_ctl -D "$PGDATA" -o "-k $PGDATA -h 127.0.0.1 -p 5433" -l "$PGDATA/postgres.log" start
+  createdb -h 127.0.0.1 -p 5433 -U postgres bitmagnet_test
+  export POSTGRES_DSN="postgres://postgres@127.0.0.1:5433/bitmagnet_test?sslmode=disable"
+  ```
+
+- **System packages (no container/root)**: Debian/Ubuntu PGDG `postgresql-16`
+  (`/usr/lib/postgresql/16/bin/{initdb,pg_ctl}`) or macOS Homebrew `postgresql@16` also ship stock
+  PostgreSQL 16 with `btree_gin` and `pg_trgm`.
+- **Do not use `@embedded-postgres/linux-x64` (`16.16.0-beta.19`)**: it calls itself
+  `PostgreSQL 16.16`, but injects per-database `pg_attver=...` entries into
+  `pg_attribute.attoptions` and `ALTER COLUMN ... SET (pg_attver=...)` into
+  `pg_dump --schema-only`. `internal/database/databasetest` and `bitmagnet-db` test checks reject
+  non-stock `attoptions` and missing `btree_gin`/`pg_trgm`.
+- **Record server provenance**: whenever measuring plans or comparing schemas locally, record the
+  server's `SHOW server_version` and `SELECT version()`.
+
 `NO VERDICT … Out of available memory` says nothing about a model, only that all of them together need
 more memory than Spock may use. Check that file alone, with `spock check FILE`. CI has enough for all
 of them.
