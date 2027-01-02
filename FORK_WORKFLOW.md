@@ -42,9 +42,11 @@ Go to Rust.
 
 For local PostgreSQL integration tests without a container, `nix develop` provides stock upstream
 PostgreSQL 16 (`postgresql_16`) with `btree_gin` and `pg_trgm` (see
-[CLAUDE.md](CLAUDE.md#local-postgresql-16-for-tests-no-container-required)). Avoid non-stock
-packages such as `@embedded-postgres/linux-x64`, which add `pg_attver` options to
-`pg_attribute.attoptions` and `pg_dump --schema-only`.
+[CLAUDE.md](CLAUDE.md#local-postgresql-16-for-tests-no-container-required)). Prefer official stock
+PostgreSQL 16 over third-party packages such as `@embedded-postgres/linux-x64`, record server
+provenance (`SHOW server_version` / `SELECT version()`) for local schema checks, and strip
+volatile per-database `pg_attver=<num>` options (emitted by PostgreSQL 16.16+, including CI's
+`postgres:16-alpine`) when comparing schema dumps.
 
 ## Jujutsu (jj)
 

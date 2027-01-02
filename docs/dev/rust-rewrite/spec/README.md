@@ -204,13 +204,17 @@ runs without Docker or root, use a **stock PostgreSQL 16** that ships `btree_gin
 - **System packages (no container/root)**: Debian/Ubuntu PGDG `postgresql-16`
   (`/usr/lib/postgresql/16/bin/{initdb,pg_ctl}`) or macOS Homebrew `postgresql@16` also ship stock
   PostgreSQL 16 with `btree_gin` and `pg_trgm`.
-- **Do not use `@embedded-postgres/linux-x64` (`16.16.0-beta.19`)**: it calls itself
-  `PostgreSQL 16.16`, but injects per-database `pg_attver=...` entries into
-  `pg_attribute.attoptions` and `ALTER COLUMN ... SET (pg_attver=...)` into
-  `pg_dump --schema-only`. `internal/database/databasetest` and `bitmagnet-db` test checks reject
-  non-stock `attoptions` and missing `btree_gin`/`pg_trgm`.
-- **Record server provenance**: whenever measuring plans or comparing schemas locally, record the
-  server's `SHOW server_version` and `SELECT version()`.
+- **Avoid third-party embedded binaries**: prefer official upstream PostgreSQL 16 (Nix
+  `postgresql_16`, PGDG/Homebrew, or `postgres:16-alpine`) over packages such as
+  `@embedded-postgres/linux-x64`. `internal/database/databasetest` and `bitmagnet-db` test checks
+  verify `btree_gin`/`pg_trgm`, reject unknown non-stock `attoptions`, and log server provenance.
+- **PostgreSQL 16.16 `pg_attver` & server provenance**: empirical CI runs on official
+  `postgres:16-alpine` (PostgreSQL `16.16`) show that PostgreSQL `16.16` itself emits volatile
+  per-database `pg_attver=<num>` entries in `pg_attribute.attoptions` and
+  `ALTER COLUMN ... SET (pg_attver=...)` in `pg_dump --schema-only`. Always record
+  `SHOW server_version` and `SELECT version()` when measuring plans or comparing schemas locally,
+  and strip volatile `pg_attver=<num>` (e.g. via `databasetest.NormalizeSchemaDump` or filtering
+  `pg_attver=%` in catalog queries) before comparing schemas across databases or minor versions.
 
 `NO VERDICT … Out of available memory` says nothing about a model, only that all of them together need
 more memory than Spock may use. Check that file alone, with `spock check FILE`. CI has enough for all

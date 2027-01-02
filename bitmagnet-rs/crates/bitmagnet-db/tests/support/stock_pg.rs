@@ -1,12 +1,12 @@
 //! Stock PostgreSQL server and schema-dump verification for local tests.
 //!
-//! Patched non-stock PostgreSQL binaries such as `@embedded-postgres/linux-x64`
-//! `16.16.0-beta.19` report `SHOW server_version` as `16.16` while injecting a
-//! per-database `pg_attver=<num>` entry into `pg_attribute.attoptions` (and
-//! `ALTER COLUMN ... SET (pg_attver=...)` into `pg_dump --schema-only`).
-//! Stock PostgreSQL only defines `n_distinct` and `n_distinct_inherited` in
-//! `pg_attribute.attoptions`, and CI's `postgres:16-alpine` always ships both
-//! `btree_gin` and `pg_trgm`.
+//! Official PostgreSQL 16.16 (including CI's `postgres:16-alpine`) emits a
+//! per-database numeric `pg_attver=<digits>` entry in `pg_attribute.attoptions`
+//! (and `ALTER COLUMN ... SET (pg_attver=...)` in `pg_dump --schema-only`).
+//! This module verifies required contrib extensions (`btree_gin`, `pg_trgm`),
+//! records full server provenance (including whether `pg_attver` is present),
+//! rejects unknown or malformed `attoptions`, and normalizes volatile
+//! `pg_attver=<digits>` entries when comparing `pg_dump --schema-only` outputs.
 
 #![allow(dead_code)]
 
@@ -15,8 +15,8 @@ use std::fmt;
 
 use sqlx::PgPool;
 
-/// The non-stock column attribute option injected by `@embedded-postgres/linux-x64`.
-pub(crate) const NON_STOCK_ATTVER_OPTION: &str = "pg_attver";
+/// Per-database column attribute version option emitted by PostgreSQL 16.16+.
+pub(crate) const ATTVER_OPTION: &str = "pg_attver";
 
 /// Contrib extensions required by BitMagnet migrations and integration tests.
 pub(crate) const REQUIRED_EXTENSIONS: &[&str] = &["btree_gin", "pg_trgm"];
@@ -66,6 +66,7 @@ pub(crate) struct ServerSnapshot {
 pub(crate) struct ServerProvenance {
     pub(crate) server_version: String,
     pub(crate) version_banner: String,
+    pub(crate) attver_column_count: usize,
 }
 
 impl fmt::Display for ServerProvenance {
@@ -78,11 +79,15 @@ impl fmt::Display for ServerProvenance {
                 f,
                 "PostgreSQL {} ({})",
                 self.server_version, self.version_banner
-            ),
-            (true, false) => f.write_str(&self.version_banner),
-            (false, true) => write!(f, "PostgreSQL {}", self.server_version),
-            (true, true) => f.write_str("PostgreSQL (unknown version)"),
+            )?,
+            (true, false) => f.write_str(&self.version_banner)?,
+            (false, true) => write!(f, "PostgreSQL {}", self.server_version)?,
+            (true, true) => f.write_str("PostgreSQL (unknown version)")?,
         }
+        if self.attver_column_count > 0 {
+            write!(f, " [pg_attver on {} columns]", self.attver_column_count)?;
+        }
+        Ok(())
     }
 }
 
@@ -103,27 +108,17 @@ impl fmt::Display for NonStockServerError {
             ));
         }
         if !self.non_stock_column_options.is_empty() {
-            let has_attver = self
-                .non_stock_column_options
-                .iter()
-                .any(|o| o.key() == NON_STOCK_ATTVER_OPTION);
             let samples: Vec<String> = self
                 .non_stock_column_options
                 .iter()
                 .take(4)
                 .map(|o| format!("{}.{} ({})", o.table, o.column, o.option))
                 .collect();
-            let mut detail = format!(
-                "found {} non-stock pg_attribute.attoptions entries (e.g. {})",
+            parts.push(format!(
+                "found {} unknown non-stock pg_attribute.attoptions entries (e.g. {})",
                 self.non_stock_column_options.len(),
                 samples.join(", ")
-            );
-            if has_attver {
-                detail.push_str(
-                    "; pg_attver indicates a patched non-stock PostgreSQL build (such as @embedded-postgres/linux-x64)",
-                );
-            }
-            parts.push(detail);
+            ));
         }
         write!(
             f,
@@ -152,10 +147,6 @@ pub(crate) struct NonStockSchemaDumpError {
 
 impl fmt::Display for NonStockSchemaDumpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let has_attver = self
-            .findings
-            .iter()
-            .any(|finding| finding.option == NON_STOCK_ATTVER_OPTION);
         let samples: Vec<String> = self
             .findings
             .iter()
@@ -164,33 +155,41 @@ impl fmt::Display for NonStockSchemaDumpError {
             .collect();
         write!(
             f,
-            "pg_dump --schema-only contains {} non-stock ALTER COLUMN SET option(s): {}",
+            "pg_dump --schema-only contains {} unknown non-stock ALTER COLUMN SET option(s): {}",
             self.findings.len(),
             samples.join(", ")
-        )?;
-        if has_attver {
-            f.write_str(
-                "; pg_attver indicates a patched non-stock PostgreSQL build (such as @embedded-postgres/linux-x64)",
-            )?;
-        }
-        Ok(())
+        )
     }
 }
 
 impl std::error::Error for NonStockSchemaDumpError {}
 
-pub(crate) fn is_stock_column_option(key: &str) -> bool {
-    matches!(key, "n_distinct" | "n_distinct_inherited")
+pub(crate) fn is_valid_attver_option(entry: &str) -> bool {
+    let Some((key, value)) = entry.split_once('=') else {
+        return false;
+    };
+    if !key.trim().eq_ignore_ascii_case(ATTVER_OPTION) {
+        return false;
+    }
+    let value = value.trim();
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn is_known_column_option_entry(entry: &str) -> bool {
+    if is_valid_attver_option(entry) {
+        return true;
+    }
+    let key = entry
+        .split_once('=')
+        .map_or(entry, |(k, _)| k)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(key.as_str(), "n_distinct" | "n_distinct_inherited")
 }
 
 pub(crate) fn check_server_snapshot(
     snapshot: &ServerSnapshot,
 ) -> Result<ServerProvenance, NonStockServerError> {
-    let provenance = ServerProvenance {
-        server_version: snapshot.server_version.trim().to_owned(),
-        version_banner: snapshot.version_banner.trim().to_owned(),
-    };
-
     let available: BTreeSet<String> = snapshot
         .available_extensions
         .iter()
@@ -203,14 +202,23 @@ pub(crate) fn check_server_snapshot(
         .map(|&req| req.to_owned())
         .collect();
 
-    let mut non_stock_column_options: Vec<ColumnOption> = snapshot
-        .column_options
-        .iter()
-        .filter(|opt| !is_stock_column_option(&opt.key()))
-        .cloned()
-        .collect();
+    let mut attver_cols = BTreeSet::new();
+    let mut non_stock_column_options = Vec::new();
+    for opt in &snapshot.column_options {
+        if is_valid_attver_option(&opt.option) {
+            attver_cols.insert((opt.table.as_str(), opt.column.as_str()));
+        } else if !is_known_column_option_entry(&opt.option) {
+            non_stock_column_options.push(opt.clone());
+        }
+    }
     non_stock_column_options.sort();
     non_stock_column_options.dedup();
+
+    let provenance = ServerProvenance {
+        server_version: snapshot.server_version.trim().to_owned(),
+        version_banner: snapshot.version_banner.trim().to_owned(),
+        attver_column_count: attver_cols.len(),
+    };
 
     if !missing_extensions.is_empty() || !non_stock_column_options.is_empty() {
         return Err(NonStockServerError {
@@ -223,26 +231,29 @@ pub(crate) fn check_server_snapshot(
     Ok(provenance)
 }
 
-/// Scans `pg_dump --schema-only` output for non-stock `ALTER COLUMN ... SET (...)`
-/// options such as `pg_attver=...`.
+/// Scans `pg_dump --schema-only` output for unknown or malformed `ALTER COLUMN ... SET (...)`
+/// options. Stock `n_distinct`, `n_distinct_inherited`, and PostgreSQL 16.16+'s numeric
+/// `pg_attver=<digits>` are accepted.
 pub(crate) fn check_schema_dump(dump: &str) -> Result<(), NonStockSchemaDumpError> {
     let mut findings = Vec::new();
     for (idx, raw_line) in dump.lines().enumerate() {
         let line = strip_sql_comment(raw_line);
-        for options in alter_column_set_groups(line) {
-            for item in options.split(',') {
-                let key = item
+        for (start, end) in alter_column_set_spans(line) {
+            for item in line[start..end].split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() || is_known_column_option_entry(trimmed) {
+                    continue;
+                }
+                let key = trimmed
                     .split_once('=')
-                    .map_or(item, |(k, _)| k)
+                    .map_or(trimmed, |(k, _)| k)
                     .trim()
                     .to_ascii_lowercase();
-                if !key.is_empty() && !is_stock_column_option(&key) {
-                    findings.push(SchemaDumpFinding {
-                        line: idx + 1,
-                        option: key,
-                        text: raw_line.trim().to_owned(),
-                    });
-                }
+                findings.push(SchemaDumpFinding {
+                    line: idx + 1,
+                    option: key,
+                    text: raw_line.trim().to_owned(),
+                });
             }
         }
     }
@@ -254,8 +265,43 @@ pub(crate) fn check_schema_dump(dump: &str) -> Result<(), NonStockSchemaDumpErro
     }
 }
 
-/// Queries a live PostgreSQL pool and ensures it provides stock column options
-/// and the required `btree_gin` + `pg_trgm` extensions.
+/// Strips volatile per-database `pg_attver=<digits>` entries emitted by
+/// PostgreSQL 16.16+ (including official `postgres:16-alpine`) so
+/// `pg_dump --schema-only` outputs can be compared across databases and
+/// PostgreSQL 16 minor releases.
+pub(crate) fn normalize_schema_dump(dump: &str) -> String {
+    let lines: Vec<&str> = dump.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let code = strip_sql_comment(raw_line);
+        if i + 1 < lines.len() && is_standalone_alter_table_header(code) {
+            let next_raw = lines[i + 1];
+            let next_code = strip_sql_comment(next_raw);
+            if let Some(rewritten) = rewrite_alter_column_set_line(next_raw, next_code) {
+                if let Some(kept_line) = rewritten {
+                    out.push(raw_line.to_owned());
+                    out.push(kept_line);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(rewritten) = rewrite_alter_column_set_line(raw_line, code) {
+            if let Some(kept_line) = rewritten {
+                out.push(kept_line);
+            }
+        } else {
+            out.push(raw_line.to_owned());
+        }
+        i += 1;
+    }
+    out.join("\n")
+}
+
+/// Queries a live PostgreSQL pool, ensures required extensions (`btree_gin`,
+/// `pg_trgm`) and known column options, and returns server provenance.
 pub(crate) async fn verify_stock_server(pool: &PgPool) -> Result<ServerProvenance, String> {
     let server_version: String = sqlx::query_scalar(SERVER_VERSION_SQL)
         .fetch_one(pool)
@@ -290,6 +336,64 @@ pub(crate) async fn verify_stock_server(pool: &PgPool) -> Result<ServerProvenanc
     check_server_snapshot(&snapshot).map_err(|err| err.to_string())
 }
 
+/// Returns `None` if the line is not an `ALTER COLUMN ... SET (...)` line,
+/// `Some(None)` if stripping `pg_attver=<digits>` emptied the option list so
+/// the statement should be omitted, or `Some(Some(line))` with remaining options.
+fn rewrite_alter_column_set_line(raw_line: &str, code: &str) -> Option<Option<String>> {
+    let spans = alter_column_set_spans(code);
+    let &(start, end) = spans.first()?;
+    let mut kept = Vec::new();
+    let mut removed_any = false;
+    for item in code[start..end].split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_valid_attver_option(trimmed) {
+            removed_any = true;
+        } else {
+            kept.push(trimmed);
+        }
+    }
+    if !removed_any {
+        return Some(Some(raw_line.to_owned()));
+    }
+    if kept.is_empty() {
+        return Some(None);
+    }
+    Some(Some(format!(
+        "{}{}{}",
+        &raw_line[..start],
+        kept.join(", "),
+        &raw_line[end..]
+    )))
+}
+
+fn is_standalone_alter_table_header(code: &str) -> bool {
+    let trimmed = code.trim();
+    if !starts_with_ascii_keyword(trimmed, "alter") {
+        return false;
+    }
+    let rest = trimmed["alter".len()..].trim_start();
+    if !starts_with_ascii_keyword(rest, "table") {
+        return false;
+    }
+    let mut rest = rest["table".len()..].trim_start();
+    if starts_with_ascii_keyword(rest, "only") {
+        rest = rest["only".len()..].trim_start();
+    }
+    if rest.is_empty() {
+        return false;
+    }
+    let rest = skip_sql_ident(rest);
+    let rest = if let Some(after_dot) = rest.strip_prefix('.') {
+        skip_sql_ident(after_dot)
+    } else {
+        rest
+    };
+    rest.trim().is_empty()
+}
+
 fn strip_sql_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_single = false;
@@ -309,39 +413,44 @@ fn strip_sql_comment(line: &str) -> &str {
     line
 }
 
-/// Extracts each parenthesized option list in `ALTER COLUMN <col> SET (<opts>)`.
-fn alter_column_set_groups(line: &str) -> Vec<&str> {
-    let mut groups = Vec::new();
-    let mut rest = line;
-    loop {
+/// Extracts byte `(start, end)` spans of each parenthesized option list inside
+/// `ALTER COLUMN <col> SET (<opts>)` within `line`.
+fn alter_column_set_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    while offset < line.len() {
+        let rest = &line[offset..];
         let lower = rest.to_ascii_lowercase();
         let Some(pos) = lower.find("alter") else {
             break;
         };
-        let after_alter = &rest[pos + "alter".len()..];
+        let after_alter_off = offset + pos + "alter".len();
+        let after_alter = &line[after_alter_off..];
         let after_ws = after_alter.trim_start();
         if after_ws.len() == after_alter.len() || !starts_with_ascii_keyword(after_ws, "column") {
-            rest = after_alter;
+            offset = after_alter_off;
             continue;
         }
         let after_column = after_ws["column".len()..].trim_start();
         let after_ident = skip_sql_ident(after_column).trim_start();
         if !starts_with_ascii_keyword(after_ident, "set") {
-            rest = after_column;
+            offset = line.len() - after_column.len();
             continue;
         }
         let after_set = after_ident["set".len()..].trim_start();
         let Some(inside) = after_set.strip_prefix('(') else {
-            rest = after_set;
+            offset = line.len() - after_set.len();
             continue;
         };
-        let Some(end) = inside.find(')') else {
+        let Some(end_rel) = inside.find(')') else {
             break;
         };
-        groups.push(&inside[..end]);
-        rest = &inside[end + 1..];
+        let start = line.len() - inside.len();
+        let end = start + end_rel;
+        spans.push((start, end));
+        offset = end + 1;
     }
-    groups
+    spans
 }
 
 fn starts_with_ascii_keyword(input: &str, keyword: &str) -> bool {
@@ -365,7 +474,7 @@ fn skip_sql_ident(input: &str) -> &str {
         return "";
     }
     let end = input
-        .find(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | '.'))
         .unwrap_or(input.len());
     &input[end..]
 }

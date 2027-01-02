@@ -31,8 +31,8 @@ CI runs every Go, Rust, and migration test on stock `postgres:16-alpine`. For lo
 
 - **OS packages without root/containers**: PGDG/distro `postgresql-16` on Debian/Ubuntu (`/usr/lib/postgresql/16/bin/{initdb,pg_ctl}` with contrib included) or Homebrew `postgresql@16` on macOS both provide stock PostgreSQL 16 with `btree_gin` and `pg_trgm`.
 - **Container option**: `docker compose -f docker-compose.test.yml up -d --wait` starts `postgres:16-alpine` on port `5433`.
-- **Avoid non-stock embedded binaries**: Do **not** use `@embedded-postgres/linux-x64` (`16.16.0-beta.19`) or other patched PostgreSQL builds. Even though it reports `PostgreSQL 16.16`, it injects per-database `pg_attver=...` column options into `pg_attribute.attoptions` and `pg_dump --schema-only`, breaking schema comparisons with stock PostgreSQL. `databasetest` rejects servers with non-stock `attoptions` or missing `btree_gin`/`pg_trgm`.
-- **Schema measurements & comparisons**: Whenever reporting local schema diffs or query plans, record the server identity (`SHOW server_version;` and `SELECT version();`).
+- **Avoid third-party embedded binaries**: Prefer official upstream PostgreSQL 16 (Nix `postgresql_16`, PGDG/Homebrew, or `postgres:16-alpine`) over third-party packages such as `@embedded-postgres/linux-x64`. `databasetest` verifies `btree_gin`/`pg_trgm` availability, rejects unknown non-stock `attoptions`, and logs server provenance.
+- **PostgreSQL 16.16 `pg_attver` & schema comparisons**: Empirical CI runs on official `postgres:16-alpine` (PostgreSQL `16.16`) show that upstream PostgreSQL `16.16` itself attaches volatile per-database `pg_attver=<num>` entries to `pg_attribute.attoptions` and `ALTER COLUMN ... SET (pg_attver=...)` to `pg_dump --schema-only`. Whenever reporting local schema diffs or query plans, record the server identity (`SHOW server_version;` and `SELECT version();`) and normalize/strip `pg_attver=<num>` (e.g. via `databasetest.NormalizeSchemaDump` or filtering `pg_attver=%` from `attoptions`) before comparing schemas across databases or minor versions.
 
 ## Development Workflow
 

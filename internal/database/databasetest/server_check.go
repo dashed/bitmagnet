@@ -1,5 +1,5 @@
 // Package databasetest gives a test a migrated PostgreSQL database of its own
-// and verifies that local test servers match stock PostgreSQL behavior.
+// and verifies that local test servers match stock PostgreSQL expectations.
 package databasetest
 
 import (
@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	// NonStockAttVerOption is the non-stock column attribute option added by
-	// patched PostgreSQL builds such as @embedded-postgres/linux-x64 16.16.0-beta.19.
-	NonStockAttVerOption = "pg_attver"
+	// AttVerOption is the per-database column attribute version option emitted
+	// by PostgreSQL 16.16+ (including CI's official postgres:16-alpine 16.16)
+	// in pg_attribute.attoptions and pg_dump --schema-only.
+	AttVerOption = "pg_attver"
 
 	serverVersionSQL       = "SHOW server_version"
 	versionBannerSQL       = "SELECT version()"
@@ -54,8 +55,14 @@ func (o ColumnOption) Key() string {
 	return strings.ToLower(strings.TrimSpace(key))
 }
 
+// Value returns the trimmed option value after '='.
+func (o ColumnOption) Value() string {
+	_, value, _ := strings.Cut(o.Option, "=")
+	return strings.TrimSpace(value)
+}
+
 // ServerSnapshot holds the catalog facts needed to verify that a PostgreSQL
-// test server provides required extensions and stock column attribute options.
+// test server provides required extensions and known column attribute options.
 type ServerSnapshot struct {
 	ServerVersion       string
 	VersionBanner       string
@@ -65,28 +72,34 @@ type ServerSnapshot struct {
 
 // ServerProvenance identifies the PostgreSQL server that ran a test or schema check.
 type ServerProvenance struct {
-	ServerVersion string
-	VersionBanner string
+	ServerVersion     string
+	VersionBanner     string
+	AttVerColumnCount int
 }
 
 // String formats server provenance for test logs and local schema reports.
 func (p ServerProvenance) String() string {
 	version := strings.TrimSpace(p.ServerVersion)
 	banner := strings.TrimSpace(p.VersionBanner)
+	var base string
 	switch {
 	case version != "" && banner != "":
-		return fmt.Sprintf("PostgreSQL %s (%s)", version, banner)
+		base = fmt.Sprintf("PostgreSQL %s (%s)", version, banner)
 	case banner != "":
-		return banner
+		base = banner
 	case version != "":
-		return "PostgreSQL " + version
+		base = "PostgreSQL " + version
 	default:
-		return "PostgreSQL (unknown version)"
+		base = "PostgreSQL (unknown version)"
 	}
+	if p.AttVerColumnCount > 0 {
+		return fmt.Sprintf("%s [pg_attver on %d columns]", base, p.AttVerColumnCount)
+	}
+	return base
 }
 
 // NonStockServerError reports that a test database server is missing required
-// extensions or exposes non-stock pg_attribute.attoptions such as pg_attver.
+// extensions or exposes unknown non-stock pg_attribute.attoptions entries.
 type NonStockServerError struct {
 	ServerVersion         string
 	VersionBanner         string
@@ -107,20 +120,16 @@ func (e *NonStockServerError) Error() string {
 	}
 	if len(e.NonStockColumnOptions) > 0 {
 		samples := make([]string, 0, min(len(e.NonStockColumnOptions), 4))
-		hasAttVer := false
 		for _, opt := range e.NonStockColumnOptions {
-			if opt.Key() == NonStockAttVerOption {
-				hasAttVer = true
-			}
 			if len(samples) < 4 {
 				samples = append(samples, fmt.Sprintf("%s.%s (%s)", opt.Table, opt.Column, opt.Option))
 			}
 		}
-		detail := fmt.Sprintf("found %d non-stock pg_attribute.attoptions entries (e.g. %s)", len(e.NonStockColumnOptions), strings.Join(samples, ", "))
-		if hasAttVer {
-			detail += "; pg_attver indicates a patched non-stock PostgreSQL build (such as @embedded-postgres/linux-x64)"
-		}
-		parts = append(parts, detail)
+		parts = append(parts, fmt.Sprintf(
+			"found %d unknown non-stock pg_attribute.attoptions entries (e.g. %s)",
+			len(e.NonStockColumnOptions),
+			strings.Join(samples, ", "),
+		))
 	}
 
 	return fmt.Sprintf(
@@ -131,15 +140,15 @@ func (e *NonStockServerError) Error() string {
 	)
 }
 
-// SchemaDumpFinding identifies a non-stock ALTER COLUMN ... SET (...) option
-// found in pg_dump --schema-only output.
+// SchemaDumpFinding identifies an unknown non-stock ALTER COLUMN ... SET (...)
+// option found in pg_dump --schema-only output.
 type SchemaDumpFinding struct {
 	Line   int
 	Option string
 	Text   string
 }
 
-// NonStockSchemaDumpError reports non-stock column options in pg_dump output.
+// NonStockSchemaDumpError reports unknown non-stock column options in pg_dump output.
 type NonStockSchemaDumpError struct {
 	Findings []SchemaDumpFinding
 }
@@ -147,24 +156,21 @@ type NonStockSchemaDumpError struct {
 // Error summarizes the non-stock column options detected in a schema dump.
 func (e *NonStockSchemaDumpError) Error() string {
 	samples := make([]string, 0, min(len(e.Findings), 4))
-	hasAttVer := false
 	for _, f := range e.Findings {
-		if f.Option == NonStockAttVerOption {
-			hasAttVer = true
-		}
 		if len(samples) < 4 {
 			samples = append(samples, fmt.Sprintf("line %d (%s)", f.Line, f.Option))
 		}
 	}
-	detail := fmt.Sprintf("pg_dump --schema-only contains %d non-stock ALTER COLUMN SET option(s): %s", len(e.Findings), strings.Join(samples, ", "))
-	if hasAttVer {
-		detail += "; pg_attver indicates a patched non-stock PostgreSQL build (such as @embedded-postgres/linux-x64)"
-	}
-	return detail
+	return fmt.Sprintf(
+		"pg_dump --schema-only contains %d unknown non-stock ALTER COLUMN SET option(s): %s",
+		len(e.Findings),
+		strings.Join(samples, ", "),
+	)
 }
 
-// CheckServer queries a live PostgreSQL database and fails if it lacks required
-// extensions or exposes non-stock pg_attribute.attoptions (such as pg_attver).
+// CheckServer queries a live PostgreSQL database, records server provenance
+// (including whether PostgreSQL 16.16+'s pg_attver is present), and fails if
+// required extensions are missing or unknown non-stock attoptions appear.
 func CheckServer(ctx context.Context, db *sql.DB) (ServerProvenance, error) {
 	var snapshot ServerSnapshot
 
@@ -213,8 +219,10 @@ func CheckServer(ctx context.Context, db *sql.DB) (ServerProvenance, error) {
 }
 
 // CheckServerSnapshot validates an observed PostgreSQL server snapshot.
-// Stock PostgreSQL only defines n_distinct and n_distinct_inherited in
-// pg_attribute.attoptions; any other option (such as pg_attver) is refused.
+// Stock PostgreSQL supports n_distinct and n_distinct_inherited in
+// pg_attribute.attoptions, and PostgreSQL 16.16+ (including official
+// postgres:16-alpine) also attaches numeric pg_attver=<digits> entries.
+// Any other option or malformed pg_attver value is refused.
 func CheckServerSnapshot(snapshot ServerSnapshot) (ServerProvenance, error) {
 	provenance := ServerProvenance{
 		ServerVersion: strings.TrimSpace(snapshot.ServerVersion),
@@ -234,11 +242,17 @@ func CheckServerSnapshot(snapshot ServerSnapshot) (ServerProvenance, error) {
 	}
 
 	var nonStock []ColumnOption
+	attVerCols := make(map[string]struct{})
 	for _, opt := range snapshot.ColumnOptions {
-		if !isStockColumnOption(opt.Key()) {
+		if isValidAttVerOption(opt.Option) {
+			attVerCols[opt.Table+"\x00"+opt.Column] = struct{}{}
+			continue
+		}
+		if !isKnownColumnOptionEntry(opt.Option) {
 			nonStock = append(nonStock, opt)
 		}
 	}
+	provenance.AttVerColumnCount = len(attVerCols)
 
 	sort.Slice(nonStock, func(i, j int) bool {
 		if nonStock[i].Table != nonStock[j].Table {
@@ -266,8 +280,14 @@ func CheckServerSnapshot(snapshot ServerSnapshot) (ServerProvenance, error) {
 // alterColumnSetPattern matches ALTER COLUMN <col> SET (<options>) in pg_dump --schema-only output.
 var alterColumnSetPattern = regexp.MustCompile(`(?i)\bALTER\s+COLUMN\s+(?:"[^"]+"|\S+)\s+SET\s*\(([^)]*)\)`)
 
-// CheckSchemaDump scans pg_dump --schema-only text for non-stock column options
-// in ALTER COLUMN ... SET (...) statements (such as pg_attver=... from @embedded-postgres).
+// alterTableHeaderPattern matches a standalone "ALTER TABLE [ONLY] <table>" header line
+// emitted by pg_dump before a multiline "    ALTER COLUMN ... SET (pg_attver=...);" line.
+var alterTableHeaderPattern = regexp.MustCompile(`(?i)^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?(?:"[^"]+"|\S+)(?:\.(?:"[^"]+"|\S+))?\s*$`)
+
+// CheckSchemaDump scans pg_dump --schema-only text for unknown non-stock column
+// options in ALTER COLUMN ... SET (...) statements. Stock n_distinct,
+// n_distinct_inherited, and PostgreSQL 16.16+'s numeric pg_attver=<digits> are
+// accepted; malformed pg_attver values or unknown options are refused.
 func CheckSchemaDump(dump string) ([]SchemaDumpFinding, error) {
 	var findings []SchemaDumpFinding
 
@@ -280,11 +300,12 @@ func CheckSchemaDump(dump string) ([]SchemaDumpFinding, error) {
 				continue
 			}
 			for _, item := range strings.Split(match[1], ",") {
-				key, _, _ := strings.Cut(item, "=")
-				key = strings.ToLower(strings.TrimSpace(key))
-				if key == "" || isStockColumnOption(key) {
+				trimmed := strings.TrimSpace(item)
+				if trimmed == "" || isKnownColumnOptionEntry(trimmed) {
 					continue
 				}
+				key, _, _ := strings.Cut(trimmed, "=")
+				key = strings.ToLower(strings.TrimSpace(key))
 				findings = append(findings, SchemaDumpFinding{
 					Line:   idx + 1,
 					Option: key,
@@ -300,10 +321,89 @@ func CheckSchemaDump(dump string) ([]SchemaDumpFinding, error) {
 	return nil, nil
 }
 
-// isStockColumnOption reports whether key is one of stock PostgreSQL's
-// documented per-attribute storage options (pg_attribute.attoptions).
-func isStockColumnOption(key string) bool {
-	switch key {
+// NormalizeSchemaDump strips volatile per-database pg_attver=<digits> attribute
+// version options emitted by PostgreSQL 16.16+ (including official
+// postgres:16-alpine) so pg_dump --schema-only outputs can be compared across
+// databases and PostgreSQL 16 minor releases. Real column options such as
+// n_distinct are preserved.
+func NormalizeSchemaDump(dump string) string {
+	lines := strings.Split(dump, "\n")
+	out := make([]string, 0, len(lines))
+
+	for i := 0; i < len(lines); i++ {
+		rawLine := lines[i]
+		code := stripSQLComment(rawLine)
+
+		// Handle pg_dump's two-line form:
+		//   ALTER TABLE ONLY public.torrents
+		//       ALTER COLUMN info_hash SET (pg_attver=304646400);
+		if i+1 < len(lines) && alterTableHeaderPattern.MatchString(code) {
+			nextCode := stripSQLComment(lines[i+1])
+			rewritten, dropped, matched := rewriteAlterColumnSetLine(lines[i+1], nextCode)
+			if matched {
+				if !dropped {
+					out = append(out, rawLine, rewritten)
+				}
+				i++
+				continue
+			}
+		}
+
+		rewritten, dropped, matched := rewriteAlterColumnSetLine(rawLine, code)
+		if matched {
+			if !dropped {
+				out = append(out, rewritten)
+			}
+			continue
+		}
+
+		out = append(out, rawLine)
+	}
+
+	return strings.Join(out, "\n")
+}
+
+// rewriteAlterColumnSetLine strips valid pg_attver=<digits> options from an
+// ALTER COLUMN ... SET (...) line. It returns (rewrittenLine, dropEntireLine, matched).
+func rewriteAlterColumnSetLine(rawLine, code string) (string, bool, bool) {
+	loc := alterColumnSetPattern.FindStringSubmatchIndex(code)
+	if len(loc) < 4 {
+		return rawLine, false, false
+	}
+
+	optStart, optEnd := loc[2], loc[3]
+	items := strings.Split(code[optStart:optEnd], ",")
+	kept := make([]string, 0, len(items))
+	removedAny := false
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if isValidAttVerOption(trimmed) {
+			removedAny = true
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	if !removedAny {
+		return rawLine, false, true
+	}
+	if len(kept) == 0 {
+		return "", true, true
+	}
+	return rawLine[:optStart] + strings.Join(kept, ", ") + rawLine[optEnd:], false, true
+}
+
+// isKnownColumnOptionEntry reports whether a key=value entry is a stock
+// PostgreSQL pg_attribute.attoptions entry (n_distinct, n_distinct_inherited,
+// or PostgreSQL 16.16+'s numeric pg_attver=<digits>).
+func isKnownColumnOptionEntry(entry string) bool {
+	if isValidAttVerOption(entry) {
+		return true
+	}
+	key, _, _ := strings.Cut(entry, "=")
+	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "n_distinct", "n_distinct_inherited":
 		return true
 	default:
@@ -311,10 +411,27 @@ func isStockColumnOption(key string) bool {
 	}
 }
 
+func isValidAttVerOption(entry string) bool {
+	key, value, hasEq := strings.Cut(entry, "=")
+	if !hasEq || strings.ToLower(strings.TrimSpace(key)) != AttVerOption {
+		return false
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	for i := range len(value) {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func stripSQLComment(line string) string {
 	inSingle := false
 	inDouble := false
-	for i := 0; i < len(line); i++ {
+	for i := range len(line) {
 		switch line[i] {
 		case '\'':
 			if !inDouble {

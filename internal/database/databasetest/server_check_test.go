@@ -16,18 +16,36 @@ func TestCheckServerSnapshotAcceptsStockPostgres(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name     string
-		snapshot ServerSnapshot
-		want     string
+		name           string
+		snapshot       ServerSnapshot
+		wantProvenance string
+		wantAttVerCols int
 	}{
 		{
-			name: "ci_postgres_16_alpine",
+			name: "ci_postgres_16_alpine_pre_16_16",
 			snapshot: ServerSnapshot{
 				ServerVersion:       "16.6",
 				VersionBanner:       "PostgreSQL 16.6 on x86_64-pc-linux-musl, compiled by gcc (Alpine 14.2.0) 14.2.0, 64-bit",
 				AvailableExtensions: []string{"btree_gin", "pg_trgm"},
 			},
-			want: "PostgreSQL 16.6 (PostgreSQL 16.6 on x86_64-pc-linux-musl, compiled by gcc (Alpine 14.2.0) 14.2.0, 64-bit)",
+			wantProvenance: "PostgreSQL 16.6 (PostgreSQL 16.6 on x86_64-pc-linux-musl, compiled by gcc (Alpine 14.2.0) 14.2.0, 64-bit)",
+			wantAttVerCols: 0,
+		},
+		{
+			name: "ci_postgres_16_alpine_16_16_with_pg_attver",
+			snapshot: ServerSnapshot{
+				ServerVersion:       "16.16",
+				VersionBanner:       "PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+				AvailableExtensions: []string{"btree_gin", "pg_trgm"},
+				ColumnOptions: []ColumnOption{
+					{Table: "bloom_filters", Column: "created_at", Option: "pg_attver=27089384"},
+					{Table: "bloom_filters", Column: "key", Option: "pg_attver=27089384"},
+					{Table: "bloom_filters", Column: "oid", Option: "pg_attver=27624792"},
+					{Table: "torrents", Column: "name", Option: "n_distinct=-0.5"},
+				},
+			},
+			wantProvenance: "PostgreSQL 16.16 (PostgreSQL 16.16 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit) [pg_attver on 3 columns]",
+			wantAttVerCols: 3,
 		},
 		{
 			name: "nix_postgresql_16_with_stock_attoptions",
@@ -40,7 +58,8 @@ func TestCheckServerSnapshotAcceptsStockPostgres(t *testing.T) {
 					{Table: "torrent_contents", Column: "title", Option: "n_distinct_inherited=100"},
 				},
 			},
-			want: "PostgreSQL 16.4 (PostgreSQL 16.4 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 13.3.0, 64-bit)",
+			wantProvenance: "PostgreSQL 16.4 (PostgreSQL 16.4 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 13.3.0, 64-bit)",
+			wantAttVerCols: 0,
 		},
 	}
 
@@ -50,57 +69,38 @@ func TestCheckServerSnapshotAcceptsStockPostgres(t *testing.T) {
 
 			provenance, err := CheckServerSnapshot(tc.snapshot)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, provenance.String())
+			require.Equal(t, tc.wantAttVerCols, provenance.AttVerColumnCount)
+			require.Equal(t, tc.wantProvenance, provenance.String())
 		})
 	}
 }
 
-func TestCheckServerSnapshotRejectsNonStockEmbeddedPostgres(t *testing.T) {
+func TestCheckServerSnapshotRejectsUnknownOrMalformedColumnOptions(t *testing.T) {
 	t.Parallel()
 
 	provenance, err := CheckServerSnapshot(ServerSnapshot{
 		ServerVersion:       "16.16",
-		VersionBanner:       "PostgreSQL 16.16 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit",
+		VersionBanner:       "PostgreSQL 16.16 (custom fork)",
 		AvailableExtensions: []string{"btree_gin", "pg_trgm"},
 		ColumnOptions: []ColumnOption{
-			{Table: "torrents", Column: "name", Option: "pg_attver=304646400"},
 			{Table: "torrents", Column: "info_hash", Option: "pg_attver=304646400"},
-			{Table: "torrents", Column: "info_hash", Option: "pg_attver=304646400"},
-			{Table: "queue_jobs", Column: "payload", Option: "pg_attver=304646400"},
+			{Table: "torrents", Column: "name", Option: "pg_attver=not-a-number"},
+			{Table: "torrents", Column: "size", Option: "custom_fork_option=42"},
+			{Table: "torrents", Column: "size", Option: "custom_fork_option=42"},
 		},
 	})
 	require.Equal(t, "16.16", provenance.ServerVersion)
+	require.Equal(t, 1, provenance.AttVerColumnCount)
 
 	var nonStock *NonStockServerError
 	require.ErrorAs(t, err, &nonStock)
 	require.Empty(t, nonStock.MissingExtensions)
 	require.Equal(t, []ColumnOption{
-		{Table: "queue_jobs", Column: "payload", Option: "pg_attver=304646400"},
-		{Table: "torrents", Column: "info_hash", Option: "pg_attver=304646400"},
-		{Table: "torrents", Column: "name", Option: "pg_attver=304646400"},
+		{Table: "torrents", Column: "name", Option: "pg_attver=not-a-number"},
+		{Table: "torrents", Column: "size", Option: "custom_fork_option=42"},
 	}, nonStock.NonStockColumnOptions)
-	require.ErrorContains(t, err, NonStockAttVerOption)
-	require.ErrorContains(t, err, "@embedded-postgres/linux-x64")
+	require.ErrorContains(t, err, "custom_fork_option=42")
 	require.ErrorContains(t, err, "postgresql_16")
-}
-
-func TestCheckServerSnapshotRejectsUnknownColumnOption(t *testing.T) {
-	t.Parallel()
-
-	_, err := CheckServerSnapshot(ServerSnapshot{
-		ServerVersion:       "16.6",
-		VersionBanner:       "PostgreSQL 16.6 (custom fork)",
-		AvailableExtensions: []string{"btree_gin", "pg_trgm"},
-		ColumnOptions: []ColumnOption{
-			{Table: "torrents", Column: "size", Option: "custom_fork_option=42"},
-		},
-	})
-
-	var nonStock *NonStockServerError
-	require.ErrorAs(t, err, &nonStock)
-	require.Len(t, nonStock.NonStockColumnOptions, 1)
-	require.Equal(t, "custom_fork_option", nonStock.NonStockColumnOptions[0].Key())
-	require.NotContains(t, err.Error(), "@embedded-postgres")
 }
 
 func TestCheckServerSnapshotRejectsMissingExtensions(t *testing.T) {
@@ -128,9 +128,9 @@ func TestCheckServerSnapshotRejectsMissingExtensions(t *testing.T) {
 			missing:   []string{"btree_gin", "pg_trgm"},
 		},
 		{
-			name:      "missing_extension_and_non_stock_option",
+			name:      "missing_extension_and_unknown_option",
 			available: []string{"pg_trgm"},
-			options:   []ColumnOption{{Table: "torrents", Column: "info_hash", Option: "pg_attver=12345"}},
+			options:   []ColumnOption{{Table: "torrents", Column: "info_hash", Option: "custom_opt=1"}},
 			missing:   []string{"btree_gin"},
 		},
 	}
@@ -154,101 +154,138 @@ func TestCheckServerSnapshotRejectsMissingExtensions(t *testing.T) {
 	}
 }
 
-func TestCheckSchemaDumpAcceptsStockDump(t *testing.T) {
+func TestCheckSchemaDumpAcceptsStockAndPG1616Dumps(t *testing.T) {
 	t.Parallel()
 
 	stockDump := `
 -- PostgreSQL database dump
--- Dumped from database version 16.6
--- Note: pg_attver is never emitted by stock PostgreSQL: ALTER COLUMN x SET (pg_attver=1);
+-- Dumped from database version 16.16
+-- Comment mentioning ALTER COLUMN x SET (unknown_opt=1);
 CREATE TABLE public.torrents (
     info_hash bytea NOT NULL,
     name text NOT NULL
 );
+ALTER TABLE ONLY public.torrents ALTER COLUMN info_hash SET (pg_attver=27089384);
 ALTER TABLE ONLY public.torrents ALTER COLUMN name SET DEFAULT '';
 ALTER TABLE ONLY public.torrents ALTER COLUMN name SET NOT NULL;
 ALTER TABLE ONLY public.torrents ALTER COLUMN name SET STORAGE EXTENDED;
-ALTER TABLE ONLY public.torrents ALTER COLUMN name SET (n_distinct=-0.5, n_distinct_inherited=100);
+ALTER TABLE ONLY public.torrents ALTER COLUMN name SET (n_distinct=-0.5, n_distinct_inherited=100, pg_attver=27089384);
 `
 	findings, err := CheckSchemaDump(stockDump)
 	require.NoError(t, err)
 	require.Empty(t, findings)
 }
 
-func TestCheckSchemaDumpRejectsNonStockOptions(t *testing.T) {
+func TestCheckSchemaDumpRejectsUnknownAndMalformedOptions(t *testing.T) {
 	t.Parallel()
 
-	embeddedDump := strings.Join([]string{
+	badDump := strings.Join([]string{
 		"-- PostgreSQL database dump",
 		"CREATE TABLE public.torrents (info_hash bytea NOT NULL, name text NOT NULL);",
 		"ALTER TABLE ONLY public.torrents ALTER COLUMN info_hash SET (pg_attver=304646400);",
 		"ALTER TABLE ONLY public.torrents",
-		`    ALTER COLUMN "name" SET (n_distinct=-0.1, pg_attver=304646400);`,
-		"alter table public.queue_jobs alter column payload set (PG_ATTVER=999, custom_opt=1);",
+		`    ALTER COLUMN "name" SET (n_distinct=-0.1, custom_opt=1);`,
+		"alter table public.queue_jobs alter column payload set (PG_ATTVER=abc, other_opt=2);",
 	}, "\n")
 
-	findings, err := CheckSchemaDump(embeddedDump)
+	findings, err := CheckSchemaDump(badDump)
 
 	var dumpErr *NonStockSchemaDumpError
 	require.ErrorAs(t, err, &dumpErr)
-	require.Len(t, findings, 4)
 	require.Equal(t, []SchemaDumpFinding{
 		{
-			Line:   3,
-			Option: "pg_attver",
-			Text:   "ALTER TABLE ONLY public.torrents ALTER COLUMN info_hash SET (pg_attver=304646400);",
-		},
-		{
 			Line:   5,
-			Option: "pg_attver",
-			Text:   `ALTER COLUMN "name" SET (n_distinct=-0.1, pg_attver=304646400);`,
-		},
-		{
-			Line:   6,
-			Option: "pg_attver",
-			Text:   "alter table public.queue_jobs alter column payload set (PG_ATTVER=999, custom_opt=1);",
-		},
-		{
-			Line:   6,
 			Option: "custom_opt",
-			Text:   "alter table public.queue_jobs alter column payload set (PG_ATTVER=999, custom_opt=1);",
+			Text:   `ALTER COLUMN "name" SET (n_distinct=-0.1, custom_opt=1);`,
+		},
+		{
+			Line:   6,
+			Option: "pg_attver",
+			Text:   "alter table public.queue_jobs alter column payload set (PG_ATTVER=abc, other_opt=2);",
+		},
+		{
+			Line:   6,
+			Option: "other_opt",
+			Text:   "alter table public.queue_jobs alter column payload set (PG_ATTVER=abc, other_opt=2);",
 		},
 	}, findings)
-	require.ErrorContains(t, err, NonStockAttVerOption)
-	require.ErrorContains(t, err, "@embedded-postgres/linux-x64")
+	require.ErrorContains(t, err, "custom_opt")
+}
+
+func TestNormalizeSchemaDumpStripsVolatilePGAttVerAcrossDatabases(t *testing.T) {
+	t.Parallel()
+
+	pre1616Dump := strings.Join([]string{
+		"-- PostgreSQL database dump",
+		"CREATE TABLE public.torrents (info_hash bytea NOT NULL, name text NOT NULL);",
+		"ALTER TABLE ONLY public.torrents",
+		`    ALTER COLUMN "name" SET (n_distinct=-0.5);`,
+		"ALTER TABLE ONLY public.torrents ALTER COLUMN name SET DEFAULT '';",
+	}, "\n")
+
+	pg1616DB1 := strings.Join([]string{
+		"-- PostgreSQL database dump",
+		"CREATE TABLE public.torrents (info_hash bytea NOT NULL, name text NOT NULL);",
+		"ALTER TABLE ONLY public.torrents ALTER COLUMN info_hash SET (pg_attver=27089384);",
+		"ALTER TABLE ONLY public.torrents",
+		"    ALTER COLUMN created_at SET (pg_attver=27089384);",
+		"ALTER TABLE ONLY public.torrents",
+		`    ALTER COLUMN "name" SET (n_distinct=-0.5, pg_attver=27089384);`,
+		"ALTER TABLE ONLY public.torrents ALTER COLUMN name SET DEFAULT '';",
+	}, "\n")
+
+	pg1616DB2 := strings.Join([]string{
+		"-- PostgreSQL database dump",
+		"CREATE TABLE public.torrents (info_hash bytea NOT NULL, name text NOT NULL);",
+		"ALTER TABLE ONLY public.torrents ALTER COLUMN info_hash SET (pg_attver=38622320);",
+		"ALTER TABLE ONLY public.torrents",
+		"    ALTER COLUMN created_at SET (pg_attver=38622320);",
+		"ALTER TABLE ONLY public.torrents",
+		`    ALTER COLUMN "name" SET (pg_attver=38622320, n_distinct=-0.5);`,
+		"ALTER TABLE ONLY public.torrents ALTER COLUMN name SET DEFAULT '';",
+	}, "\n")
+
+	require.Equal(t, pre1616Dump, NormalizeSchemaDump(pg1616DB1))
+	require.Equal(t, pre1616Dump, NormalizeSchemaDump(pg1616DB2))
+	require.Equal(t, NormalizeSchemaDump(pg1616DB1), NormalizeSchemaDump(pg1616DB2))
 }
 
 func TestCheckServerQueriesDatabase(t *testing.T) {
 	t.Parallel()
 
-	t.Run("accepts_stock_server_over_sql_db", func(t *testing.T) {
+	t.Run("accepts_ci_postgres_16_alpine_16_16_with_pg_attver", func(t *testing.T) {
 		t.Parallel()
 
 		db := sql.OpenDB(stubServerConnector{
 			snapshot: ServerSnapshot{
-				ServerVersion:       "16.6",
-				VersionBanner:       "PostgreSQL 16.6 on x86_64-pc-linux-musl",
+				ServerVersion:       "16.16",
+				VersionBanner:       "PostgreSQL 16.16 on x86_64-pc-linux-musl",
 				AvailableExtensions: []string{"btree_gin", "pg_trgm"},
+				ColumnOptions: []ColumnOption{
+					{Table: "bloom_filters", Column: "created_at", Option: "pg_attver=27089384"},
+					{Table: "bloom_filters", Column: "key", Option: "pg_attver=27089384"},
+				},
 			},
 		})
 		t.Cleanup(func() { _ = db.Close() })
 
 		provenance, err := CheckServer(context.Background(), db)
 		require.NoError(t, err)
-		require.Equal(t, "16.6", provenance.ServerVersion)
-		require.Equal(t, "PostgreSQL 16.6 (PostgreSQL 16.6 on x86_64-pc-linux-musl)", provenance.String())
+		require.Equal(t, "16.16", provenance.ServerVersion)
+		require.Equal(t, 2, provenance.AttVerColumnCount)
+		require.Equal(t, "PostgreSQL 16.16 (PostgreSQL 16.16 on x86_64-pc-linux-musl) [pg_attver on 2 columns]", provenance.String())
 	})
 
-	t.Run("rejects_embedded_postgres_over_sql_db", func(t *testing.T) {
+	t.Run("rejects_unknown_attoption_over_sql_db", func(t *testing.T) {
 		t.Parallel()
 
 		db := sql.OpenDB(stubServerConnector{
 			snapshot: ServerSnapshot{
 				ServerVersion:       "16.16",
-				VersionBanner:       "PostgreSQL 16.16 on x86_64-pc-linux-gnu",
+				VersionBanner:       "PostgreSQL 16.16 (patched)",
 				AvailableExtensions: []string{"btree_gin", "pg_trgm"},
 				ColumnOptions: []ColumnOption{
-					{Table: "torrents", Column: "info_hash", Option: "pg_attver=304646400"},
+					{Table: "torrents", Column: "info_hash", Option: "custom_fork_opt=1"},
 				},
 			},
 		})
@@ -259,7 +296,7 @@ func TestCheckServerQueriesDatabase(t *testing.T) {
 		var nonStock *NonStockServerError
 		require.ErrorAs(t, err, &nonStock)
 		require.Len(t, nonStock.NonStockColumnOptions, 1)
-		require.Equal(t, "pg_attver=304646400", nonStock.NonStockColumnOptions[0].Option)
+		require.Equal(t, "custom_fork_opt=1", nonStock.NonStockColumnOptions[0].Option)
 	})
 
 	t.Run("rejects_missing_extensions_over_sql_db", func(t *testing.T) {
@@ -289,10 +326,10 @@ type stubServerConnector struct {
 }
 
 func (c stubServerConnector) Connect(context.Context) (driver.Conn, error) {
-	return stubServerConn{snapshot: c.snapshot}, nil
+	return stubServerConn(c), nil
 }
 
-func (c stubServerConnector) Driver() driver.Driver {
+func (stubServerConnector) Driver() driver.Driver {
 	return stubServerDriver{}
 }
 
@@ -346,7 +383,7 @@ type stubRows struct {
 }
 
 func (r *stubRows) Columns() []string { return r.cols }
-func (r *stubRows) Close() error      { return nil }
+func (*stubRows) Close() error        { return nil }
 
 func (r *stubRows) Next(dest []driver.Value) error {
 	if r.idx >= len(r.rows) {
