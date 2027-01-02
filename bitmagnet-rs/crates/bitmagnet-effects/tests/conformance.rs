@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitmagnet_campaign::everystate::{module, Model};
 use bitmagnet_effects::{
@@ -35,15 +36,31 @@ fn spec_granted() -> CapMask {
     CapMask::from_bits(CAP_DB_READ).union(CapMask::from_bits(CAP_CLEANUP))
 }
 
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp trace dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn assert_spock_trace(jsonl: &str, expect_ok: bool) {
     let root = repo_root();
     let spec = root.join("docs/dev/rust-rewrite/spec/effects_runtime.spock");
-    let dir = std::env::temp_dir().join(format!(
-        "bitmagnet-effects-spock-trace-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp trace dir");
-    let trace_path = dir.join(if expect_ok { "ok.jsonl" } else { "bad.jsonl" });
+    let temp = TempDirGuard::new("bitmagnet-effects-spock-trace");
+    let trace_path = temp
+        .0
+        .join(if expect_ok { "ok.jsonl" } else { "bad.jsonl" });
     std::fs::write(&trace_path, jsonl).expect("write trace jsonl");
 
     let output = Command::new("spock")
@@ -52,8 +69,6 @@ fn assert_spock_trace(jsonl: &str, expect_ok: bool) {
         .arg(&trace_path)
         .output()
         .expect("run spock trace");
-
-    let _ = std::fs::remove_file(&trace_path);
 
     if expect_ok {
         assert!(
