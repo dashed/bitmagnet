@@ -1376,7 +1376,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-commit-trace/src/observer.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in tests
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4. The worker, crawler, importer, service, and GraphQL mutation writers all commit through `BoundedTransaction` (`bitmagnet-db`). Direct deletions also use `Write`. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. GraphQL queue and tag mutation PostgreSQL tests also drop the connection both before and after `COMMIT` through a proxy, confirming `Unknown` in both cases and reading both durable outcomes independently. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`, `docs/dev/rust-rewrite/spec/source_commits.spock`, `docs/dev/rust-rewrite/spec/source_commits/SourceCommit.tla`
@@ -1385,7 +1385,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
 - **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker or the torrent writer. The source model allows four successive scrapes of two saved torrents and one absent torrent. The PostgreSQL test takes one order of the four outcomes with no competing writer.
-- **Missing:** The database, the driver and the network are outside the model. `bitmagnet-commit-trace/src/observer.rs` opens direct transactions only against disposable test databases.
+- **Missing:** The database, the driver and the network are outside the model.
 - **Architecture:** Each write goes through `BoundedTransaction` or `Write`, whose commit has three answers and a time limit.
 - **Way to L4:** CI's `only_in` pattern forbids `.begin(` in production code outside `bitmagnet-db`, and Semguard guards `SaveError::Unknown`.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes in production.
@@ -1781,9 +1781,9 @@ A read with two statements gets the first answer that comes and leaves neither r
 
 A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/pool.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
-- **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
+- **Choke points:** Semguard's rule [`silent-connections`](../../../bitmagnet-rs/.semguard/rules/silent-connections.dl); `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
 - **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists those callers.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`

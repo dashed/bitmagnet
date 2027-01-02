@@ -2356,7 +2356,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock", "docs/dev/rust-rewrite/spec/source_commits.spock", "docs/dev/rust-rewrite/spec/source_commits/SourceCommit.tla"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3, 4]
-by_construction = "Every production write transaction opens and commits through `bitmagnet-db`'s `BoundedTransaction` (directly or via `Write`), whose `commit()` returns `CommitError::Unknown` whenever PostgreSQL's reply is lost and never converts silence into success or rollback. CI's `only_in` pattern forbids `.begin(` outside `bitmagnet-db` except the test-only `bitmagnet-commit-trace` observer."
+by_construction = "Every write transaction opens and commits through `bitmagnet-db`'s `BoundedTransaction` (directly or via `Write`), whose `commit()` returns `CommitError::Unknown` whenever PostgreSQL's reply is lost and never converts silence into success or rollback. CI's `only_in` pattern forbids `.begin(` outside `bitmagnet-db` with zero remaining exceptions."
 evidence = [
   "model lost_replies::*",
   "model source_commits::*",
@@ -2375,7 +2375,7 @@ evidence = [
 planted = ["planted/transactions.toml"]
 state = "The worker, crawler, importer, service, and GraphQL mutation writers all commit through `BoundedTransaction` (`bitmagnet-db`). Direct deletions also use `Write`. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. GraphQL queue and tag mutation PostgreSQL tests also drop the connection both before and after `COMMIT` through a proxy, confirming `Unknown` in both cases and reading both durable outcomes independently. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
 bounds = "Up to three faults in a history of the worker or the torrent writer. The source model allows four successive scrapes of two saved torrents and one absent torrent. The PostgreSQL test takes one order of the four outcomes with no competing writer."
-missing = "The database, the driver and the network are outside the model. `bitmagnet-commit-trace/src/observer.rs` opens direct transactions only against disposable test databases."
+missing = "The database, the driver and the network are outside the model."
 change = "Each write goes through `BoundedTransaction` or `Write`, whose commit has three answers and a time limit."
 technique = "CI's `only_in` pattern forbids `.begin(` in production code outside `bitmagnet-db`, and Semguard guards `SaveError::Unknown`."
 accept = "Only `bitmagnet-db` begins a transaction that writes in production."
@@ -2393,9 +2393,7 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 "test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown" = "BoundedTransaction"
 "test bounded_pg::without_a_commit_nothing_is_written" = "BoundedTransaction"
 [guarantee.only_in]
-'\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
-  "bitmagnet-commit-trace/src/observer.rs",
-]
+'\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = []
 
 [[guarantee]]
 id = "lock-order"
@@ -2951,9 +2949,10 @@ target = 5
 
 [[guarantee]]
 id = "silent-connections"
+rules = ["silent-connections"]
 part = "Search and storage"
 promise = "A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none"
-owner = ["bitmagnet-rs/crates/bitmagnet-db/src/connection.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/connection.rs", "bitmagnet-rs/crates/bitmagnet-db/src/pool.rs"]
 spec = ["docs/dev/rust-rewrite/spec/silent_connections.spock"]
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-processor", "bitmagnet-queue", "bitmagnet-search-serve", "bitmagnet-torznab"]
 levels = [1, 2, 3]

@@ -248,6 +248,9 @@ impl<T> BoundedTransaction<T> {
         mut self,
         query: Query<'_, Postgres, PgArguments>,
     ) -> Result<BoundedTransaction<Vec<PgRow>>, BoundedError> {
+        if self.until <= Instant::now() {
+            return Err(BoundedError::TimedOut);
+        }
         let rows = timeout_at(self.until, query.fetch_all(&mut *self.connection))
             .await
             .map_err(|_| BoundedError::TimedOut)?;
@@ -276,6 +279,9 @@ impl<T> BoundedTransaction<T> {
         mut self,
         work: impl for<'c> FnOnce(OpenTransaction<'c>) -> Working<'c, U, E>,
     ) -> Result<BoundedTransaction<U>, E> {
+        if self.until <= Instant::now() {
+            return Err(BoundedError::TimedOut.into());
+        }
         let open = OpenTransaction::bounded(&mut self.connection, self.canceled);
         let done = timeout_at(self.until, work(open))
             .await
@@ -386,6 +392,9 @@ impl<T> BoundedTransaction<T> {
         mut self,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
     ) -> Result<BoundedTransaction<U>, E> {
+        if self.until <= Instant::now() {
+            return Err(BoundedError::TimedOut.into());
+        }
         let open = OpenTransaction::bounded(&mut self.connection, self.canceled);
         let done = timeout_at(self.until, work(open, self.returned))
             .await
@@ -594,6 +603,9 @@ async fn in_time<T>(
     until: Instant,
     work: impl Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, BoundedError> {
+    if until <= Instant::now() {
+        return Err(BoundedError::TimedOut);
+    }
     Ok(timeout_at(until, work)
         .await
         .map_err(|_| BoundedError::TimedOut)??)

@@ -12,6 +12,9 @@ databases = { BITMAGNET_POSTGRES_DSN = "connections" }
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
 
+[programs.silent_tcp]
+cargo = "-p bitmagnet-db --test silent_tcp"
+
 [[bugs]]
 name = "a connection that comes back is asked for as long as it takes"
 file = "crates/bitmagnet-db/src/connection.rs"
@@ -89,4 +92,57 @@ edits = [
 ]
 caught_by = [
   { program = "silence", test = "a_caller_hears_in_time_that_there_is_no_connection", message = "the only one is in use: Err(TimedOut)" },
+]
+
+[[bugs]]
+name = "connect_until ignores the caller's in-process deadline on a silent socket"
+file = "crates/bitmagnet-db/src/pool.rs"
+edits = [
+  { old = """
+    let connected = timeout_at(
+        until,
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(left.max(CONNECT_TIMEOUT))
+            .connect_with(options),
+    )
+    .await
+    .map_err(|_| DbError::Bounded(BoundedError::NoConnection))?;""", new = """
+    let connected = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_with(options)
+        .await;""" },
+]
+caught_by = [
+  { program = "silent_tcp", test = "bounded_pool_connect_until_ends_within_limit_on_silent_tcp", message = "connect_until must end near LIMIT" },
+]
+
+[[bugs]]
+name = "Connection::from still touches the pool when the deadline has already expired"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = """
+        if until <= Instant::now() {
+            return Err(NoConnection::InTime);
+        }""", new = "" },
+]
+caught_by = [
+  { program = "silent_tcp", test = "expired_deadline_fails_fast_without_opening_connection", message = "expired deadline must not touch idle pool connections" },
+]
+
+[[bugs]]
+name = "BoundedPool::close waits without a deadline while a connection is held"
+file = "crates/bitmagnet-db/src/pool.rs"
+edits = [
+  { old = """
+        timeout_at(until, self.0.close())
+            .await
+            .map_err(|_| DbError::Bounded(BoundedError::TimedOut))""", new = """
+        timeout_at(until + Duration::from_secs(3), self.0.close())
+            .await
+            .map_err(|_| DbError::Bounded(BoundedError::TimedOut))""" },
+]
+caught_by = [
+  { program = "silent_tcp", test = "bounded_pool_close_ends_within_limit_when_connection_is_held", message = "BoundedPool::close must end near LIMIT" },
 ]
