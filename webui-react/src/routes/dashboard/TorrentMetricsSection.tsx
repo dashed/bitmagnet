@@ -4,8 +4,9 @@ import { useTranslation } from "react-i18next";
 import { type MetricsBucketDuration, type TorrentMetricsBucket, useQuestion } from "../../api";
 import { MetricsControls } from "../../metrics/MetricsControls";
 import {
+  getTimeframeSeconds,
   metricAutoRefreshSeconds,
-  metricTimeframeSeconds,
+  metricTimeframes,
   normalizeTorrentMetrics,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
@@ -21,16 +22,8 @@ const TimelineChart = lazy(() =>
 );
 
 const EMPTY_TORRENT_METRIC_BUCKETS: TorrentMetricsBucket[] = [];
-/** Without "all": the server would have to read every torrent for that. */
-const TORRENT_METRIC_TIMEFRAMES = [
-  "minutes_15",
-  "minutes_30",
-  "hours_1",
-  "hours_6",
-  "hours_12",
-  "days_1",
-  "weeks_1",
-] as const satisfies readonly MetricTimeframe[];
+/** "All" reads the maintained daily rollup table, so only daily buckets are offered for it. */
+const DAILY_ONLY_BUCKET_DURATIONS = ["day"] as const satisfies readonly MetricsBucketDuration[];
 
 function getErrorMessage(error: unknown) {
   if (error instanceof Error) {
@@ -46,12 +39,14 @@ function getErrorMessage(error: unknown) {
 
 export function TorrentMetricsSection() {
   const { t } = useTranslation();
-  const [timeframe, setTimeframe] = useState<(typeof TORRENT_METRIC_TIMEFRAMES)[number]>("hours_1");
+  const [timeframe, setTimeframe] = useState<MetricTimeframe>("hours_1");
   const [bucketDuration, setBucketDuration] = useState<MetricsBucketDuration>("minute");
   const [bucketMultiplier, setBucketMultiplier] = useState<MetricBucketMultiplier>(1);
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<TorrentMetricEvent | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<MetricAutoRefreshInterval>("seconds_10");
+  const effectiveBucketDuration: MetricsBucketDuration =
+    timeframe === "all" ? "day" : bucketDuration;
   const {
     answer: metrics,
     answeredAt,
@@ -62,7 +57,11 @@ export function TorrentMetricsSection() {
     refetch: refetchMetrics,
   } = useQuestion(
     "torrentMetrics",
-    { bucketDuration, lastSeconds: metricTimeframeSeconds[timeframe], source: selectedSource },
+    {
+      bucketDuration: effectiveBucketDuration,
+      lastSeconds: getTimeframeSeconds(timeframe),
+      source: selectedSource,
+    },
     { keepPrevious: true, refreshSeconds: metricAutoRefreshSeconds[autoRefresh] },
   );
   const metricsUpdatedAt = answeredAt > 0 ? answeredAt : undefined;
@@ -96,7 +95,7 @@ export function TorrentMetricsSection() {
   const normalizedMetrics = useMemo(
     () =>
       normalizeTorrentMetrics(rawBuckets, {
-        duration: bucketDuration,
+        duration: effectiveBucketDuration,
         event: selectedEvent,
         multiplier: bucketMultiplier,
         now: metricsUpdatedAt ?? new Date(),
@@ -104,8 +103,8 @@ export function TorrentMetricsSection() {
         timeframe,
       }),
     [
-      bucketDuration,
       bucketMultiplier,
+      effectiveBucketDuration,
       metricsUpdatedAt,
       rawBuckets,
       selectedEvent,
@@ -129,7 +128,8 @@ export function TorrentMetricsSection() {
 
       <MetricsControls
         autoRefresh={autoRefresh}
-        bucketDuration={bucketDuration}
+        bucketDuration={effectiveBucketDuration}
+        bucketDurations={timeframe === "all" ? DAILY_ONLY_BUCKET_DURATIONS : undefined}
         bucketMultiplier={bucketMultiplier}
         bucketMultiplierPlaceholder={normalizedMetrics.bucketParams.multiplier}
         disabled={isMetricsPending && !metrics}
@@ -151,7 +151,13 @@ export function TorrentMetricsSection() {
         onRefresh={() => {
           void refetchMetrics();
         }}
-        onTimeframeChange={setTimeframe}
+        onTimeframeChange={(value) => {
+          setTimeframe(value);
+          if (value === "all") {
+            setBucketDuration("day");
+            setBucketMultiplier("AUTO");
+          }
+        }}
         scopeFilter={{
           allLabel: t("metrics.controls.allSources"),
           label: t("metrics.controls.source"),
@@ -160,7 +166,7 @@ export function TorrentMetricsSection() {
           value: selectedSource,
         }}
         timeframe={timeframe}
-        timeframes={TORRENT_METRIC_TIMEFRAMES}
+        timeframes={metricTimeframes}
       />
 
       {isMetricsError ? (

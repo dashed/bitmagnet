@@ -1068,6 +1068,16 @@ model reprocess_batch_receipt::bug_purge_deletes_receipt                step_pro
 model reprocess_batch_receipt::bug_recomputes_cutoff_on_replay          invariant State::at_most_one_job_per_request_id
 model reprocess_batch_receipt::bug_refuses_everything                   property State::fresh_request_eventually_enqueues
 
+model daily_torrent_counts::daily_counts_exact                            ok
+model daily_torrent_counts::daily_counts_makes_progress                   ok
+model daily_torrent_counts::bug_old_day_keeps_its_count                   invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_deleted_torrent_stays_counted             invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_concurrent_saves_lose_one                 invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_backfill_misses_post_snapshot_writes      invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_backfill_double_counts_visible_writes     invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_cutover_without_state_lock                invariant State::counts_match_ground_truth
+model daily_torrent_counts::bug_never_ready                               property State::backfill_eventually_ready
+
 model blob_cleanup_gate::cleanup_gate                                   ok
 model blob_cleanup_gate::valid_no_blob_progress                         ok in only 16 states
 model blob_cleanup_gate::bug_accepts_sampled                            invariant State::no_unsafe_drop
@@ -2631,6 +2641,15 @@ test limit_pg::after_the_answer_no_search_still_runs  ok
 test limit_pg::the_name_and_file_count_are_from_one_snapshot  ok
 test limit_pg::a_page_is_found_while_all_other_connections_are_busy  ok
 
+# Maintained daily torrent counts: exact histories, concurrent sharded saves, and online backfill (#335).
+generated daily_counts_histories  passed 120 tests, seed 20270103
+    reached bounded daily query; deleted source link; deleted via source cascade
+    reached deleted via torrent cascade; inserted; moved across days; non-empty All
+    reached truncated; updated created_at; updated same day
+test daily_counts_pg::daily_counts_match_row_scan_for_generated_histories  ok
+test daily_counts_pg::concurrent_saves_neither_lose_a_count_nor_block_each_other  ok
+test daily_counts_pg::online_backfill_is_exact_under_concurrent_writes  ok
+
 # A page of a search has two statements, and both have to find the same.
 generated both_ways_pg  passed 300 tests, seed 20261225
     reached a facet that leaves some out; a page that ends between equal rows
@@ -2695,10 +2714,10 @@ generated import_stream_parity  passed 100 tests, seed 20261226
     reached updated hint on one waiting job
 generated metrics_parity  passed 300 tests, seed 20261225
     reached a torrent that came back after exactly an hour; buckets of one day; buckets of one hour
-    reached buckets of one minute; jobs by time and queue; jobs in several buckets
-    reached jobs that have not run; jobs that waited; new torrents; no job; no torrent
-    reached torrents of a long time; torrents that were there before; torrents until now
-    reached two jobs in a bucket
+    reached buckets of one minute; daily torrents of a long time; jobs by time and queue
+    reached jobs in several buckets; jobs that have not run; jobs that waited; new torrents; no job
+    reached no torrent; torrents of a long time; torrents that were there before
+    reached torrents until now; two jobs in a bucket
 generated queue_jobs_parity  passed 300 tests, seed 20261225
     reached a job that has not run; a page after the last job
     reached a queue that is asked for and has no job; another page of jobs; jobs by createdAt

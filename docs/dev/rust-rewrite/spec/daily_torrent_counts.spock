@@ -1,0 +1,411 @@
+// Exact daily torrent counts per (source, UTC day, updated) with sharded
+// counter rows and a lock-free online first fill (#335).
+//
+// Models:
+//   - Multiple concurrent writers inserting torrents, moving them across UTC
+//     days (updating `updated_at`), and deleting them, with commit and abort.
+//   - Sharded counter rows (`shard = pg_backend_pid() & 15`) so concurrent
+//     writers update disjoint shard rows without blocking or losing counts.
+//   - Online two-phase first fill:
+//       Phase 1: REPEATABLE READ snapshot scan (`snap_counts`) with zero write
+//                locks; concurrent writers see `ready = false` and append
+//                deltas tagged with their transaction visibility.
+//       Phase 2: Brief ACCESS EXCLUSIVE lock on `state` waits for every
+//                in-flight `ready = false` writer to finish, merges only
+//                post-snapshot committed deltas (`!pg_visible_in_snapshot`),
+//                drains the delta table, and flips `ready = true`.
+//
+// Code: `migrations/00049_torrent_source_daily_counts.sql`,
+//       `bitmagnet-rs/crates/bitmagnet-service/src/catalog/daily_counts.rs`,
+//       `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`.
+
+type Torrent;
+type Writer;
+
+const BUG_OLD_DAY_KEEPS_COUNT: Bool;
+const BUG_DELETED_STAYS_COUNTED: Bool;
+const BUG_CONCURRENT_SAVES_LOSE_ONE: Bool;
+const BUG_BACKFILL_DROPS_POST_SNAP: Bool;
+const BUG_BACKFILL_DOUBLE_COUNTS_VISIBLE: Bool;
+const BUG_CUTOVER_WITHOUT_STATE_LOCK: Bool;
+const BUG_NEVER_READY: Bool;
+
+// `-1` means absent from `torrents_torrent_sources`; `0` or `1` is the bucket
+// `(source, day, updated)`.
+type RowBucket = -1..=1;
+type Bucket = 0..=1;
+
+type BackfillPhase =
+    | PreBackfill
+    | SnapshotTaken
+    | CutoverWaiting
+    | Ready
+
+type WriterPhase =
+    | Idle
+    | Running {
+        torrent: Torrent,
+        old_bucket: RowBucket,
+        new_bucket: RowBucket,
+        saw_ready: Bool,
+        started_before_snap: Bool,
+        // Snapshot of the target bucket count when a buggy non-atomic writer starts.
+        observed_count: Int,
+      }
+
+struct State {
+    // Ground-truth committed rows in `torrents_torrent_sources`.
+    rows: Map<Torrent, RowBucket>,
+    // Committed sharded counter sums (`SUM(count) OVER shard`) per bucket.
+    counts: Map<Bucket, Int>,
+    // Staging deltas committed by `ready = false` writers, split by whether
+    // their transaction committed before Phase 1's snapshot (`visible`) or
+    // after (`post_snap`).
+    visible_deltas: Map<Bucket, Int>,
+    post_snap_deltas: Map<Bucket, Int>,
+    // Snapshot of `rows` counts captured in Phase 1 (`REPEATABLE READ`).
+    snap_counts: Map<Bucket, Int>,
+    phase: BackfillPhase,
+    writers: Map<Writer, WriterPhase>,
+    // Track how many deltas remained unapplied after cutover (only reachable
+    // when BUG_CUTOVER_WITHOUT_STATE_LOCK lets a ready=false writer commit late).
+    orphaned_deltas: Int,
+}
+
+fn count_bucket(rows: Map<Torrent, RowBucket>, b: Bucket) -> Int {
+    {t for t: Torrent if rows[t] == b}.len()
+}
+
+fn empty_buckets() -> Map<Bucket, Int> {
+    {b -> 0 for b: Bucket}
+}
+
+fn delta_for(old_b: RowBucket, new_b: RowBucket, b: Bucket) -> Int {
+    let minus = if old_b == b {
+        if new_b == -1 && BUG_DELETED_STAYS_COUNTED {
+            0
+        } else if new_b != -1 && old_b != new_b && BUG_OLD_DAY_KEEPS_COUNT {
+            0
+        } else {
+            -1
+        }
+    } else {
+        0
+    };
+    let plus = if new_b == b { 1 } else { 0 };
+    minus + plus
+}
+
+impl State {
+    // Starts right after migration 49 on a populated table: some torrents
+    // already exist (`ready = false`), and daily counts are empty until the
+    // online backfill finishes.
+    action init() -> State {
+        any initial_rows: Map<Torrent, RowBucket> {
+            require all t: Torrent { t in initial_rows.keys() };
+            State {
+                rows: initial_rows,
+                counts: empty_buckets(),
+                visible_deltas: empty_buckets(),
+                post_snap_deltas: empty_buckets(),
+                snap_counts: empty_buckets(),
+                phase: PreBackfill,
+                writers: {w -> Idle for w: Writer},
+                orphaned_deltas: 0,
+            }
+        }
+    }
+
+    // A writer begins a transaction on `t`, either inserting (if absent),
+    // moving to another bucket (if present), or deleting (if present).
+    // Two writers never modify the same row simultaneously (PG row lock on
+    // `(source, info_hash)` serializes same-row writes), while concurrent
+    // writers freely modify different torrents on the same day!
+    action begin_write(self, w: Writer, t: Torrent, new_b: RowBucket) -> State {
+        require self.writers[w] == Idle;
+        // Once `LOCK TABLE state IN ACCESS EXCLUSIVE MODE` is queued, PostgreSQL
+        // blocks new `ACCESS SHARE` acquisitions on `state` until cutover commits.
+        require self.phase != CutoverWaiting;
+        require all other: Writer {
+            match self.writers[other] {
+                Idle => true,
+                Running { torrent, .. } => torrent != t,
+            }
+        };
+        let old_b = self.rows[t];
+        require old_b != new_b;
+        let saw_ready = self.phase == Ready;
+        let started_before_snap = self.phase == PreBackfill;
+        let observed = if new_b != -1 { self.counts[new_b] } else { 0 };
+        Self {
+            ..self,
+            writers: self.writers.update(
+                w,
+                Running {
+                    torrent: t,
+                    old_bucket: old_b,
+                    new_bucket: new_b,
+                    saw_ready,
+                    started_before_snap,
+                    observed_count: observed,
+                },
+            ),
+        }
+    }
+
+    // The writer commits its transaction: row mutation + trigger delta commit
+    // atomically in PostgreSQL.
+    action commit_write(self, w: Writer) -> State {
+        require let Running {
+            torrent,
+            old_bucket,
+            new_bucket,
+            saw_ready,
+            observed_count,
+            ..
+        } = self.writers[w];
+        let next_rows = self.rows.update(torrent, new_bucket);
+        let next_writers = self.writers.update(w, Idle);
+
+        if saw_ready {
+            // Steady-state trigger updates the writer's own shard atomically.
+            // Under BUG_CONCURRENT_SAVES_LOSE_ONE, an insert overwrites the
+            // count observed at transaction start instead of adding atomically.
+            let next_counts = {
+                b -> if BUG_CONCURRENT_SAVES_LOSE_ONE
+                    && old_bucket == -1
+                    && new_bucket == b
+                {
+                    observed_count + 1
+                } else {
+                    self.counts[b] + delta_for(old_bucket, new_bucket, b)
+                }
+                for b: Bucket
+            };
+            Self {
+                ..self,
+                rows: next_rows,
+                counts: next_counts,
+                writers: next_writers,
+            }
+        } else if self.phase == PreBackfill {
+            // Committed BEFORE Phase 1's snapshot: visible in snap_counts.
+            let next_visible = {
+                b -> self.visible_deltas[b] + delta_for(old_bucket, new_bucket, b)
+                for b: Bucket
+            };
+            Self {
+                ..self,
+                rows: next_rows,
+                visible_deltas: next_visible,
+                writers: next_writers,
+            }
+        } else if self.phase == SnapshotTaken || self.phase == CutoverWaiting {
+            // Committed AFTER Phase 1's snapshot (even if started before it!):
+            // NOT visible in snap_counts -> `NOT pg_visible_in_snapshot(xid, snap)`.
+            let next_post = {
+                b -> self.post_snap_deltas[b] + delta_for(old_bucket, new_bucket, b)
+                for b: Bucket
+            };
+            Self {
+                ..self,
+                rows: next_rows,
+                post_snap_deltas: next_post,
+                writers: next_writers,
+            }
+        } else {
+            // Only reachable under BUG_CUTOVER_WITHOUT_STATE_LOCK: a writer
+            // that saw `ready = false` commits into the already-drained delta
+            // staging table after cutover flipped `ready = true`!
+            Self {
+                ..self,
+                rows: next_rows,
+                writers: next_writers,
+                orphaned_deltas: self.orphaned_deltas + 1,
+            }
+        }
+    }
+
+    // The writer aborts / rolls back: PostgreSQL MVCC discards both the row
+    // change and any trigger delta atomically.
+    action abort_write(self, w: Writer) -> State {
+        require let Running { .. } = self.writers[w];
+        Self {
+            ..self,
+            writers: self.writers.update(w, Idle),
+        }
+    }
+
+    // Backfill Phase 1: `REPEATABLE READ, READ ONLY` scan of committed rows.
+    // Acquires zero write locks; in-flight writers keep running freely.
+    action take_backfill_snapshot(self) -> State {
+        require !BUG_NEVER_READY;
+        require self.phase == PreBackfill;
+        let snap = {b -> count_bucket(self.rows, b) for b: Bucket};
+        Self {
+            ..self,
+            snap_counts: snap,
+            phase: SnapshotTaken,
+        }
+    }
+
+    // Backfill Phase 2a: `LOCK TABLE state IN ACCESS EXCLUSIVE MODE` enters
+    // PostgreSQL's lock wait queue, preventing new `ready = false` writers from
+    // starving cutover while letting already-running writers finish.
+    action request_cutover_lock(self) -> State {
+        require !BUG_NEVER_READY;
+        require self.phase == SnapshotTaken;
+        Self {
+            ..self,
+            phase: CutoverWaiting,
+        }
+    }
+
+    // Backfill Phase 2b: once every in-flight writer that read `ready = false`
+    // has committed or aborted, cutover acquires ACCESS EXCLUSIVE on `state`,
+    // merges `snap_counts + post_snap_deltas`, drains deltas, and flips
+    // `ready = true`.
+    action finish_backfill_cutover(self) -> State {
+        require !BUG_NEVER_READY;
+        require self.phase == CutoverWaiting;
+        require BUG_CUTOVER_WITHOUT_STATE_LOCK || all w: Writer {
+            match self.writers[w] {
+                Idle => true,
+                Running { saw_ready, .. } => saw_ready,
+            }
+        };
+        let merged = {
+            b -> self.snap_counts[b]
+                + (if BUG_BACKFILL_DROPS_POST_SNAP { 0 } else { self.post_snap_deltas[b] })
+                + (if BUG_BACKFILL_DOUBLE_COUNTS_VISIBLE { self.visible_deltas[b] } else { 0 })
+            for b: Bucket
+        };
+        Self {
+            ..self,
+            counts: merged,
+            visible_deltas: empty_buckets(),
+            post_snap_deltas: empty_buckets(),
+            phase: Ready,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.take_backfill_snapshot(),
+            self.request_cutover_lock(),
+            self.finish_backfill_cutover(),
+            any w: Writer {
+                self.commit_write(w),
+                self.abort_write(w),
+                any t: Torrent {
+                    any new_b: RowBucket {
+                        self.begin_write(w, t, new_b),
+                    },
+                },
+            },
+        }
+    }
+
+    // ---- Safety invariants
+
+    // Once `ready = true`, the summed daily counts match the exact row-by-row
+    // count of `torrents_torrent_sources` for every bucket in every state.
+    fn counts_match_ground_truth(self) -> Bool {
+        self.phase == Ready ==> all b: Bucket {
+            self.counts[b] == count_bucket(self.rows, b)
+        }
+    }
+
+    // Once `ready = true`, no staging deltas are left behind or orphaned.
+    fn no_leftover_staging_deltas(self) -> Bool {
+        self.phase == Ready ==> (
+            self.orphaned_deltas == 0
+                && all b: Bucket {
+                    self.visible_deltas[b] == 0 && self.post_snap_deltas[b] == 0
+                }
+        )
+    }
+
+    // ---- Progress property (rules out trivial never-ready implementations)
+
+    fn backfill_eventually_ready() -> Temporal {
+        eventually(fn(s: State) { s.phase == Ready })
+    }
+}
+
+model daily_counts_exact {
+    type Torrent = {t1, t2};
+    type Writer = {w1, w2};
+    symmetry = [Torrent, Writer];
+    const BUG_OLD_DAY_KEEPS_COUNT = false;
+    const BUG_DELETED_STAYS_COUNTED = false;
+    const BUG_CONCURRENT_SAVES_LOSE_ONE = false;
+    const BUG_BACKFILL_DROPS_POST_SNAP = false;
+    const BUG_BACKFILL_DOUBLE_COUNTS_VISIBLE = false;
+    const BUG_CUTOVER_WITHOUT_STATE_LOCK = false;
+    const BUG_NEVER_READY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::counts_match_ground_truth,
+        State::no_leftover_staging_deltas,
+    ];
+    deadlock = false;
+}
+
+model daily_counts_makes_progress {
+    ..daily_counts_exact;
+    symmetry = [];
+    invariants = [];
+    properties = [State::backfill_eventually_ready];
+    fairness = [
+        weakly_fair(fn(s: State) { s.take_backfill_snapshot() }),
+        weakly_fair(fn(s: State) { s.request_cutover_lock() }),
+        weakly_fair(fn(s: State) { s.finish_backfill_cutover() }),
+        all w: Writer {
+            weakly_fair(fn(s: State) { s.commit_write(w) })
+        },
+    ];
+}
+
+model bug_old_day_keeps_its_count {
+    ..daily_counts_exact;
+    const BUG_OLD_DAY_KEEPS_COUNT = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_deleted_torrent_stays_counted {
+    ..daily_counts_exact;
+    const BUG_DELETED_STAYS_COUNTED = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_concurrent_saves_lose_one {
+    ..daily_counts_exact;
+    const BUG_CONCURRENT_SAVES_LOSE_ONE = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_backfill_misses_post_snapshot_writes {
+    ..daily_counts_exact;
+    const BUG_BACKFILL_DROPS_POST_SNAP = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_backfill_double_counts_visible_writes {
+    ..daily_counts_exact;
+    const BUG_BACKFILL_DOUBLE_COUNTS_VISIBLE = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_cutover_without_state_lock {
+    ..daily_counts_exact;
+    const BUG_CUTOVER_WITHOUT_STATE_LOCK = true;
+    expect = invariant(State::counts_match_ground_truth);
+}
+
+model bug_never_ready {
+    ..daily_counts_makes_progress;
+    const BUG_NEVER_READY = true;
+    expect = property(State::backfill_eventually_ready);
+}

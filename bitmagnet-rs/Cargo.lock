@@ -1582,6 +1582,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-db",

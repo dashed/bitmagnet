@@ -18,7 +18,13 @@ use sqlx::postgres::PgPoolOptions;
 
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_graphql_metrics_reader_ci";
-const TABLES: [&str; 3] = ["goose_db_version", "queue_jobs", "torrents_torrent_sources"];
+const TABLES: [&str; 5] = [
+    "goose_db_version",
+    "queue_jobs",
+    "torrent_source_daily_counts",
+    "torrent_source_daily_counts_state",
+    "torrents_torrent_sources",
+];
 
 #[derive(Debug, Deserialize)]
 struct OracleCase {

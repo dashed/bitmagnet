@@ -8,6 +8,10 @@ helpers = { BITMAGNET_GO_SERVER = "go-server" }
 [programs.service]
 cargo = "-p bitmagnet-service --lib"
 
+[programs.daily_counts_pg]
+cargo = "-p bitmagnet-service --test daily_counts_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_daily_counts_test" }
+
 [[bugs]]
 name = "a job that waits is looked up by when it ran"
 file = "crates/bitmagnet-service/src/catalog/metrics.rs"
@@ -138,4 +142,81 @@ edits = [
 ]
 caught_by = [
   { program = "service", test = "catalog::room::tests::a_query_keeps_its_room_when_its_request_has_ended", message = "PostgreSQL still works on the query" },
+]
+
+[[bugs]]
+name = "the old day keeps its count"
+file = "../migrations/00049_torrent_source_daily_counts.sql"
+edits = [
+  { old = """
+        pg_catalog.sum(delta)::bigint AS delta
+      FROM (
+        SELECT
+          r.source,
+          (r.updated_at AT TIME ZONE 'UTC')::date AS day,
+          (r.updated_at > r.created_at + INTERVAL '1 hour') AS updated,
+          -1::bigint AS delta
+        FROM old_rows AS r
+        UNION ALL""", new = """
+        pg_catalog.sum(delta)::bigint AS delta
+      FROM (
+        SELECT
+          r.source,
+          (r.updated_at AT TIME ZONE 'UTC')::date AS day,
+          (r.updated_at > r.created_at + INTERVAL '1 hour') AS updated,
+          0::bigint AS delta
+        FROM old_rows AS r
+        UNION ALL""" },
+]
+caught_by = [
+  { program = "daily_counts_pg", test = "daily_counts_match_row_scan_for_generated_histories", property = "daily_counts_histories", message = "daily All mismatch" },
+  { program = "daily_counts_pg", test = "concurrent_saves_neither_lose_a_count_nor_block_each_other", message = "concurrent saves lost or gained counts" },
+]
+
+[[bugs]]
+name = "a deleted torrent is still counted"
+file = "../migrations/00049_torrent_source_daily_counts.sql"
+edits = [
+  { old = """
+          -pg_catalog.count(*)::bigint AS delta
+        FROM old_rows AS r
+        GROUP BY 1, 2, 3""", new = """
+          0::bigint AS delta
+        FROM old_rows AS r
+        GROUP BY 1, 2, 3""" },
+]
+caught_by = [
+  { program = "daily_counts_pg", test = "daily_counts_match_row_scan_for_generated_histories", property = "daily_counts_histories", message = "daily All mismatch" },
+  { program = "daily_counts_pg", test = "concurrent_saves_neither_lose_a_count_nor_block_each_other", message = "concurrent saves lost or gained counts" },
+]
+
+[[bugs]]
+name = "two saves at once lose one"
+file = "../migrations/00049_torrent_source_daily_counts.sql"
+edits = [
+  { old = """
+      FROM new_rows AS r
+      GROUP BY 1, 2, 3
+      ORDER BY 1, 2, 3
+      ON CONFLICT (source, day, updated, shard) DO UPDATE
+        SET count = counts.count + excluded.count;""", new = """
+      FROM new_rows AS r
+      GROUP BY 1, 2, 3
+      ORDER BY 1, 2, 3
+      ON CONFLICT (source, day, updated, shard) DO UPDATE
+        SET count = excluded.count;""" },
+]
+caught_by = [
+  { program = "daily_counts_pg", test = "daily_counts_match_row_scan_for_generated_histories", property = "daily_counts_histories", message = "daily All mismatch" },
+  { program = "daily_counts_pg", test = "concurrent_saves_neither_lose_a_count_nor_block_each_other", message = "concurrent saves lost or gained counts" },
+]
+
+[[bugs]]
+name = "two concurrent saves on the same day block each other"
+file = "../migrations/00049_torrent_source_daily_counts.sql"
+edits = [
+  { old = "  own_shard smallint := (pg_catalog.pg_backend_pid() & 15)::smallint;", new = "  own_shard smallint := 0::smallint;" },
+]
+caught_by = [
+  { program = "daily_counts_pg", test = "concurrent_saves_neither_lose_a_count_nor_block_each_other", message = "tx_b must not block on tx_a's shard" },
 ]

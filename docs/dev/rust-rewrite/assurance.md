@@ -103,7 +103,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
-| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
+| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
@@ -1693,18 +1693,20 @@ The list of the queue jobs has each job that was asked for once, in the order th
 
 How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/daily_counts.rs`, `migrations/00049_torrent_source_daily_counts.sql`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Choke points:** `(?i)\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE)\s+(public\.)?torrent_source_daily_counts(_state|_deltas)?\b` only in tests
 - **Ways around it:** none known
-- **Now:** L3. The real server and Go's give the same answers, and all 12 bugs in `planted/metrics.toml` are noticed.
-- **Evidence:** `generated metrics_parity`, `test go_parity::metrics::both_count_the_same`
+- **Now:** L1, L2, L3. The real server and Go's give the same answers, including unbounded daily spans ("All") served from sharded `torrent_source_daily_counts` maintained by statement triggers and an online two-phase first fill (`migrations/00049_torrent_source_daily_counts.sql`). All 9 models in `daily_torrent_counts.spock` and all 16 bugs in `planted/metrics.toml` are checked.
+- **Specification:** `docs/dev/rust-rewrite/spec/daily_torrent_counts.spock`
+- **Evidence:** `model daily_torrent_counts::*`, `generated metrics_parity`, `generated daily_counts_histories`, `test go_parity::metrics::both_count_the_same`, `test daily_counts_pg::*`
 - **Asks the real server for:** `POST /api/queue/metrics`, `POST /api/torrents/metrics`
-- **Refused:** 10 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
-- **Bounds:** 300 generated databases with up to 12 jobs and 12 torrents, and 1,200 requests for each of the two, on the real servers, beside Go's. Torrents are counted for eight days at the most, which Go does not limit, and for one request at a time. Whoever waits too long for that hears `busy`.
-- **Missing:** No model, because this only reads. That torrents are counted for one request at a time is checked by unit tests only.
+- **Refused:** L2: 7 in the same campaigns; 14 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 12 torrents and 1,200 requests beside Go's server; 120 generated multi-step mutation histories (inserts, cross-day moves, same-day updates, created_at edits, torrent/source cascades, and truncates) plus concurrent 8-writer stress and live online backfill tests on PostgreSQL 16; Spock checks 2 torrents, 2 buckets, and 2 concurrent writers across backfill snapshot and cutover. Minute and hour torrent buckets remain limited to eight days and one raw-scan request at a time.
+- **Missing:** Online backfill timing is verified on disposable PostgreSQL and in Spock; production backfill of the live table is invoked operationally after applying migration 49.
 - **Architecture:** None.
-- **Way to L3:** Ephyra, against Go's server.
-- **Done when:** The bugs in `planted/metrics.toml` are noticed.
+- **Way to L3:** Spock model checking plus Ephyra against PostgreSQL 16 and Go's server.
+- **Done when:** The models in `daily_torrent_counts.spock` pass and the bugs in `planted/metrics.toml` are noticed.
 
 ### file-search
 

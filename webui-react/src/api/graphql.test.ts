@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { QueueMetricsQuery } from "../graphql/generated/graphql";
 import { graphql } from "./graphql";
+import { json } from "./json";
 
 const bucket = {
   count: 1,
@@ -28,5 +29,26 @@ describe("how long jobs waited", () => {
     expect(graphql.operations.queueMetrics.read({ data: answer }, asked)).toEqual([
       { ...bucket, waitedSeconds },
     ]);
+  });
+});
+
+describe("unbounded daily torrent metrics", () => {
+  it("omits from/startTime when lastSeconds is null", () => {
+    const asked = { bucketDuration: "day", lastSeconds: null, source: "dht" } as const;
+
+    const jsonReq = json.operations.torrentMetrics.ask(asked);
+    expect(jsonReq.path).toBe("/api/torrents/metrics");
+    expect(jsonReq.body).toEqual({
+      bucket: "day",
+      from: undefined,
+      source: ["dht"],
+    });
+
+    const gqlReq = graphql.operations.torrentMetrics.ask(asked);
+    expect((gqlReq.body as { variables: { input: unknown } }).variables.input).toEqual({
+      bucketDuration: "day",
+      sources: ["dht"],
+      startTime: undefined,
+    });
   });
 });

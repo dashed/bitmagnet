@@ -29,7 +29,7 @@ const HASH_ONE: &str = "0000000000000000000000000000000000000001";
 const HASH_TWO: &str = "0000000000000000000000000000000000000002";
 const HASH_THREE: &str = "0000000000000000000000000000000000000003";
 const ABSENT_HASH: &str = "ffffffffffffffffffffffffffffffffffffffff";
-const TABLES: [&str; 13] = [
+const TABLES: [&str; 15] = [
     "content",
     "content_attributes",
     "content_collections",
@@ -39,6 +39,8 @@ const TABLES: [&str; 13] = [
     "torrent_contents",
     "torrent_file_summary",
     "torrent_files",
+    "torrent_source_daily_counts",
+    "torrent_source_daily_counts_state",
     "torrent_sources",
     "torrent_tags",
     "torrents",
@@ -448,6 +450,20 @@ async fn assert_direct_and_queue_reads(schema: &bitmagnet_graphql::Schema) {
         "unexpected refusal: {:?}",
         unbounded.errors
     );
+
+    let unbounded_day = schema
+        .execute("{ torrent { metrics(input: { bucketDuration: day }) { buckets { source bucket updated count } } } }")
+        .await;
+    assert!(
+        unbounded_day.errors.is_empty(),
+        "unbounded daily metrics must succeed: {:?}",
+        unbounded_day.errors
+    );
+    let unbounded_day_data =
+        serde_json::to_value(unbounded_day.data).expect("encode daily metrics response");
+    assert!(unbounded_day_data["torrent"]["metrics"]["buckets"]
+        .as_array()
+        .is_some_and(|buckets| !buckets.is_empty()));
 
     // The metrics fixtures have one report just before 01:00 and two more at or after 01:00.
     let response = schema

@@ -32,6 +32,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 # The driver writes torrents with the real processor's text of them.
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 anyhow = { workspace = true }

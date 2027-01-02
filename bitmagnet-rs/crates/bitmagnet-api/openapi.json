@@ -3140,14 +3140,17 @@
             "$ref": "#/components/schemas/BucketLength"
           },
           "from": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time",
             "minLength": 20,
             "maxLength": 32,
             "examples": [
               "2024-01-31T12:00:00.123456Z"
             ],
-            "description": "Only torrents that a source had at this time or later. No more than eight days before `until`, or\nbefore now without one: each torrent of that time is read, so all of them would take too long."
+            "description": "Only torrents that a source had at this time or later. Optional for `day` buckets;\nrequired and no more than eight days before `until`, or before now without one, for\n`minute` and `hour` buckets."
           },
           "until": {
             "type": [
@@ -3179,8 +3182,7 @@
           }
         },
         "required": [
-          "bucket",
-          "from"
+          "bucket"
         ],
         "description": "Which torrents to count, and in how long buckets."
       },

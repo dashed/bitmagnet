@@ -510,7 +510,7 @@ export const graphql: Backend = {
         input: {
           bucketDuration,
           sources: source ? [source] : undefined,
-          startTime: secondsAgo(lastSeconds),
+          startTime: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
         },
       }),
       ({ torrent }) => ({

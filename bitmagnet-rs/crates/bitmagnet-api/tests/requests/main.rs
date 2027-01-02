@@ -270,19 +270,22 @@ async fn a_time_that_makes_no_sense_is_refused() {
     }
 }
 
-/// Go counts them from the beginning if nobody says from when.
+/// Minute and hour buckets read each row and are limited to eight days; day buckets read the
+/// maintained daily rollups and accept any time span, including from the beginning.
 #[tokio::test]
 async fn torrents_are_not_counted_for_a_long_time() {
     let from = "2024-01-01T00:00:00Z";
-    for (request, field) in [
-        (json!({ "bucket": "day" }), None),
-        (json!({ "bucket": "day", "from": from }), Some("from")),
-        (
-            json!({ "bucket": "day", "from": from, "until": "2024-01-09T00:00:00.000001Z" }),
-            Some("from"),
-        ),
-    ] {
-        refused("/api/torrents/metrics", &request.to_string(), field).await;
+    for bucket in ["minute", "hour"] {
+        for (request, field) in [
+            (json!({ "bucket": bucket }), Some("from")),
+            (json!({ "bucket": bucket, "from": from }), Some("from")),
+            (
+                json!({ "bucket": bucket, "from": from, "until": "2024-01-09T00:00:00.000001Z" }),
+                Some("from"),
+            ),
+        ] {
+            refused("/api/torrents/metrics", &request.to_string(), field).await;
+        }
     }
 }
 
@@ -673,6 +676,7 @@ async fn a_database_that_is_away_is_no_empty_answer() {
         ("/api/queue/jobs", &json!({})),
         ("/api/queue/metrics", &json!({ "bucket": "day" })),
         ("/api/torrents/metrics", &a_day),
+        ("/api/torrents/metrics", &json!({ "bucket": "day" })),
     ] {
         let since = tokio::time::Instant::now();
         let (status, retry_after, answer) = post(server(None).0, path, body.to_string()).await;

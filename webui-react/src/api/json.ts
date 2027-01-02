@@ -609,7 +609,7 @@ export const json: Backend<Ready> = {
       "/api/torrents/metrics",
       ({ bucketDuration, lastSeconds, source }) => ({
         bucket: bucketDuration,
-        from: secondsAgo(lastSeconds),
+        from: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
         source: source ? [source] : undefined,
       }),
       ({ buckets, sources }) => ({
