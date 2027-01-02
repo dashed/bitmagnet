@@ -281,6 +281,11 @@ fn parse_stop_reason(name: &str) -> StopReason {
 }
 
 fn main() -> io::Result<()> {
+    // `cargo test` runs `harness = false` tests too. Only `drive-effects-runtime.sh` talks to it.
+    if std::env::var_os("EFFECTS_SPOCK_DRIVE").is_none() {
+        println!("EFFECTS_SPOCK_DRIVE not set: run by spock test");
+        return Ok(());
+    }
     let bug = std::env::args()
         .skip(1)
         .find_map(|arg| arg.strip_prefix("--bug=").map(str::to_owned));

@@ -276,6 +276,7 @@ jobs:
           cargo test --release -p bitmagnet-fts --lib -- --ignored
           cargo test --release -p bitmagnet-processor --lib -- --ignored
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
+          cargo test --release -p bitmagnet-effects --test effects_ephyra -- --ignored
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
       - uses: ./.github/actions/lean
@@ -2110,6 +2111,7 @@ jobs:
         id: ready
         run: |
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
+          cargo test --no-run -p bitmagnet-effects --test conformance
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --lib --test pipeline_pg --test save_pg
           cargo test --no-run -p bitmagnet-importer --test import_pg
@@ -2186,6 +2188,7 @@ jobs:
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" \
             cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
+          cargo test -p bitmagnet-effects --test conformance -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader -- --include-ignored --test-threads=1
           exit "${failed:-0}"
       - name: Save batches with the Rust crawler, and compare their rows with those of Go's

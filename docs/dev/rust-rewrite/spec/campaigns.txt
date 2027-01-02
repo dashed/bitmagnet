@@ -648,6 +648,23 @@ inductive stage_tuner::any_size~ForgetsAFailure    refused Decision::propose sat
 inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisfies Decision::only_a_better_split_is_kept
 inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
+model effects_runtime::effects_runtime                                    ok
+model effects_runtime::effects_liveness                                   ok
+model effects_runtime::driven                                             ok
+model effects_runtime::bug_allows_unauthorized_cap                        invariant State::only_authorized_active
+model effects_runtime::bug_overflows_permit_budget                        invariant State::budget_bounds
+model effects_runtime::bug_retries_after_drain                            invariant State::no_retry_while_draining
+model effects_runtime::bug_treats_uncertain_as_succeeded                  invariant State::uncertain_never_succeeded
+model effects_runtime::bug_clean_exit_with_abandoned                      invariant State::clean_exit_sound
+model effects_runtime::bug_escalates_attenuated_caps                      invariant State::caps_never_escalate
+inductive effects_runtime::effects_unbounded                              proved 432 obligations
+inductive effects_runtime::effects_unbounded~AllowsUnauthorizedCap        refused State::submit_admit preserves State::ind_inv#4
+inductive effects_runtime::effects_unbounded~OverflowsPermitBudget        refused State::submit_admit preserves State::ind_inv#2
+inductive effects_runtime::effects_unbounded~RetriesAfterDrain            refused State::settle_retry preserves State::ind_inv#5
+inductive effects_runtime::effects_unbounded~TreatsUncertainAsSucceeded   refused State::settle_uncertain preserves State::ind_inv#6
+inductive effects_runtime::effects_unbounded~CleanExitWithAbandoned       refused State::finish preserves State::ind_inv#7
+inductive effects_runtime::effects_unbounded~EscalatesAttenuatedCaps      refused State::attenuate_caps preserves State::ind_inv#3, State::attenuate_caps satisfies State::monotonic_caps_and_counters
+
 model program_frame::program                                              ok
 model program_frame::once_it_works                                        ok
 model program_frame::cuts_a_client                                        ok in only 7 states
@@ -1383,6 +1400,14 @@ chart blob_rewrite_placement/bug_mixed_version_reader_crash    invariant Readers
 chart blob_rewrite_placement/bug_corrupt_interrupted_rewrite   invariant NoPartialRewriteExposed
 chart blob_rewrite_placement/bug_never_notifies_follower       liveness FollowerCatchesUp
 
+chart effects_runtime/effects_runtime               ok
+chart effects_runtime/liveness                      ok
+chart effects_runtime/bug_unauthorized_cap          invariant OnlyAuthorizedActive
+chart effects_runtime/bug_overflow_permits          invariant BudgetBounds
+chart effects_runtime/bug_retry_after_drain         invariant NoRetryWhileDraining
+chart effects_runtime/bug_uncertain_as_succeeded    invariant UncertainNeverSucceeded
+chart effects_runtime/bug_clean_with_abandoned      invariant CleanExitSound
+
 [drive-pg]
 
 tool spock  0.18.0
@@ -1860,6 +1885,11 @@ driver torznab_feed::a_query_ends_with_its_client       works  ok in 40 runs, 4 
 driver torznab_feed::a_request_ends_at_its_limit        waits  ok in 40 runs, 4 of 4 actions
 driver torznab_newest::the_newest                       works  ok in 40 runs, 4 of 4 actions
 
+driver effects_runtime::real_effects_runtime          works  ok in 40 runs, 12 of 12 actions
+driver effects_runtime::bug_driver_refuses_everything works  refused_enabled at State::submit_refuse
+driver effects_runtime::bug_driver_escalates_caps     works  diverges at State::attenuate_caps in granted
+driver effects_runtime::bug_driver_leaks_permits      works  diverges at State::settle_succeeded in permits_held
+
 [test-pg]
 
 # spock trace: runs of the Go queue server and the Rust worker, against the models named
@@ -2298,6 +2328,10 @@ test import_pg::cases::the_same_file_again_changes_nothing_and_asks_for_nothing 
 test import_pg::cases::the_wrong_file_ends_soon_and_not_every_line_is_named           ok
 test import_pg::cases::without_a_job_only_the_unchanged_line_is_saved                 ok
 
+test conformance::conformance_clean_shutdown_and_traced_handler                       ok
+test conformance::conformance_bracket_runs_cleanup_even_during_drain                  ok
+test conformance::conformance_retry_with_capability_revocation_and_uncertain_abort    ok
+
 [drive-pg]
 
 test importer.test::TestGroupsAreSaved                                                ok
@@ -2426,6 +2460,22 @@ generated one_each_conformance  passed 48 tests, seed 20261231
     reached offer_to_any waited; producer excluded occupied addresses; queued node dropped from table
     reached waiting offer gave up; worker finished query; worker started query
 
+generated effects_runtime_oracle  passed 1200 tests, seed 42
+    reached aborted in-flight; admitted; attenuated caps; began drain; bracket ran
+    reached clean exit; cleanup while draining; refused budget; refused draining
+    reached refused invalid permit; refused missing cap; refused stopped; retried
+    reached retry blocked by revoked cap; settled; unclean exit; unknown settle
+generated effects_runtime_oracle::unauthorized_cap        failed 0 tests, seed 1337
+    because unauthorized capability admitted
+generated effects_runtime_oracle::overflow_permits        failed 0 tests, seed 1337
+    because permit or budget limit overflowed
+generated effects_runtime_oracle::retry_after_drain       failed 0 tests, seed 1337
+    because retried effect while draining
+generated effects_runtime_oracle::uncertain_as_succeeded  failed 2 tests, seed 1337
+    because uncertain outcome counted as succeeded
+generated effects_runtime_oracle::clean_with_abandoned    failed 70 tests, seed 1337
+    because clean exit reported despite abandoned effects
+
 test bitmagnet_dht::node_lanes::conformance::one_each_conformance                                                               ok
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
@@ -2457,6 +2507,8 @@ test bitmagnet_dht_crawler::request_meta_info::histories::each_hash_gets_what_it
 test bitmagnet_dht::node_handover::campaign::handover_histories_conform_to_everystate_and_lean                                   ok
 test bitmagnet_dht_crawler::cached_blocked_torrents::campaign::cached_block_filter_histories_conform_to_everystate_and_lean      ok
 test bitmagnet_dht_crawler::pg_torrent_triage_lookup::sparse_identity::sparse_identity_histories_conform_to_lean                 ok
+test effects_ephyra::ephyra_effects_runtime_matches_oracle                                                                       ok
+test effects_ephyra::ephyra_catches_and_shrinks_five_planted_mutations                                                           ok
 
 [stores-pg]
 
@@ -3117,6 +3169,23 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_effects_core.abort_in_flight_marks_all_uncertain          Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.attenuate_caps_monotonic                     Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.begin_drain_first_reason_wins                Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.clean_exit_sound                             Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.new_initializes_running_and_empty            Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.retry_revalidates_authority                  Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.settle_preserves_conservation_and_bounds     Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.settle_uncertain_never_succeeds              Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.some_effect_completes_cleanly                Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.submit_enforces_budget_bounds                Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.submit_enforces_phase_fence                  Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.submit_preserves_conservation                Classical.choice, Quot.sound, propext
+proof bitmagnet_effects_core.submit_requires_capability                   Classical.choice, Quot.sound, propext
+refinement bitmagnet_effects_core.effects_every_history_refines_spec      Classical.choice, Quot.sound, propext
+refinement bitmagnet_effects_core.effects_init_refines_spec               Classical.choice, Quot.sound, propext
+refinement bitmagnet_effects_core.effects_step_refines_spec               Classical.choice, Quot.sound, propext
+
 proof bitmagnet_hash_rest.a_rest_has_a_reason                              Classical.choice, Quot.sound, propext
 proof bitmagnet_hash_rest.no_rest_is_longer_than_six_hours                 Classical.choice, Quot.sound, propext
 proof bitmagnet_hash_rest.the_last_two_bits_decide                         Classical.choice, Quot.sound, propext
@@ -3346,6 +3415,13 @@ harness bitmagnet_db::bounded::resting::proofs::resting_go_on_and_rollback_never
 harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error              3 covers
 harness bitmagnet_dht::compact::proofs::a_node_of_ipv4_in_a_list_of_ipv6_is_an_error            2 covers
 harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_error            2 covers
+
+harness bitmagnet_effects_core::kani_proofs::cap_mask_attenuation_is_monotonic_and_never_escalates     3 covers
+harness bitmagnet_effects_core::kani_proofs::draining_blocks_non_cleanup_and_stopped_blocks_all        3 covers
+harness bitmagnet_effects_core::kani_proofs::finish_clean_verdict_is_sound_and_abort_marks_uncertain   5 covers
+harness bitmagnet_effects_core::kani_proofs::retry_revalidates_phase_capability_and_budget             4 covers
+harness bitmagnet_effects_core::kani_proofs::settle_preserves_conservation_and_releases_permits        5 covers
+harness bitmagnet_effects_core::kani_proofs::submit_enforces_capability_and_budget_bounds              4 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers

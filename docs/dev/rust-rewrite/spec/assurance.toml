@@ -29,6 +29,7 @@
 #   bypasses         known ways around the owner
 
 [unused]
+"bitmagnet-effects/src/sim.rs" = "Deterministic in-memory effect handler for unit tests, Spock drivers, and Ephyra campaigns."
 "bitmagnet-graphql/src/normalize.rs" = "For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44)."
 
 # ---- What the crawler decides, and no guarantee is about ----
@@ -118,6 +119,11 @@ program = "bitmagnet-dht-crawler-app"
 "bitmagnet-db/src/bounded/resting.rs" = "The queue worker sets aside a claim transaction. The crawler claims no jobs."
 "bitmagnet-db/src/racer.rs" = "Reads with two statements, see `second-statement`. The crawler has no such read."
 "bitmagnet-db/src/reader.rs" = "The crawler uses ordinary reads here. Only the reader that can try a second statement uses `Snapshot::attempt`."
+"bitmagnet-effects-core/src/lib.rs" = "Of the effects runtime, see `effects-runtime`. The crawler adds jobs and runs no batch effect worker."
+"bitmagnet-effects/src/handler.rs" = "Handler trait and outcome types for `effects-runtime`. The crawler runs no batch effect worker."
+"bitmagnet-effects/src/program.rs" = "Composable effect programs and brackets for `effects-runtime`. The crawler runs no batch effect worker."
+"bitmagnet-effects/src/runtime.rs" = "Of the effects runtime, see `effects-runtime`. The crawler adds jobs and runs no batch effect worker."
+"bitmagnet-effects/src/trace.rs" = "Spock/Everystate trace recording for `effects-runtime`. The crawler runs no batch effect worker."
 "bitmagnet-fts/src/lib.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-fts/src/tokenizer.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-job-plan/src/lib.rs" = "A worker decides the outcome of a claimed job. The crawler only adds jobs."
@@ -132,6 +138,7 @@ program = "bitmagnet-dht-crawler-app"
 "bitmagnet-queue/src/backoff.rs" = "Of the queue workers, see `backoff`. The crawler adds jobs and runs none."
 "bitmagnet-queue/src/batch.rs" = "A worker collects pages for a batch job. The crawler adds only `process_torrent` jobs."
 "bitmagnet-queue/src/batch_handler.rs" = "A worker plans a batch job. The crawler adds only `process_torrent` jobs."
+"bitmagnet-queue/src/batch_effects.rs" = "A worker executes batch job effects through `effects-runtime`. The crawler adds only `process_torrent` jobs."
 "bitmagnet-queue/src/batch_pg.rs" = "A worker reads a page for a batch job. The crawler adds only `process_torrent` jobs."
 "bitmagnet-queue/src/claim.rs" = "Of the queue workers, see `queue-one-owner`. The crawler adds jobs and runs none."
 "bitmagnet-queue/src/cleanup/sweep.rs" = "Of the queue workers, see `cleanup-sweep`. The crawler adds jobs and runs none."
@@ -249,6 +256,14 @@ next = "None. GraphQL keeps its gap, because it goes away with [#44](https://git
 instead_of = 'axum::serve\('
 left = ["bitmagnet-graphql/src/main.rs"]
 guarantees = ["program-end"]
+
+[[abstraction]]
+name = "A capability-gated effects runtime"
+owner = "bitmagnet-rs/crates/bitmagnet-effects/src/runtime.rs"
+rules_out = "An unauthorized effect, capability escalation, permit or dispatch budget overflow, retry after drain or revocation, uncertain work counted as succeeded, or clean exit with abandoned effects"
+state = "The pure `EffectKernel` in `bitmagnet-effects-core` is translated with Aeneas and proven at L5 (`Promises.lean` + Kani) and L6 (`Refinement.lean`) against an independent abstract specification. `EffectRuntime` wraps it with bracket cleanup, scoped attenuation, and Semguard's `effects-chokepoint` rule; `bitmagnet-queue::batch_effects` is its first production consumer."
+next = "Adopt `EffectRuntime` across additional queue and crawler side-effect boundaries."
+guarantees = ["effects-runtime"]
 
 [[abstraction]]
 name = "A decision without I/O"
@@ -3271,3 +3286,82 @@ needs = ["[#794](https://github.com/dashed/bitmagnet/issues/794)", "[#797](https
 "harness bitmagnet_storage_opt::file_filter::proofs::guarded_summary_never_decides_definitively_on_incomplete_or_non_current" = "Non-complete file lists and stale or absent summaries never yield a definitive `Yes`/`No` decision"
 "harness bitmagnet_storage_opt::file_filter::proofs::same_file_coupling_rejects_cross_file_extension_and_size_combination" = "Same-file matching never combines an extension from one file with a size from another file"
 "harness bitmagnet_storage_opt::file_filter::proofs::lower_bound_max_summary_matches_full_scan" = "Per-extension maximum size plus absent state answers every lower-bound query identically to a full scan"
+
+# ---- Effects system ----
+
+[[guarantee]]
+id = "effects-runtime"
+part = "Effects system"
+promise = "Every effect executes only with granted capabilities, bounded concurrency/permits/dispatches, phase-fenced drain/stop transitions, revalidated retries, exact conservation accounting, and sound clean-exit verdicts"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-effects-core/src/lib.rs",
+  "bitmagnet-rs/crates/bitmagnet-effects/src/runtime.rs",
+]
+spec = [
+  "docs/dev/rust-rewrite/spec/effects_runtime.spock",
+  "docs/dev/rust-rewrite/spec/effects_runtime/EffectsRuntime.tla",
+  "bitmagnet-proofs/EffectsCore/Spec.lean",
+]
+programs = ["bitmagnet-processor", "bitmagnet-queue"]
+rules = ["effects-chokepoint"]
+levels = [1, 2, 3, 4, 5, 6]
+evidence = [
+  "model effects_runtime::*",
+  "inductive effects_runtime::effects_unbounded*",
+  "chart effects_runtime/*",
+  "driver effects_runtime::*",
+  "generated effects_runtime_oracle*",
+  "test effects_ephyra::*",
+  "test conformance::*",
+  "proof bitmagnet_effects_core.*",
+  "refinement bitmagnet_effects_core.*",
+  "harness bitmagnet_effects_core::kani_proofs::*",
+]
+planted = ["planted/effects-core.toml", "kani_controls.py"]
+controls = "Six Spock negative-control models, six unbounded Z3 inductive flaw controls, five Everystate negative-control charts, three buggy Spock drivers, five Ephyra negative-control mutations, eight planted Rust bugs in `planted/effects-core.toml` breaking both L5 `Promises.lean` and L6 `Refinement.lean` plus unit/Ephyra tests, and six Kani planted-bug controls in `kani_controls.py`."
+state = "The pure `EffectKernel` state machine in `bitmagnet-effects-core` owns capability authorization, monotonic attenuation, permit/in-flight/dispatch budgets, lifecycle phase transitions (`Running -> Draining -> Stopped`), retry revalidation, exact fate conservation, and clean-exit verdicts. Aeneas translates it directly to Lean (`EffectsCore/Translated.lean`) where pinned `slean` proves 13 L5 theorems (`Promises.lean`) and 3 L6 forward-simulation/trace-refinement theorems (`Refinement.lean`) against an independent `Nat`-valued abstract specification (`Spec.lean`), alongside 6 bounded symbolic Kani harnesses. `EffectRuntime` wraps the kernel with bracketed cleanup, scoped attenuation, and trace recording; `batch_effects` routes batch job effects through it; and Semguard's `effects-chokepoint` rule prevents bypassing the runtime choke point."
+by_construction = "Every capability check, permit reservation, phase fence, retry authority revalidation, and conservation ledger update is owned exclusively by `EffectKernel` behind `EffectRuntime`, with Semguard's `effects-chokepoint` rule forbidding direct kernel or handler bypasses."
+bounds = "Lean L5/L6 proofs hold for all arbitrary capability masks, budgets, and finite operation histories subject to `u64` counter headroom (`HasRoom`), and Spock's `effects_unbounded` inductive proof covers unbounded budgets and capability sets for 2 slots. Finite Spock/Everystate models check 2 slots, 3 capabilities, and budgets up to 4 dispatches; Kani checks bounded 1-slot symbolic transitions; Ephyra checks 1,200 randomized histories up to length 24; Spock drivers check 40 runs of 30 steps exercising all 12 actions."
+missing = "Remaining side-effecting subsystems outside `batch_effects` have not yet migrated onto `EffectRuntime`; async handler cancellation and host I/O latency live outside the pure kernel model."
+change = "Additional subsystems migrate onto `EffectRuntime` through typed handlers and scoped capabilities."
+technique = "Spock safety/liveness + Z3 unbounded inductive proofs, Everystate TLA+ statecharts, Spock model-driven execution, Ephyra randomized history checking with shrinking, Semguard choke-point enforcement, Kani bounded symbolic verification, and Aeneas + pinned `slean` L5/L6 trace refinement."
+accept = "Zero `sorry`, zero non-standard axioms, zero bypasses of `effects-chokepoint`, and every planted bug refused for its predicted reason across Lean L5/L6, Kani, Ephyra, Spock, and Everystate."
+priority = "P0"
+target = 6
+[guarantee.runs]
+"generated effects_runtime_oracle*" = "EffectRuntime"
+"test effects_ephyra::*" = "EffectRuntime"
+"test conformance::*" = "EffectRuntime"
+[guarantee.states]
+"proof bitmagnet_effects_core.new_initializes_running_and_empty" = "`EffectKernel::new` initializes `Running`, empty active set, exact granted capabilities, and zeroed ledger without panic"
+"proof bitmagnet_effects_core.attenuate_caps_monotonic" = "`attenuate_caps` narrows capabilities monotonically (`granted' <= granted & allowed`) and never escalates"
+"proof bitmagnet_effects_core.submit_preserves_conservation" = "`submit` never panics/overflows and preserves exact fate conservation (`submitted = in_flight + succeeded + failed + cancelled + denied + uncertain`)"
+"proof bitmagnet_effects_core.submit_requires_capability" = "`submit` dispatches only when `granted.contains(spec.required_cap)`"
+"proof bitmagnet_effects_core.submit_enforces_phase_fence" = "`submit` refuses non-cleanup effects while `Draining` and refuses all effects while `Stopped`"
+"proof bitmagnet_effects_core.submit_enforces_budget_bounds" = "`submit` enforces `in_flight <= max_in_flight`, `permits_held <= max_permits`, `dispatched <= max_total_dispatched`, and `permits >= 1`"
+"proof bitmagnet_effects_core.settle_preserves_conservation_and_bounds" = "`settle` never panics/overflows and preserves conservation, budget bounds, and permit sum agreement"
+"proof bitmagnet_effects_core.retry_revalidates_authority" = "`settle(TransientFailed)` retries iff `Running`, `retryable`, `attempts < max_retries`, capability still granted, and dispatch/permit budget allows"
+"proof bitmagnet_effects_core.settle_uncertain_never_succeeds" = "`settle(Uncertain)` never increments `succeeded` and charges both `uncertain` and `abandoned`"
+"proof bitmagnet_effects_core.begin_drain_first_reason_wins" = "`begin_drain` latches the first stop reason from `Running` and ignores later drain calls"
+"proof bitmagnet_effects_core.abort_in_flight_marks_all_uncertain" = "`abort_in_flight` releases all active effects and permits and charges them to `uncertain` and `abandoned`"
+"proof bitmagnet_effects_core.clean_exit_sound" = "`finish` returns `Clean` iff stopped via `ExternalStop` with zero active, permits, abandoned, uncertain, and failed effects"
+"proof bitmagnet_effects_core.some_effect_completes_cleanly" = "Positive witness that a valid submission settles cleanly to `ExitVerdict::Clean` (non-vacuity)"
+"refinement bitmagnet_effects_core.effects_init_refines_spec" = "`EffectKernel::new` establishes the `Refines` simulation relation with `EffectsCore.Spec.init`"
+"refinement bitmagnet_effects_core.effects_step_refines_spec" = "Every translated `EffectKernel` operation simulates `EffectsCore.Spec.step` with identical observable decision and preserves `Refines`"
+"refinement bitmagnet_effects_core.effects_every_history_refines_spec" = "Every finite operation history on translated `EffectKernel` succeeds without panic/overflow, preserves `Refines`, and produces the exact observable trace of `EffectsCore.Spec.run`"
+"harness bitmagnet_effects_core::kani_proofs::cap_mask_attenuation_is_monotonic_and_never_escalates" = "Bounded symbolic Kani proof that `CapMask::attenuate` is monotonic and never authorizes ungranted capabilities"
+"harness bitmagnet_effects_core::kani_proofs::submit_enforces_capability_and_budget_bounds" = "Bounded symbolic Kani proof of capability gating, positive permits, budget bounds, and conservation on `submit`"
+"harness bitmagnet_effects_core::kani_proofs::draining_blocks_non_cleanup_and_stopped_blocks_all" = "Bounded symbolic Kani proof of first-reason drain latching, cleanup-only draining fence, and stopped refusal"
+"harness bitmagnet_effects_core::kani_proofs::settle_preserves_conservation_and_releases_permits" = "Bounded symbolic Kani proof that `settle` releases held permits, preserves conservation, and accounts `Uncertain` separately from `Succeeded`"
+"harness bitmagnet_effects_core::kani_proofs::retry_revalidates_phase_capability_and_budget" = "Bounded symbolic Kani proof that transient retry revalidates phase, retryable flag, retry ceiling, revoked capability, and dispatch budget"
+"harness bitmagnet_effects_core::kani_proofs::finish_clean_verdict_is_sound_and_abort_marks_uncertain" = "Bounded symbolic Kani proof that `abort_in_flight` marks uncertain/abandoned and `finish` returns `Clean` iff external stop with zero active/permits/abandoned/uncertain/failed"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-effects/src/runtime.rs" = "Runtime choke point wrapping `EffectKernel` with handlers, bracket cleanup, scoped attenuation, and trace recording; covered at L3 by `driver effects_runtime::*`, `generated effects_runtime_oracle*`, and `test conformance::*`, and at L4 by `rule effects-chokepoint`"
+[[guarantee.assumes]]
+what = "All side-effect execution routed through the effects system goes through `EffectRuntime` without bypassing `EffectKernel`"
+where = "bitmagnet-rs/crates/bitmagnet-effects/src/runtime.rs::EffectRuntime"
+watched = ["rule effects-chokepoint", "driver effects_runtime::real_effects_runtime"]
+[[guarantee.assumes]]
+what = "Total submissions, dispatches, retries, and active permit sums remain within `u64` headroom enforced by admission checks"
+where = "bitmagnet-rs/crates/bitmagnet-effects-core/src/lib.rs::EffectKernel"
+watched = ["planted/effects-core.toml: fits_add ignores permit weight delta and allows permit budget overflow", "proof bitmagnet_effects_core.submit_enforces_budget_bounds"]

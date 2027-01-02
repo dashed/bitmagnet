@@ -4,8 +4,8 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"
 
-bin="$(cargo build --quiet -p bitmagnet-effects --bin effects-driver \
+bin="$(cargo test -p bitmagnet-effects --test effects_driver --no-run \
   --message-format=json-render-diagnostics |
-  jq -er 'select(.target.name == "effects-driver") | .executable // empty')"
+  jq -er 'select(.target.name == "effects_driver") | .executable // empty')"
 
-exec "$bin" "$@"
+exec env EFFECTS_SPOCK_DRIVE=1 "$bin" "$@"

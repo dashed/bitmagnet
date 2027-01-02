@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// Read-only database access capability bit.
 pub const CAP_DB_READ: u32 = 1;
 /// Database mutation capability bit.

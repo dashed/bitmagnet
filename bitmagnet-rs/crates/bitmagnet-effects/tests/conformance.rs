@@ -85,6 +85,7 @@ fn everystate_model() -> Model<'static> {
 }
 
 #[test]
+#[ignore = "requires spock and everystate; run in test-pg"]
 fn conformance_clean_shutdown_and_traced_handler() {
     let sim = SimHandler::new(
         [HandlerOutcome::<&'static str, &'static str>::Succeeded(
@@ -119,6 +120,7 @@ fn conformance_clean_shutdown_and_traced_handler() {
 }
 
 #[test]
+#[ignore = "requires spock and everystate; run in test-pg"]
 fn conformance_bracket_runs_cleanup_even_during_drain() {
     let sim = SimHandler::new(
         [
@@ -183,6 +185,7 @@ fn conformance_bracket_runs_cleanup_even_during_drain() {
 }
 
 #[test]
+#[ignore = "requires spock and everystate; run in test-pg"]
 fn conformance_retry_with_capability_revocation_and_uncertain_abort() {
     // Trace 1: submit retryable -> transient retry -> revoke capability -> transient exhausted -> unclean stop
     let mut rt = EffectRuntime::with_tracing(spec_granted(), spec_budget(), ());

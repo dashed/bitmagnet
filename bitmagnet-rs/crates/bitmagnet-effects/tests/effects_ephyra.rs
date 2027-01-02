@@ -615,6 +615,7 @@ fn check_history(ops: Vec<Op>, mutation: Mutation) -> Result<Seen, Refusal> {
 }
 
 #[test]
+#[ignore = "Ephyra campaign; run in test-long"]
 fn ephyra_effects_runtime_matches_oracle() {
     let config = Config::default()
         .name("effects_runtime_oracle")
@@ -644,30 +645,31 @@ fn ephyra_effects_runtime_matches_oracle() {
 }
 
 #[test]
+#[ignore = "Ephyra negative-control campaign; run in test-long"]
 fn ephyra_catches_and_shrinks_five_planted_mutations() {
     let cases = [
         (
-            "unauthorized_cap",
+            "effects_runtime_oracle::unauthorized_cap",
             Mutation::AllowsUnauthorizedCap,
             "unauthorized capability admitted",
         ),
         (
-            "overflow_permits",
+            "effects_runtime_oracle::overflow_permits",
             Mutation::OverflowsPermitBudget,
             "permit or budget limit overflowed",
         ),
         (
-            "retry_after_drain",
+            "effects_runtime_oracle::retry_after_drain",
             Mutation::RetriesAfterDrain,
             "retried effect while draining",
         ),
         (
-            "uncertain_as_succeeded",
+            "effects_runtime_oracle::uncertain_as_succeeded",
             Mutation::TreatsUncertainAsSucceeded,
             "uncertain outcome counted as succeeded",
         ),
         (
-            "clean_with_abandoned",
+            "effects_runtime_oracle::clean_with_abandoned",
             Mutation::CleanExitWithAbandoned,
             "clean exit reported despite abandoned effects",
         ),

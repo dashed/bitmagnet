@@ -29,7 +29,16 @@ const MAX_RETRIES: Int;
 const MAX_SUBMIT_PERMITS: Int;
 const MAX_SUBMISSIONS: Int;
 
-// Planted-bug switches (all false in nominal models).
+// Planted-bug switches (all false in nominal models) and inductive flaw set.
+type Flaw =
+    | AllowsUnauthorizedCap
+    | OverflowsPermitBudget
+    | RetriesAfterDrain
+    | TreatsUncertainAsSucceeded
+    | CleanExitWithAbandoned
+    | EscalatesAttenuatedCaps
+
+const FLAWS: Set<Flaw>;
 const BUG_ALLOWS_UNAUTHORIZED_CAP: Bool;
 const BUG_OVERFLOWS_PERMIT_BUDGET: Bool;
 const BUG_RETRIES_AFTER_DRAIN: Bool;
@@ -134,18 +143,18 @@ impl State {
     fn budget_allows_submit(self, permits: Int) -> Bool {
         permits >= 1
         && self.in_flight < MAX_IN_FLIGHT
-        && (BUG_OVERFLOWS_PERMIT_BUDGET || self.permits_held + permits <= MAX_PERMITS)
+        && (BUG_OVERFLOWS_PERMIT_BUDGET || OverflowsPermitBudget in FLAWS || self.permits_held + permits <= MAX_PERMITS)
         && self.dispatched < MAX_TOTAL_DISPATCHED
     }
 
     fn can_admit(self, req_cap: Set<Cap>, permits: Int, is_cleanup: Bool) -> Bool {
         self.phase_allows_submit(is_cleanup)
-        && (BUG_ALLOWS_UNAUTHORIZED_CAP || self.cap_ok(req_cap))
+        && (BUG_ALLOWS_UNAUTHORIZED_CAP || AllowsUnauthorizedCap in FLAWS || self.cap_ok(req_cap))
         && self.budget_allows_submit(permits)
     }
 
     fn can_retry_slot(self, s: Slot) -> Bool {
-        (BUG_RETRIES_AFTER_DRAIN || self.phase == Running)
+        (BUG_RETRIES_AFTER_DRAIN || RetriesAfterDrain in FLAWS || self.phase == Running)
         && self.slot_retryable[s]
         && self.slot_attempts[s] < MAX_RETRIES
         && self.cap_ok(self.slot_cap[s])
@@ -157,7 +166,7 @@ impl State {
             && self.in_flight == 0
             && self.permits_held == 0
             && self.failed == 0
-            && (BUG_CLEAN_EXIT_WITH_ABANDONED || (self.abandoned == 0 && self.uncertain == 0))
+            && (BUG_CLEAN_EXIT_WITH_ABANDONED || CleanExitWithAbandoned in FLAWS || (self.abandoned == 0 && self.uncertain == 0))
         {
             Clean
         } else {
@@ -168,7 +177,7 @@ impl State {
     // ---- Actions ----
 
     action attenuate_caps(self, allowed: Set<Cap>) -> State {
-        let next_granted = if BUG_ESCALATES_ATTENUATED_CAPS {
+        let next_granted = if BUG_ESCALATES_ATTENUATED_CAPS || EscalatesAttenuatedCaps in FLAWS {
             self.granted | allowed
         } else {
             self.granted & allowed
@@ -298,7 +307,7 @@ impl State {
 
     action settle_uncertain(self, s: Slot) -> State {
         require self.slot_used[s];
-        if BUG_TREATS_UNCERTAIN_AS_SUCCEEDED {
+        if BUG_TREATS_UNCERTAIN_AS_SUCCEEDED || TreatsUncertainAsSucceeded in FLAWS {
             Self {
                 ..self,
                 in_flight: self.in_flight - 1,
@@ -572,6 +581,7 @@ model effects_runtime {
     const MAX_RETRIES = 1;
     const MAX_SUBMIT_PERMITS = 2;
     const MAX_SUBMISSIONS = 3;
+    const FLAWS = {};
     const BUG_ALLOWS_UNAUTHORIZED_CAP = false;
     const BUG_OVERFLOWS_PERMIT_BUDGET = false;
     const BUG_RETRIES_AFTER_DRAIN = false;
@@ -636,6 +646,7 @@ model effects_liveness {
 
 model effects_unbounded {
     type Slot = {S1, S2};
+    const FLAWS = {};
     const BUG_ALLOWS_UNAUTHORIZED_CAP = false;
     const BUG_OVERFLOWS_PERMIT_BUDGET = false;
     const BUG_RETRIES_AFTER_DRAIN = false;

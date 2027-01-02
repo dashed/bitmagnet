@@ -17,9 +17,9 @@ serde_json = { workspace = true }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
-[[bin]]
-name = "effects-driver"
-path = "src/bin/effects_driver.rs"
+[[test]]
+name = "effects_driver"
+harness = false
 
 [lints]
 workspace = true
