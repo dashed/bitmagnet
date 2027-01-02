@@ -16,7 +16,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection as _, PgConnection, Row as _};
 
-use super::database::Database;
+use super::database::{hex, Database};
 
 /// Current production secondary lookup (`OTHER_HASH_SQL` in `pg_torrent_triage_lookup.rs`).
 const FULL_OTHER_HASH_SQL: &str = "\
@@ -140,6 +140,17 @@ fn collect_plan_metrics(node: &Value, metrics: &mut PlanMetrics) {
     }
 }
 
+fn bytea_array_literal(hashes: &[InfoHash]) -> String {
+    if hashes.is_empty() {
+        return "ARRAY[]::bytea[]".to_owned();
+    }
+    let elements: Vec<String> = hashes
+        .iter()
+        .map(|h| format!("decode('{}', 'hex')", hex(*h)))
+        .collect();
+    format!("ARRAY[{}]::bytea[]", elements.join(", "))
+}
+
 async fn explain_prepared_generic(
     conn: &mut PgConnection,
     stmt_name: &str,
@@ -154,11 +165,14 @@ async fn explain_prepared_generic(
     .await
     .expect("prepare generic statement");
 
+    // PostgreSQL's `EXPLAIN ... EXECUTE` utility statement does not accept extended-protocol
+    // `$1` parameter references, so pass the batch as a typed `bytea[]` literal while keeping
+    // the prepared generic plan under `plan_cache_mode = force_generic_plan`.
+    let arg_literal = bytea_array_literal(batch);
     let explain_sql =
-        format!("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) EXECUTE {stmt_name}($1::bytea[])");
+        format!("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) EXECUTE {stmt_name}({arg_literal})");
     let started = Instant::now();
     let raw: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain_sql))
-        .bind(bindings(batch))
         .fetch_one(&mut *conn)
         .await
         .expect("explain analyze");
