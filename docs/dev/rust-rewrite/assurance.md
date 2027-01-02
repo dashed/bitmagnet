@@ -43,7 +43,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Discovered nodes from `get_peers`, `scrape`, and `sample_infohashes` replies never block worker slots, stay within a bounded concurrency limit, account for every offered node once, and drain on shutdown](#node-handover) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Triage probes an in-memory blocked-torrents Bloom snapshot strictly within its capture-time TTL with zero database queries, discards and fails closed on slow reads that arrive already past TTL, preserves every locally committed block across concurrent stale refreshes and cap-overflow evictions, never pollutes the cache on failed writes, and fails closed on refresh errors](#cached-block-filter) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
-| DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
+| DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the measured proportions 2,784 : 236 : 1,569](#stage-places) | L3 | L3 | P2 |
 | DHT crawler | [For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current](#triage-row) | L5 | L5 | P1 |
 | DHT crawler | [Keep the first source for each identity, reject a foreign filter result as a whole and match the last row to each distinct permitted identity](#triage-batch) | L5 | L5 | P1 |
 | DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2, L5 | L5 | P2 |
@@ -496,18 +496,18 @@ Whatever budget and stages it is given, the split stays within the budget, each 
 
 ### stage-places
 
-If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4.
+If a budget is set, the crawler's three stages have the places that the split gives them, for the measured proportions 2,784 : 236 : 1,569.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`stage-places`](../../../bitmagnet-rs/.semguard/rules/stage-places.dl); `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
 - **Ways around it:** none known
-- **Now:** L3. The command line tests read back the limits for sampling, finding peers and requesting metadata. They check that the chosen rate fits, the next whole rate per four ticks does not, and no stage has more places than the rate needs. Other settings have to stay the same. Without a budget, each stage gets its Go default or an explicit limit. A budget and an explicit stage limit together are refused.
+- **Now:** L3. The command line tests read back the limits for sampling, finding peers and requesting metadata. They check that the chosen brake rate fits, no strictly faster split fits in the budget, and no stage has more places than that rate needs. Other settings have to stay the same. Without a budget, each stage gets its Go default (1 : 2 : 4) or an explicit limit. A budget and an explicit stage limit together are refused.
 - **Evidence:** `test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges`, `test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages`, `generated crawler_places`
-- **Refused:** 2 bugs planted in the code by [`planted/stage-places.toml`](spec/planted/stage-places.toml), when somebody starts them
-- **About the controls:** The edge cases catch a swap and equal holding times in `stage_places.rs`. They also catch an ignored budget in `app_config.rs`.
-- **Bounds:** 19 budgets at scale 1, including 0 and the largest u64. The generated test tries 1,000 pairs, with budgets drawn across the u64 range and scaling factors from 1 to 100. Separate tests compare the defaults with Go's numbers for 20,000 scaling factors.
-- **Missing:** The tests stop at the configuration of each stage. They do not measure how many places a running worker uses. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes.
+- **Refused:** 3 bugs planted in the code by [`planted/stage-places.toml`](spec/planted/stage-places.toml), when somebody starts them
+- **About the controls:** The edge cases catch a swap, equal holding times, and falling back to Go's provisional proportions in `stage_places.rs`. They also catch an ignored budget in `app_config.rs`.
+- **Bounds:** 24 budgets at scale 1, including 0, 4,589..=4,591, 8,000, 10,000 and the largest u64. The generated test tries 1,000 pairs, with budgets drawn across small edges, the exact-proportion boundary (4,588..=4,592), 0..=10,000 and the u64 range, and scaling factors from 1 to 100. Separate tests compare the defaults with Go's numbers for 20,000 scaling factors.
+- **Missing:** The tests stop at the configuration of each stage. They do not measure how many places a running worker uses. The measured proportions (2,784 : 236 : 1,569 slot-seconds per saved torrent) are a static snapshot from a 12.1-hour steady-state run rather than an online adaptive split, and no stage has a rate limit set.
 - **Architecture:** Done: one file makes the numbers of all three stages.
 - **Way to L3:** A driver that builds the crawler's configuration from settings, and compares the places of each stage with the proven split.
 - **Done when:** The driver runs in CI, and two stages that get each other's part, a wrong proportion and a budget that is ignored are each refused.

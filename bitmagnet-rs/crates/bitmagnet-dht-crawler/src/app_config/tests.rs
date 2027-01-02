@@ -805,7 +805,9 @@ fn a_budget_replaces_the_places_of_three_stages_and_nothing_else() {
     assert_eq!(today, [100, 200, 400]);
 
     for (setting, number, expected) in [
-        ("--dht-crawler-places", "1000", [143, 286, 571]),
+        ("--dht-crawler-places", "1000", [606, 52, 342]),
+        ("--dht-crawler-places", "4589", [2_784, 236, 1_569]),
+        ("--dht-crawler-places", "8000", [4_853, 412, 2_735]),
         ("--dht-crawler-places", "3", [1, 1, 1]),
         ("--dht-crawler-sample-infohashes-places", "7", [7, 200, 400]),
         ("--dht-crawler-get-peers-places", "7", [100, 7, 400]),
