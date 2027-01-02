@@ -206,10 +206,14 @@ func TestBackfillExtensionsRepairsStaleProjectionsAndBumpsUpdatedAt(t *testing.T
 	db := databasetest.Open(t, databasetest.New(t, "extfix_stale_proj"))
 	q := dao.Use(db)
 
-	var lcCtype, lcCollate string
-	require.NoError(t, db.Raw("SHOW lc_ctype").Scan(&lcCtype).Error)
-	require.NoError(t, db.Raw("SHOW lc_collate").Scan(&lcCollate).Error)
-	t.Logf("PostgreSQL locale: lc_ctype=%q lc_collate=%q", lcCtype, lcCollate)
+	var locale struct {
+		DatCollate string `gorm:"column:datcollate"`
+		DatCtype   string `gorm:"column:datctype"`
+	}
+	require.NoError(t, db.Raw(
+		"SELECT datcollate, datctype FROM pg_database WHERE datname = current_database()",
+	).Scan(&locale).Error)
+	t.Logf("PostgreSQL locale: datctype=%q datcollate=%q", locale.DatCtype, locale.DatCollate)
 
 	staleBlob := encodeLegacy(t, []legacyFile{{Index: 0, Path: "clip.mp4", Extension: "avi", Size: 2048}})
 	controlBlob := encodeLegacy(t, []legacyFile{{Index: 0, Path: "clip.mp4", Extension: "mp4", Size: 2048}})

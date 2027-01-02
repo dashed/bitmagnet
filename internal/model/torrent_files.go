@@ -41,12 +41,6 @@ func FileExtensionFromPath(path string) NullString {
 	return NullString{}
 }
 
-// EffectiveExtension returns the canonical path-derived extension for a file,
-// ignoring any empty or stale stored Extension field.
-func (f TorrentFile) EffectiveExtension() NullString {
-	return FileExtensionFromPath(f.Path)
-}
-
 func fileTypeFromPath(path string) NullFileType {
 	extension := FileExtensionFromPath(path)
 	if extension.Valid {

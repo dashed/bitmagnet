@@ -150,7 +150,7 @@ func TestPlanRepair_RepairsStaleBlobJSONBAndSummaryIdempotently(t *testing.T) {
 	assert.True(t, plan.blobNeedsFix)
 	assert.True(t, plan.fileExtsNeedsFix)
 	assert.True(t, plan.summaryNeedsFix)
-	assert.Equal(t, `["mp4","srt"]`, plan.afterExtsJSON)
+	assert.JSONEq(t, `["mp4","srt"]`, plan.afterExtsJSON)
 	assert.True(t, plan.summary.HasVideo)
 	assert.False(t, plan.summary.HasAudio)
 	assert.True(t, plan.summary.HasSubtitle)
@@ -195,7 +195,7 @@ func TestPlanRepair_DetectsStaleJSONBWithCanonicalBlob(t *testing.T) {
 	assert.False(t, plan.blobNeedsFix)
 	assert.True(t, plan.fileExtsNeedsFix)
 	assert.False(t, plan.summaryNeedsFix)
-	assert.Equal(t, `["mp4"]`, plan.afterExtsJSON)
+	assert.JSONEq(t, `["mp4"]`, plan.afterExtsJSON)
 }
 
 func TestPlanRepair_DetectsStaleSummaryOrCompressedBytes(t *testing.T) {
@@ -297,7 +297,7 @@ func TestPlanRepair_SharedFixtureCorpus(t *testing.T) {
 			})
 			require.NoError(t, pErr)
 			require.True(t, needsFix)
-			assert.Equal(t, wantJSON, plan.afterExtsJSON)
+			assert.JSONEq(t, wantJSON, plan.afterExtsJSON)
 			assert.Equal(t, c.BlobE != c.ExpectedExtension, plan.blobNeedsFix)
 			assert.True(t, plan.fileExtsNeedsFix)
 			assert.True(t, plan.summaryNeedsFix)

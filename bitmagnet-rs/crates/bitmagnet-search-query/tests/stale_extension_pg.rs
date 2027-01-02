@@ -32,15 +32,13 @@ async fn sql_and_jsonb_extension_filters_agree_under_recorded_locale() {
     let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("BITMAGNET_POSTGRES_DSN");
     let pool = PgPool::connect(&dsn).await.expect("connect to postgres");
 
-    let lc_ctype: String = sqlx::query_scalar("SHOW lc_ctype")
-        .fetch_one(&pool)
-        .await
-        .expect("SHOW lc_ctype");
-    let lc_collate: String = sqlx::query_scalar("SHOW lc_collate")
-        .fetch_one(&pool)
-        .await
-        .expect("SHOW lc_collate");
-    eprintln!("recorded PostgreSQL locale: lc_ctype={lc_ctype:?} lc_collate={lc_collate:?}");
+    let (lc_collate, lc_ctype): (String, String) = sqlx::query_as(
+        "SELECT datcollate, datctype FROM pg_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query database locale");
+    eprintln!("recorded PostgreSQL locale: datctype={lc_ctype:?} datcollate={lc_collate:?}");
     let is_c_locale = lc_ctype.eq_ignore_ascii_case("C") || lc_ctype.eq_ignore_ascii_case("POSIX");
 
     let doc: serde_json::Value = serde_json::from_str(FIXTURES_JSON).expect("parse fixtures");
