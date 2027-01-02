@@ -2823,6 +2823,17 @@ theorem Bitmagnet.StorageOpt.ExactTopK.scanWithEarlyStop_unestablished_scans_all
 theorem Bitmagnet.StorageOpt.ExactTopK.tie_without_tiebreak_dominance_unsound               Quot.sound, propext
 theorem Bitmagnet.StorageOpt.ExactTopK.topKFold_eq_fullSort_take                            Quot.sound, propext
 theorem Bitmagnet.StorageOpt.ExactTopK.unestablished_bound_never_stops                      Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.count_sum_min_max_insufficient                      no axioms
+theorem Bitmagnet.StorageOpt.FileFilter.cross_file_ext_size_rejected                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.lowerBound_max_minimal                              Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.lowerBound_max_sufficient                           Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.nonComplete_or_nonCurrent_never_definitive          no axioms
+theorem Bitmagnet.StorageOpt.FileFilter.range_exact_must_distinguish_subsets                Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.singletonQuery_iff_mem                              Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.triState_fallback_exact                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.triState_no_sound                                   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.triState_no_unnecessary_fallback                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.FileFilter.triState_yes_sound                                  Classical.choice, Quot.sound, propext
 
 # The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests, seed 20261224
@@ -2874,6 +2885,15 @@ generated exact_top_k_conformance  passed 1000 tests, seed 20260806
     reached stopped early with score_only; stopped early with with_tie
     reached tie on last row of page; unestablished bound scanned all
     reached winning older hit outside newest-N; zero filtered results
+generated storage_opt_file_filter_lean  passed 2000 tests, seed 20261224
+    reached empty extension queried; empty known complete list; fallback on boundary straddle
+    reached fallback on incomplete evidence AbsentByPolicy
+    reached fallback on incomplete evidence Damaged; fallback on incomplete evidence Missing
+    reached fallback on incomplete evidence Partial; fallback on incomplete evidence Stale
+    reached fallback on missing summary; fallback on out of domain size
+    reached fallback on stale summary; full list definitive false; full list definitive true
+    reached full list unavailable; summary decided no; summary decided yes
+    reached unicode path evaluated
 
 # Each weaker rule's run, against the real code, and what a vacuum does to the versions.
 test bitmagnet_blocking::versions::beside_lean::each_step_is_as_in_the_lean_definition  ok
@@ -3367,6 +3387,11 @@ harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_withou
 harness bitmagnet_processor::worker::proofs::abstain_reason_lasts_only_for_sole_resolver                 3 covers
 harness bitmagnet_processor::worker::proofs::plan_stop_never_refuses_transient_or_sole_cancellation      5 covers
 harness bitmagnet_processor::worker::proofs::unknown_commit_and_worker_stops_never_lose_torrents         4 covers
+
+harness bitmagnet_storage_opt::file_filter::proofs::bitmask_tri_state_is_sound_and_never_falls_back_unnecessarily         3 covers
+harness bitmagnet_storage_opt::file_filter::proofs::guarded_summary_never_decides_definitively_on_incomplete_or_non_current  5 covers
+harness bitmagnet_storage_opt::file_filter::proofs::lower_bound_max_summary_matches_full_scan                             3 covers
+harness bitmagnet_storage_opt::file_filter::proofs::same_file_coupling_rejects_cross_file_extension_and_size_combination  2 covers
 
 # In webui-react-client.yml.
 [drive-webui]

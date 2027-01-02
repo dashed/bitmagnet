@@ -2587,11 +2587,13 @@ jobs:
           BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
           BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
           BITMAGNET_LEAN_EXACT_TOP_K: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/exact-top-k
+          BITMAGNET_LEAN_FILE_FILTER_ORACLE: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/file-filter-oracle
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
           cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored --nocapture
           cargo test -p bitmagnet-search-query --test lean_exact_top_k -- --ignored --nocapture
+          cargo test -p bitmagnet-storage-opt --test lean_file_filter -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict

@@ -75,6 +75,7 @@ ROUTE = "bitmagnet-service", "src/route.rs", "route::proofs"
 BEST = "bitmagnet-search", "src/best.rs", "best::proofs"
 FOLLOW = "bitmagnet-search", "src/follow.rs", "follow::proofs"
 WRITER = "bitmagnet-search", "src/writer.rs", "writer::proofs"
+STORAGE_OPT = "bitmagnet-storage-opt", "src/file_filter.rs", "file_filter::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1455,6 +1456,33 @@ CONTROLS = {
          "distinct IPv6 scope_ids must remain distinct",
          ("            SocketAddr::V6(addr) => Self::V6 {\n                ip: *addr.ip(),\n                scope_id: addr.scope_id(),\n            },",
           "            SocketAddr::V6(addr) => Self::V6 {\n                ip: *addr.ip(),\n                scope_id: 0,\n            },")),
+    ],
+    STORAGE_OPT: [
+        ("suppresses a legitimate Yes as No",
+         "bitmask_tri_state_is_sound_and_never_falls_back_unnecessarily",
+         "No must imply full scan is false",
+         ("    if any_contained {\n        BitmaskDecision::Yes\n    } else if all_disjoint {",
+          "    if any_contained {\n        BitmaskDecision::No\n    } else if all_disjoint {")),
+        ("always falls back to Unknown even when uniquely determined",
+         "bitmask_tri_state_is_sound_and_never_falls_back_unnecessarily",
+         "every occupied group must have an element outside query on Unknown",
+         ("    if any_contained {\n        BitmaskDecision::Yes\n    } else if all_disjoint {\n        BitmaskDecision::No\n    } else {\n        BitmaskDecision::Unknown\n    }",
+          "    let _ = (any_contained, all_disjoint);\n    BitmaskDecision::Unknown")),
+        ("decides definitively on a stale summary",
+         "guarded_summary_never_decides_definitively_on_incomplete_or_non_current",
+         "stale summary must never decide definitively",
+         ("    match freshness {\n        SummaryFreshness::Stale => SummaryDecision::Unknown {\n            reason: FallbackReason::StaleSummary,\n        },\n        SummaryFreshness::Absent => SummaryDecision::Unknown {\n            reason: FallbackReason::MissingSummary,\n        },\n        SummaryFreshness::Current => match decide_bitmask(groups, k, occ_mask, query_mask) {",
+          "    match freshness {\n        SummaryFreshness::Stale => SummaryDecision::No,\n        SummaryFreshness::Absent => SummaryDecision::Unknown {\n            reason: FallbackReason::MissingSummary,\n        },\n        SummaryFreshness::Current => match decide_bitmask(groups, k, occ_mask, query_mask) {")),
+        ("combines extension from one file with size from another",
+         "same_file_coupling_rejects_cross_file_extension_and_size_combination",
+         "same-file matcher must never combine extension from one file with size from another",
+         ("    let a_ok = ext_a == query_ext && interval.contains(size_a);\n    let b_ok = ext_b == query_ext && interval.contains(size_b);\n    a_ok || b_ok",
+          "    (ext_a == query_ext || ext_b == query_ext) && (interval.contains(size_a) || interval.contains(size_b))")),
+        ("lower-bound check uses strict inequality instead of inclusive threshold",
+         "lower_bound_max_summary_matches_full_scan",
+         "max summary must answer every lower-bound query identically to full scan",
+         ("        Some(m) => threshold <= m,",
+          "        Some(m) => threshold < m,")),
     ],
 }
 
