@@ -26,7 +26,7 @@ var updateDHTCrawlerSoughtNodeIDParity = flag.Bool(
 	"rewrite the Rust DHT crawler shared sought-node-ID parity fixture",
 )
 
-const crawlerSoughtNodeIDFixtureSHA256 = "68cfd78b8b0d5fda18f4b81a40e11624f679164adb189cce5af827a84f4c6ebe"
+const crawlerSoughtNodeIDFixtureSHA256 = "b5aa03ef685b16cb967836fd072643ff6726b0d9ef765cd407c460864967a586"
 
 var crawlerSoughtNodeIDFixtureIDs = [...]string{
 	"production_shared_target_source_contract",

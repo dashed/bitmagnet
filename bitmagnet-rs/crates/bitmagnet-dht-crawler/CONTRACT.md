@@ -76,7 +76,7 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `ea6a35df3c02493c1c2a84ae2be2ee66e2e108ae2d3fd332924c57248beb5baa`.
+is `3faa02487377e6e1579fdbd4d30f6986d245943a9659967a8067ece0b71d972f`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
@@ -197,10 +197,7 @@ An error of the deletion goes to the worker as it is.
 
 ### Rights in the database
 
-The crawler needs the rights in `testdata/roles/dht_crawler.sql` and no others. The program contains that
-file. When it starts, after the check of the migration and before it binds a socket, it asks PostgreSQL for
-each of them (`bitmagnet_db::check_rights`), and ends with a list of all that are missing. Its role may have
-more.
+In `dual_write` mode (default), the crawler needs the rights in `testdata/roles/dht_crawler.sql` and no others. In `blob_only` mode (`--dht-crawler-file-list-write-mode=blob_only`), the crawler never writes to `torrent_files` and checks `testdata/roles/dht_crawler_blob_only.sql` instead so it can run on schemas where `public.torrent_files` has been dropped while `dual_write` binaries fail fast. The program contains both files. When it starts, after the check of the migration and before it binds a socket, it asks PostgreSQL for each of them (`bitmagnet_db::check_rights`), and ends with a list of all that are missing. Its role may have more.
 
 The filter of blocked torrents is a large object, and those have no rights by name:
 
@@ -276,9 +273,7 @@ full-v2 key, but it still reserves its exact requested primary and scrape
 candidate before it counts as `projection_failed`. Successful projections preserve
 the default limit of 100 files, optional pieces policy, nullable blob and file
 extension semantics, DHT source association, and 100-hash classifier jobs with
-a 60-second delay. Blob encoding failure retains the relational projection and
-classifier group while leaving blob, file extensions, and compressed byte
-count null.
+a 60-second delay. Blob encoding failure in `DualWrite` mode retains the relational `torrent_files` projection, `torrent_file_summary` (with `compressed_bytes = NULL`), consistent `torrents.file_extensions` JSONB projection, and same-transaction classifier group while leaving `files_data` null. In `BlobOnly` mode, blob encoding failure refuses that torrent atomically without writing, acknowledging, or scraping it, preserving prior committed state and unaffected batch siblings.
 
 A list of files is saved whole or not at all. A torrent with more files than
 `save_files_threshold` has the status `over_threshold` and its number of files, but
@@ -537,10 +532,13 @@ The SQL conflict policy is source-derived from Go:
   `created_at`.
 
 Hashes are bound directly as 20- or 32-byte `bytea`. `files_data = None` binds
-SQL `NULL`. Blob and extension presence must agree: `None`/`None` is the
-blob-unavailable state, and `Some`/`Some` is the blob-available state. Both a
-missing and a present-empty `file_extensions` vector encode as JSON `[]`, while
-nonempty values encode as a JSON array and never JSON null.
+SQL `NULL`. In `DualWrite` mode, a `Multi` row must carry either `files_data` or
+legacy `torrent_files` rows alongside its consistent `file_extensions` and
+`torrent_file_summary`. In `BlobOnly` mode, `torrent_files` rows are forbidden
+and every `Multi` row must carry a nonempty `files_data` blob with matching
+`file_extensions` and `summary.compressed_bytes`. Both a missing and a
+present-empty `file_extensions` vector encode as JSON `[]`, while nonempty
+values encode as a JSON array and never JSON null.
 The jobs have to be plain `process_torrent` jobs as the planner makes them, which
 `bitmagnet-queue` checks when it is asked for them.
 
@@ -1280,7 +1278,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`b45962149afb823c9ba8c89080b204cccef9c4b3dad552e1eba5206f719db51e`.
+`9374be7609f3e80ba6d128db2334eab5c35bea53c58a39d87a387e11596ccdb2`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1620,7 +1618,7 @@ hashes that it took.
 Go oracle commit `6aece7ac7605507aaf5ccdcc9adf2497170b071d` generated
 `testdata/parity/dht/dht_crawler_info_hash_triage.jsonl`. The checked fixture's
 SHA-256 is
-`367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995`.
+`42416c231522f8bf107a67692540a7d0bd70916918bc4c35de630e6cff81d9ea`.
 It contains exactly seven ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`);
@@ -1644,11 +1642,11 @@ The source row binds exact SHA-256 values for fifteen live Go files:
 - `internal/database/dao/torrents_torrent_sources.gen.go`:
   `8efbb42ea9fa9aee021ef41528d0821600ebf703db8c76a4dc706a22e64ca31a`;
 - `internal/dhtcrawler/config.go`:
-  `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
+  `98b222144c0370ac31a5ae0351dee4a38a515023dc0166fdad9b4fbc0c7249b1`;
 - `internal/dhtcrawler/crawler.go`:
-  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
+  `251d35bab733fb8253dbbd6cff904fd14f4c2df9e16fee647627fb49f7fe1e3d`;
 - `internal/dhtcrawler/factory.go`:
-  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
+  `80ee4b10b2ef4959787c5a8204fe7d2d90e3949e0c06afb9639dcc21e3261f2a`;
 - `internal/dhtcrawler/infohash_triage.go`:
   `ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66`;
 - `internal/dhtcrawler/sample_infohashes.go`:
@@ -1722,7 +1720,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`ea6a35df3c02493c1c2a84ae2be2ee66e2e108ae2d3fd332924c57248beb5baa`.
+`3faa02487377e6e1579fdbd4d30f6986d245943a9659967a8067ece0b71d972f`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

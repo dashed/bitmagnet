@@ -9,6 +9,7 @@
 //! [`DhtPersistTorrentWorker`]: bitmagnet_dht_crawler::DhtPersistTorrentWorker
 //! [`QueueStore`]: bitmagnet_queue::QueueStore
 
+mod blob_durability;
 mod blocked;
 mod canonical;
 mod cases;

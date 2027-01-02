@@ -152,6 +152,7 @@ fn the_cost_is_above_the_memory() {
         let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
             save_pieces: true,
             save_files_threshold: 500_000,
+            ..DhtTorrentPlanConfig::default()
         });
         let existing = DhtResolvedExistingV2::new();
 

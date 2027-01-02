@@ -14,7 +14,7 @@ use crate::stage_places::StagePlaces;
 use crate::{
     DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamConfigError, DhtCrawlerDownstreamLaneConfig,
     DhtCrawlerObserveOnlyConfig, DhtInfoHashTriageConfig, DhtPeerWireMetaInfoRequesterConfig,
-    DhtPersistTorrentWorkerConfig, DhtTorrentPlanConfig,
+    DhtPersistTorrentWorkerConfig, DhtTorrentPlanConfig, FileListWriteMode,
 };
 
 /// Go's ordered `dht_crawler.bootstrap_nodes` default.
@@ -263,6 +263,25 @@ pub enum DhtCrawlerAppProjectionError {
     Downstream(DhtCrawlerDownstreamConfigError),
 }
 
+/// The words of `DHT_CRAWLER_FILE_LIST_WRITE_MODE`, separate from read-side feature flags.
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+enum FileListWriteModeArg {
+    /// Persist both `torrents.files_data` blobs and legacy `torrent_files` rows.
+    DualWrite,
+    /// Persist multi-file lists solely in `torrents.files_data` (never writing `torrent_files`).
+    BlobOnly,
+}
+
+impl FileListWriteModeArg {
+    const fn into_mode(self) -> FileListWriteMode {
+        match self {
+            Self::DualWrite => FileListWriteMode::DualWrite,
+            Self::BlobOnly => FileListWriteMode::BlobOnly,
+        }
+    }
+}
+
 /// The words of `DHT_CRAWLER_REST_FAILED_HASHES`.
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 #[value(rename_all = "snake_case")]
@@ -433,6 +452,15 @@ pub struct DhtCrawlerAppConfig {
     )]
     save_pieces: bool,
 
+    /// How multi-file lists are written (`dual_write` or `blob_only`), separate from read flags.
+    #[arg(
+        long = "dht-crawler-file-list-write-mode",
+        env = "DHT_CRAWLER_FILE_LIST_WRITE_MODE",
+        value_enum,
+        default_value_t = FileListWriteModeArg::DualWrite
+    )]
+    file_list_write_mode: FileListWriteModeArg,
+
     /// Minimum age before rescraping a known torrent, in Go duration syntax.
     /// Zero refreshes counts older than now. This writer rejects negative ages that Go accepts.
     #[arg(
@@ -570,6 +598,7 @@ impl DhtCrawlerAppConfig {
                 plan_config: DhtTorrentPlanConfig {
                     save_files_threshold: self.save_files_threshold,
                     save_pieces: self.save_pieces,
+                    file_list_write_mode: self.file_list_write_mode.into_mode(),
                 },
                 ..DhtPersistTorrentWorkerConfig::default()
             },
@@ -707,6 +736,11 @@ impl DhtCrawlerAppConfig {
     #[cfg(test)]
     pub(crate) const fn metainfo_encrypted_second_try(&self) -> bool {
         self.metainfo_encrypted_second_try
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn file_list_write_mode(&self) -> FileListWriteMode {
+        self.file_list_write_mode.into_mode()
     }
 }
 

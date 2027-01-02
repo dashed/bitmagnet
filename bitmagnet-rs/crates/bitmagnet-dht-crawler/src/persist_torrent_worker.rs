@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, InfoHash};
+use bitmagnet_model::BlobFile;
 use bitmagnet_save_plan::Lookup;
 
 use crate::batch_write::{self, Answer, DhtBatchWriter, Problem, Writes};
@@ -20,7 +21,7 @@ use crate::chunks::chunks;
 use crate::other_names::DhtOtherNameBlocker;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
-    DhtTorrentPlanner, DhtTorrentWrite,
+    DhtTorrentPlanner, DhtTorrentProjectionFailureReason, DhtTorrentWrite, FileListWriteMode,
 };
 use crate::questions::{DhtLookupError, Questions};
 use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
@@ -316,6 +317,7 @@ impl DhtPersistTorrentWorker {
         let stage = SaveTorrentStage {
             #[cfg(test)]
             before_plan: None,
+            blob_encoder: None,
             scrape: NextQueue::new(scrape),
             other_names,
             lookup,
@@ -343,6 +345,12 @@ impl DhtPersistTorrentWorker {
     #[cfg(test)]
     pub(super) fn before_plan(mut self, see: BeforePlan) -> Self {
         self.stage.before_plan = Some(see);
+        self
+    }
+
+    /// Override the blob encoder used during torrent planning (for deterministic durability tests).
+    pub fn with_blob_encoder(mut self, encoder: BlobEncoderHook) -> Self {
+        self.stage.blob_encoder = Some(encoder);
         self
     }
 
@@ -377,9 +385,13 @@ impl DhtPersistTorrentWorker {
 #[cfg(test)]
 type BeforePlan = Box<dyn Fn(&DhtPersistTorrentRequest) + Send + Sync>;
 
+/// Custom blob encoder hook for deterministic failure-injection tests.
+pub type BlobEncoderHook = Arc<dyn Fn(&[BlobFile]) -> Result<Vec<u8>, String> + Send + Sync>;
+
 struct SaveTorrentStage {
     #[cfg(test)]
     before_plan: Option<BeforePlan>,
+    blob_encoder: Option<BlobEncoderHook>,
     scrape: NextQueue<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     other_names: DhtOtherNameBlocker,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
@@ -406,11 +418,19 @@ impl Stage for SaveTorrentStage {
             batch.iter().for_each(see);
         }
         let existing = self.existing_v2(&batch).await;
-        let plan = self.planner.plan(&batch, &existing);
+        let plan = match &self.blob_encoder {
+            Some(encoder) => self
+                .planner
+                .plan_with_encoder(&batch, &existing, &mut |files| encoder(files)),
+            None => self.planner.plan(&batch, &existing),
+        };
         self.note(&plan);
         held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
         held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
         held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
+        if self.planner_refused_all_for_blob(&plan) {
+            return Rest::Leave(Why::CantBeSaved);
+        }
         let mut scrapes = plan.scrapes;
         let mut left_out = Vec::new();
         let rest = self
@@ -471,13 +491,33 @@ impl SaveTorrentStage {
         existing
     }
 
+    fn planner_refused_all_for_blob(&self, plan: &DhtTorrentPersistPlan) -> bool {
+        plan.torrents.is_empty()
+            && !plan.projection_failures.is_empty()
+            && plan.projection_failures.iter().all(|failure| {
+                failure.reason == DhtTorrentProjectionFailureReason::BlobEncodingFailed
+            })
+    }
+
     fn note(&self, plan: &DhtTorrentPersistPlan) {
         for failure in &plan.projection_failures {
-            tracing::warn!(
-                input_index = failure.input_index,
-                info_hash = %failure.info_hash,
-                "the metadata is of another torrent; the scrape is still made"
-            );
+            match failure.reason {
+                DhtTorrentProjectionFailureReason::WrongMetadata => {
+                    tracing::warn!(
+                        input_index = failure.input_index,
+                        info_hash = %failure.info_hash,
+                        "the metadata is of another torrent; the scrape is still made"
+                    );
+                }
+                DhtTorrentProjectionFailureReason::BlobEncodingFailed => {
+                    tracing::warn!(
+                        input_index = failure.input_index,
+                        info_hash = %failure.info_hash,
+                        mode = ?FileListWriteMode::BlobOnly,
+                        "refusing multi-file torrent atomically because blob encoding failed in blob-only mode"
+                    );
+                }
+            }
         }
         for diagnostic in &plan.diagnostics {
             let DhtTorrentPlanDiagnostic::BlobEncodingFailed {
@@ -486,7 +526,7 @@ impl SaveTorrentStage {
                 error,
             } = diagnostic;
             self.plans.blob_diagnostics.one();
-            tracing::warn!(input_index, %info_hash, %error, "the files of a torrent are only saved as rows");
+            tracing::warn!(input_index, %info_hash, %error, "blob encoding failed while planning torrent");
         }
     }
 }

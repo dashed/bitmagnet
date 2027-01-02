@@ -125,6 +125,34 @@ type Answer =
 // What it counts if it got no reply to a COMMIT, and has given up.
 const SILENCE_IS: Answer;
 
+// How multi-file lists are persisted, separate from read-side flags.
+type WriteMode =
+    | DualWrite
+    | BlobOnly
+
+const WRITE_MODE: WriteMode;
+
+// Deliberately broken behaviors for blob-write durability negative controls.
+type BlobBug =
+    | NoBlobBug
+    // Historical #800 bug: DualWrite fallback commits legacy rows with empty JSONB file_extensions.
+    | EmptyJsonbOnFallback
+    // BlobOnly bug: acknowledges and commits a multi-file torrent without a durable blob.
+    | OmitListOnBlobFailure
+    // Summary bug: commits a stale summary / compressed_bytes disagreeing with files_data.
+    | CommitStaleSummary
+
+const BLOB_BUG: BlobBug;
+
+// Durable file-list representation committed in PostgreSQL for each torrent.
+type StoredList =
+    | NoList
+    | BlobAndExt
+    | LegacyAndExt
+    | LegacyEmptyExt
+    | MissingList
+    | StaleSummary
+
 // The torrents that a job names, and how many other jobs were active for them when it was added.
 type Job = (Set<Torrent>, Nat);
 
@@ -187,6 +215,10 @@ struct State {
     #lost_while_stuck: Bool,
     // A batch was saved, or was about to be, without an answer about it.
     #went_on_unanswered: Bool,
+    // Committed file-list representation per torrent (ghost: only durability rules read it).
+    #stored_list: Map<Torrent, StoredList>,
+    // Torrents in each crawler's current batch whose blob encoding failed.
+    #pending_blob_failed: Map<Crawler, Set<Torrent>>,
 }
 
 impl State {
@@ -208,6 +240,8 @@ impl State {
             #lost_with_another: false,
             #lost_while_stuck: false,
             #went_on_unanswered: false,
+            #stored_list: {t -> NoList for t: Torrent},
+            #pending_blob_failed: {c -> {} for c: Crawler},
         }
     }
 
@@ -491,7 +525,10 @@ impl State {
 
     action save(self, c: Crawler, batch: Set<Torrent>) -> State {
         require self.can_save(c, batch) && !self.is_stuck;
-        self.takes(c).tries(c, batch, NONE)
+        Self {
+            ..self.takes(c).tries(c, batch, NONE),
+            #pending_blob_failed: self.#pending_blob_failed.update(c, {}),
+        }
     }
 
     // The database doesn't answer the question about a new batch, however often it is asked.
@@ -555,7 +592,7 @@ impl State {
     }
 
     // The database has all of it now. Nobody has heard of it yet.
-    fn committed(self, c: Crawler) -> State {
+    fn committed_real(self, c: Crawler) -> State {
         match self.crawler[c] {
             Commits { batch, adds,.. } => Self {
                 ..self,
@@ -571,6 +608,33 @@ impl State {
                 saved: self.saved.update(c, self.saved[c] | batch),
             },
             _ => self,
+        }
+    }
+
+    // Updated durable file-list state after `c` commits `batch`.
+    fn next_stored_list(self, c: Crawler, batch: Set<Torrent>) -> Map<Torrent, StoredList> {
+        {
+            t -> if t in batch {
+                if t in self.#pending_blob_failed[c] {
+                    match BLOB_BUG {
+                        EmptyJsonbOnFallback => LegacyEmptyExt,
+                        OmitListOnBlobFailure => MissingList,
+                        CommitStaleSummary => StaleSummary,
+                        NoBlobBug => match WRITE_MODE {
+                            DualWrite => if self.#stored_list[t] == BlobAndExt {
+                                BlobAndExt
+                            } else {
+                                LegacyAndExt
+                            },
+                            BlobOnly => MissingList,
+                        },
+                    }
+                } else {
+                    BlobAndExt
+                }
+            } else {
+                self.#stored_list[t]
+            } for t: Torrent
         }
     }
 
@@ -599,13 +663,17 @@ impl State {
 
     action commit(self, c: Crawler) -> State {
         require self.may_commit(c) && !self.is_stuck;
-        let s = self.committed(c).answers(c, self.wrote(c), Saved);
+        let batch = self.wrote(c);
+        let s = self.committed_real(c).answers(c, batch, Saved);
         let s = if ON_ACTIVE == IsEnoughAfterTheCommit {
-            s.becomes(c, Owes { batch: self.wrote(c) })
+            s.becomes(c, Owes { batch })
         } else {
             s
         };
-        s.let_others_go_on()
+        Self {
+            ..s.let_others_go_on(),
+            #stored_list: self.next_stored_list(c, batch),
+        }
     }
 
     // The connection breaks before the server gets the COMMIT.
@@ -617,7 +685,11 @@ impl State {
     // The server commits, and the connection breaks before the reply arrives.
     action commit_goes_unheard(self, c: Crawler) -> State {
         require self.may_commit(c) && self.faults < FAULTS;
-        self.committed(c).silence(c)
+        let batch = self.wrote(c);
+        Self {
+            ..self.committed_real(c).silence(c),
+            #stored_list: self.next_stored_list(c, batch),
+        }
     }
 
     action pay(self, c: Crawler) -> State {
@@ -638,7 +710,47 @@ impl State {
             answer: self.answer.update(c, {t -> Nothing for t: Torrent}),
             faults: self.faults + 1,
         };
-        s.let_others_go_on()
+        Self {
+            ..s.let_others_go_on(),
+            #pending_blob_failed: self.#pending_blob_failed.update(c, {}),
+        }
+    }
+
+    // A new batch where blob encoding fails for the nonempty subset `bad <= batch`.
+    // In DualWrite mode, legacy rows + matching JSONB file_extensions + summary + same-tx job are
+    // committed (preserving an existing durable blob on replacement). In BlobOnly mode, `bad` is
+    // refused atomically without altering prior state, while unaffected `batch - bad` still commits.
+    action save_with_blob_failure(self, c: Crawler, batch: Set<Torrent>, bad: Set<Torrent>) -> State {
+        require self.can_save(c, batch) && !self.is_stuck && self.faults < FAULTS;
+        require bad != {} && bad <= batch;
+        let s = Self {
+            ..self.takes(c),
+            faults: self.faults + 1,
+        };
+        if WRITE_MODE == BlobOnly && BLOB_BUG != OmitListOnBlobFailure {
+            let good = batch - bad;
+            let refused_answers = {
+                t -> if t in bad { Rejected } else { Nothing } for t: Torrent
+            };
+            let s = Self {
+                ..s,
+                answer: s.answer.update(c, refused_answers),
+            };
+            let next = if good == {} {
+                s
+            } else {
+                s.tries(c, good, NONE)
+            };
+            Self {
+                ..next,
+                #pending_blob_failed: self.#pending_blob_failed.update(c, {}),
+            }
+        } else {
+            Self {
+                ..s.tries(c, batch, NONE),
+                #pending_blob_failed: self.#pending_blob_failed.update(c, bad),
+            }
+        }
     }
 
     // Someone else asks for a job, as a reprocess does. An active one is enough for them. If a
@@ -743,6 +855,28 @@ impl State {
         }
     }
 
+    // Extends `next` with blob encoder failures for durability models.
+    action next_with_blob_faults(self) -> State {
+        any {
+            self.next(),
+            any c: Crawler,
+            batch in {t for t: Torrent}.subsets(),
+            bad in {t for t: Torrent}.subsets() {
+                self.save_with_blob_failure(c, batch, bad)
+            },
+        }
+    }
+
+    // Blob-fault models paired with deferred job scheduling (bug model).
+    action next_with_blob_faults_and_pay(self) -> State {
+        any {
+            self.next_with_blob_faults(),
+            any c: Crawler {
+                self.pay(c)
+            },
+        }
+    }
+
     // For a crawler of which only the commits are seen. It looks for a batch only when it can save one,
     // because there are thousands.
     action saves(self, c: Crawler) -> State {
@@ -825,6 +959,49 @@ impl State {
         }
     }
 
+    // Never acknowledge or commit a required multi-file list without a complete durable
+    // representation permitted by WRITE_MODE.
+    fn durable_list_before_ack(self) -> Bool {
+        all t: Torrent {
+            if self.version[t] == 0 {
+                self.#stored_list[t] == NoList
+            } else {
+                match WRITE_MODE {
+                    DualWrite =>
+                        self.#stored_list[t] != NoList
+                        && self.#stored_list[t] != MissingList,
+                    BlobOnly =>
+                        self.#stored_list[t] == BlobAndExt
+                        || self.#stored_list[t] == StaleSummary,
+                }
+            }
+        }
+    }
+
+    // JSONB file_extensions and fallback torrent_files readers must agree for every committed torrent.
+    fn jsonb_and_fallback_readers_agree(self) -> Bool {
+        all t: Torrent {
+            self.#stored_list[t] != LegacyEmptyExt
+        }
+    }
+
+    // Committed torrent_file_summary and compressed_bytes must match the committed file list.
+    fn summary_matches_durable_representation(self) -> Bool {
+        all t: Torrent {
+            self.#stored_list[t] != StaleSummary
+        }
+    }
+
+    // Refusing a torrent for blob encoding failure in BlobOnly mode never mutates its prior state.
+    fn blob_only_refusal_preserves_prior_state(self, next: State) -> Bool {
+        WRITE_MODE != BlobOnly
+        || all c: Crawler,
+        t: Torrent {
+            (self.answer[c][t] != Rejected && next.answer[c][t] == Rejected)
+            ==> (next.version[t] == self.version[t] && next.#stored_list[t] == self.#stored_list[t])
+        }
+    }
+
     // For models that are only there for the tests on the real crawler. `spock check` then takes all
     // states for one and stops, but a test doesn't.
     fn is_only_for_tests(self) -> Bool {
@@ -879,6 +1056,8 @@ model crawler_save {
     const FORGETS = false;
     const IN_DOUBT = IsDivided;
     const SILENCE_IS = Unknown;
+    const WRITE_MODE = DualWrite;
+    const BLOB_BUG = NoBlobBug;
     init = State::init;
     next = State::next;
     invariants = [
@@ -1186,4 +1365,77 @@ model whole_crawler {
     hidden = [State::save];
     symmetry = [];
     view = State::is_only_for_tests;
+}
+
+// Dual-write with fresh and replacement blob encoding failures: legacy rows, matching JSONB
+// file_extensions, summary (compressed_bytes = NULL on fresh, preserved blob on replacement),
+// and same-transaction classification jobs stay consistent under concurrent crawlers and faults.
+model dual_write_blob_failure {
+    ..crawler_save;
+    const SAVES = 2;
+    const REQUESTS = 0;
+    const FAULTS = 1;
+    const FAILURES = 0;
+    const CAN_BE_SILENT = false;
+    const CAUSES = {IsBusy, Breaks};
+    const WRITE_MODE = DualWrite;
+    const BLOB_BUG = NoBlobBug;
+    next = State::next_with_blob_faults;
+    invariants = [
+        State::every_change_is_read,
+        State::answers_are_true,
+        State::no_torrent_is_lost_because_of_another,
+        State::durable_list_before_ack,
+        State::jsonb_and_fallback_readers_agree,
+        State::summary_matches_durable_representation,
+    ];
+    step_properties = [
+        State::all_or_nothing,
+        State::blob_only_refusal_preserves_prior_state,
+    ];
+}
+
+// Blob-only write mode with fresh and replacement blob encoding failures: unrepresentable saves
+// are explicitly refused atomically while preserving prior committed state and unaffected batch
+// members, and every committed torrent has a durable blob and same-tx job.
+model blob_only_blob_failure {
+    ..dual_write_blob_failure;
+    const WRITE_MODE = BlobOnly;
+}
+
+// Historical #800 defect: DualWrite fallback commits legacy rows but leaves JSONB file_extensions empty.
+model bug_dual_write_empty_jsonb_on_blob_failure {
+    ..dual_write_blob_failure;
+    const BLOB_BUG = EmptyJsonbOnFallback;
+    invariants = [State::jsonb_and_fallback_readers_agree];
+    step_properties = [];
+    expect = invariant(State::jsonb_and_fallback_readers_agree);
+}
+
+// Broken BlobOnly writer: acknowledges and commits a multi-file torrent without a durable blob.
+model bug_blob_only_omits_list_on_ack {
+    ..blob_only_blob_failure;
+    const BLOB_BUG = OmitListOnBlobFailure;
+    invariants = [State::durable_list_before_ack];
+    step_properties = [];
+    expect = invariant(State::durable_list_before_ack);
+}
+
+// Broken writer: commits a stale summary / compressed_bytes disagreeing with committed files_data.
+model bug_commits_stale_summary {
+    ..dual_write_blob_failure;
+    const BLOB_BUG = CommitStaleSummary;
+    invariants = [State::summary_matches_durable_representation];
+    step_properties = [];
+    expect = invariant(State::summary_matches_durable_representation);
+}
+
+// Broken BlobOnly writer: schedules process_torrent in a separate transaction after commit.
+model bug_blob_write_schedules_job_after_commit {
+    ..blob_only_blob_failure;
+    const ON_ACTIVE = IsEnoughAfterTheCommit;
+    next = State::next_with_blob_faults_and_pay;
+    invariants = [State::every_change_is_read];
+    step_properties = [];
+    expect = invariant(State::every_change_is_read);
 }

@@ -81,6 +81,7 @@ name = "a torrent over the limit loses the list that it has"
 file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
 edits = [
   { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN EXCLUDED.{column}" },
+  { old = "                 THEN COALESCE(torrents.files_data, EXCLUDED.files_data) \\", new = "                 THEN EXCLUDED.files_data \\" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "over_threshold", Some(4), None)""" },
@@ -104,4 +105,60 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "multi", Some(4), Some([97, 32, 108, 105, 115, 116])), ("a list 1", "over_threshold", Some(4), None)""" },
+]
+
+# Dual-write vs blob-only write durability (#800).
+
+[[bugs]]
+name = "dual-write blob encoding failure leaves JSONB file_extensions empty"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "                        file_extensions = Some(counted.extensions.clone());\n                        counted.compressed_bytes = None;", new = "                        file_extensions = None;\n                        counted.compressed_bytes = None;" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::blob_failure_keeps_relational_projection_consistent_jsonb_and_classifier", message = "assertion `left == right` failed" },
+  { program = "crate", test = "pg_torrent_batch_writer::tests::blob_write_durability_campaign_covers_dual_write_and_blob_only_modes", message = "planned torrents failed writer prevalidation" },
+]
+
+[[bugs]]
+name = "blob-only encoder failure omits the file list instead of refusing atomically"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "                    FileListWriteMode::BlobOnly => {\n                        // Never acknowledge or write a multi-file torrent without a complete\n                        // durable blob when torrent_files is not written.\n                        return (None, diagnostic);\n                    }", new = "                    FileListWriteMode::BlobOnly => {\n                        file_extensions = Some(counted.extensions.clone());\n                        counted.compressed_bytes = None;\n                        summary = Some(counted);\n                    }" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::blob_only_encoder_failure_refuses_atomically_and_preserves_unaffected_siblings", message = "assertion `left == right` failed" },
+  { program = "crate", test = "pg_torrent_batch_writer::tests::blob_write_durability_campaign_covers_dual_write_and_blob_only_modes", message = "planned torrents failed writer prevalidation" },
+]
+
+[[bugs]]
+name = "blob-only writer accepts a multi-file torrent without a durable blob"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "                let Some(blob) = row.files_data.as_deref() else {\n                    return Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {", new = "                let Some(blob) = row.files_data.as_deref() else {\n                    return Ok(());\n                    #[allow(unreachable_code)]\n                    return Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::blob_and_extension_presence_and_write_mode_durability_are_enforced", message = "assertion failed" },
+]
+
+[[bugs]]
+name = "writer accepts a stale summary whose compressed_bytes disagrees with files_data"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "        if summary.compressed_bytes != expected_compressed {\n            return Err(PgDhtTorrentBatchWriterError::SummaryMismatch {", new = "        if false && summary.compressed_bytes != expected_compressed {\n            return Err(PgDhtTorrentBatchWriterError::SummaryMismatch {" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::blob_and_extension_presence_and_write_mode_durability_are_enforced", message = "assertion failed" },
+]
+
+[[bugs]]
+name = "blob-only mode still emits legacy torrent_files inserts"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "        let legacy_files: &[PreparedFile<'a>] = match self.write_mode {\n            FileListWriteMode::DualWrite => &self.files,\n            FileListWriteMode::BlobOnly => &[],\n        };", new = "        let legacy_files: &[PreparedFile<'a>] = &self.files;" },
+  { old = "            files: match write_mode {\n                FileListWriteMode::DualWrite => prepare_files(&torrents)?,\n                FileListWriteMode::BlobOnly => Vec::new(),\n            },", new = "            files: prepare_files(&torrents)?," },
+  { old = "    if write_mode == FileListWriteMode::BlobOnly && has_legacy_files {", new = "    if false && write_mode == FileListWriteMode::BlobOnly && has_legacy_files {" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::blob_and_extension_presence_and_write_mode_durability_are_enforced", message = "assertion failed" },
 ]

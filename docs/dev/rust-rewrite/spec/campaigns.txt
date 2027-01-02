@@ -236,6 +236,12 @@ model crawler_save::driven_as_before                                     ok in o
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 model crawler_save::driven_without_faults                                ok in only 1 states
 model crawler_save::whole_crawler                                        ok in only 1 states
+model crawler_save::dual_write_blob_failure                              ok
+model crawler_save::blob_only_blob_failure                               ok
+model crawler_save::bug_dual_write_empty_jsonb_on_blob_failure           invariant State::jsonb_and_fallback_readers_agree
+model crawler_save::bug_blob_only_omits_list_on_ack                      invariant State::durable_list_before_ack
+model crawler_save::bug_commits_stale_summary                            invariant State::summary_matches_durable_representation
+model crawler_save::bug_blob_write_schedules_job_after_commit            invariant State::every_change_is_read
 
 model source_commits::source_commits                                      ok in only 35 states
 model source_commits::four_scrapes                                        ok in only 35 states
@@ -2040,6 +2046,11 @@ test save_pg::two_names::drive  ok
 test save_pg::two_names::saved_under_other_hash_handles_nulls_duplicates_and_all_versions  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
+test save_pg::blob_durability::dual_write_encoder_failure_preserves_legacy_rows_jsonb_and_replacement_blob  ok
+test save_pg::blob_durability::blob_only_encoder_failure_refuses_atomically_preserving_prior_and_siblings  ok
+test save_pg::blob_durability::blob_only_handles_rollback_lost_reply_cancellation_and_concurrent_replacement  ok
+test save_pg::blob_durability::blob_only_on_schema_without_torrent_files_saves_classifies_searches_and_opens  ok
+test save_pg::blob_durability::threshold_changes_and_duplicate_paths_preserve_counts_and_summaries  ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::batch_restart::a_settled_page_survives_a_restart  ok

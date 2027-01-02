@@ -35,7 +35,7 @@ var updateDHTCrawlerGetPeersParity = flag.Bool(
 	"rewrite the Rust DHT crawler get-peers parity fixture",
 )
 
-const crawlerGetPeersFixtureSHA256 = "b45962149afb823c9ba8c89080b204cccef9c4b3dad552e1eba5206f719db51e"
+const crawlerGetPeersFixtureSHA256 = "9374be7609f3e80ba6d128db2334eab5c35bea53c58a39d87a387e11596ccdb2"
 
 const crawlerGetPeersOrderSeed = 16
 
@@ -55,11 +55,11 @@ var crawlerGetPeersExpectedNormalizedASTSHA256 = map[string]string{
 	"buffered.NewBufferedConcurrentChannel": "562428750b1aaf7a4811758daa63468461d995ac00f36e4d7b620fedfb4633ec",
 	"buffered.Run":                          "0a8f90020ab24fb50cad498fcf376777cde3b5f6aa6424da3e66b15b54e3292f",
 	"client.GetPeersResult":                 "8d03c6b4898e797df9d24b99d4a7bdda8d4c62d6a02e8396e800ccbf65f9ae20",
-	"config.NewDefaultConfig":               "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
+	"config.NewDefaultConfig":               "2afa453bd1d03fa7ef52c3c006fb5ab85fe322713f69ec70f8a88eca3be90339",
 	"crawler.infoHashWithPeers":             "9effbfa014d73da2f826c0c78a8388c8260ff76474f12d47cbab434303bf345e",
 	"crawler.nodeHasPeersForHash":           "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":                         "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                           "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
+	"factory.New":                           "fa99af11c0b84f97afc9fbbd7548cb63ed5509e36e13a664c5c71aba2fa05437",
 	"getpeers.requestPeersForHash":          "89dca8cd568f3886f4f14f1105dc670b25827fefe9ed11ca4204e922049efd4f",
 	"getpeers.runGetPeers":                  "82b1c5e9584e838a171a2d40acd1e5a0719d49a010d0e15076ea6d5e3d21a3b0",
 	"ktable.DropAddr":                       "ab8ca0a52e22a72b0e37325cbccccf98de5211fc415e0ae139015ccdc9e91cd3",
@@ -976,8 +976,8 @@ func crawlerGetPeersPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/peer_sample_client.jsonl":           "8c432a1555587a0c3dff51af3191c689adb3a2eda8b6515975ee1470b4bdfe51",
 		"testdata/parity/dht/ktable_core.jsonl":                  "b49854c20df24afec5f9bf76c22b2bdd12ca0a629cd3f199a742d44adf99844e",
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
-		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "42416c231522f8bf107a67692540a7d0bd70916918bc4c35de630e6cff81d9ea",
+		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "4a467cb1804cf48dbb0aa6150989b8159ead3d5aeace5f36ac651821e5baa498",
 	}
 	crawlerGetPeersValidateDigests(t, want)
 	return want
@@ -988,10 +988,10 @@ func crawlerGetPeersSourceDigests(t *testing.T) map[string]string {
 	want := map[string]string{
 		"internal/concurrency/batching_channel.go":            "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
 		"internal/concurrency/buffered_concurrent_channel.go": "4be882800ec66d0c1709319fe029d61773c3f4a37bdb409e3a2f7d5d415d954c",
-		"internal/dhtcrawler/config.go":                       "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
-		"internal/dhtcrawler/crawler.go":                      "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
+		"internal/dhtcrawler/config.go":                       "98b222144c0370ac31a5ae0351dee4a38a515023dc0166fdad9b4fbc0c7249b1",
+		"internal/dhtcrawler/crawler.go":                      "251d35bab733fb8253dbbd6cff904fd14f4c2df9e16fee647627fb49f7fe1e3d",
 		"internal/dhtcrawler/discovered_nodes.go":             "22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027",
-		"internal/dhtcrawler/factory.go":                      "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
+		"internal/dhtcrawler/factory.go":                      "80ee4b10b2ef4959787c5a8204fe7d2d90e3949e0c06afb9639dcc21e3261f2a",
 		"internal/dhtcrawler/get_peers.go":                    "5d99db9e4c260da4c98195e693b5f0c6b54780faf192776f46011a872efccb77",
 		"internal/protocol/id.go":                             "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
 		"internal/protocol/dht/client/interface.go":           "477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f",

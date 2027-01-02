@@ -3,11 +3,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use bitmagnet_db::SaveError;
-use bitmagnet_model::InfoHash;
+use bitmagnet_model::{FilesStatus, InfoHash};
 use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::persist_torrent::{classifier_jobs, DHT_TORRENT_SOURCE};
+use crate::persist_torrent::{classifier_jobs, FileListWriteMode, DHT_TORRENT_SOURCE};
 use crate::pg_insert::{inserts, Insert};
 use crate::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentWrite,
@@ -69,6 +69,26 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
         files_data_present: bool,
         file_extensions_present: bool,
     },
+    #[error("torrent {torrent_index} ({info_hash}) in {write_mode:?} mode cannot persist legacy torrent_files rows ({file_count} rows)")]
+    LegacyFilesNotAllowedInBlobOnlyMode {
+        torrent_index: usize,
+        info_hash: InfoHash,
+        write_mode: FileListWriteMode,
+        file_count: usize,
+    },
+    #[error("torrent {torrent_index} ({info_hash}) with files_status=multi in {write_mode:?} mode lacks a durable file list: {reason}")]
+    MissingDurableFileList {
+        torrent_index: usize,
+        info_hash: InfoHash,
+        write_mode: FileListWriteMode,
+        reason: &'static str,
+    },
+    #[error("torrent {torrent_index} ({info_hash}) summary disagrees with its committed file representation: {reason}")]
+    SummaryMismatch {
+        torrent_index: usize,
+        info_hash: InfoHash,
+        reason: &'static str,
+    },
     #[error(
         "{table} row {row_index} {field} element {element_index} ({value:?}) is invalid: {reason}"
     )]
@@ -108,6 +128,7 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 /// All that is saved of a batch. The rows are as PostgreSQL takes them, each with its torrent. They and the
 /// jobs come from the same torrents, so none is written that no job reads.
 pub(crate) struct Prepared<'a> {
+    write_mode: FileListWriteMode,
     /// Keep input order for jobs, the filter and any further attempt.
     ordered: Vec<&'a DhtTorrentWrite>,
     /// In the order of their info hashes. Each has a source as well.
@@ -119,17 +140,32 @@ pub(crate) struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    pub(crate) fn for_save(torrents: Vec<&'a DhtTorrentWrite>) -> Result<Self, SaveError> {
-        Self::of(torrents).map_err(|error| SaveError::Rejected(error.into()))
+    pub(crate) fn for_save_in_mode(
+        torrents: Vec<&'a DhtTorrentWrite>,
+        write_mode: FileListWriteMode,
+    ) -> Result<Self, SaveError> {
+        Self::of_in_mode(torrents, write_mode).map_err(|error| SaveError::Rejected(error.into()))
     }
 
+    #[cfg(test)]
     fn of(
         torrents: impl IntoIterator<Item = &'a DhtTorrentWrite>,
     ) -> Result<Self, PgDhtTorrentBatchWriterError> {
+        Self::of_in_mode(torrents, FileListWriteMode::DualWrite)
+    }
+
+    fn of_in_mode(
+        torrents: impl IntoIterator<Item = &'a DhtTorrentWrite>,
+        write_mode: FileListWriteMode,
+    ) -> Result<Self, PgDhtTorrentBatchWriterError> {
         let torrents: Vec<_> = torrents.into_iter().collect();
         Ok(Self {
-            torrents: prepare_torrents(&torrents)?,
-            files: prepare_files(&torrents)?,
+            write_mode,
+            torrents: prepare_torrents_in_mode(&torrents, write_mode)?,
+            files: match write_mode {
+                FileListWriteMode::DualWrite => prepare_files(&torrents)?,
+                FileListWriteMode::BlobOnly => Vec::new(),
+            },
             summaries: prepare_summaries(&torrents)?,
             pieces: rows_of(&torrents, |torrent| &torrent.pieces)
                 .map(|(_, torrent, row)| PreparedPieces { torrent, row })
@@ -166,8 +202,12 @@ impl<'a> Prepared<'a> {
             PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
             PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
         );
+        let legacy_files: &[PreparedFile<'a>] = match self.write_mode {
+            FileListWriteMode::DualWrite => &self.files,
+            FileListWriteMode::BlobOnly => &[],
+        };
         inserts(TORRENTS, &self.torrents, many, build_torrents_query)
-            .chain(inserts(FILES, &self.files, many, build_files_query))
+            .chain(inserts(FILES, legacy_files, many, build_files_query))
             .chain(inserts(
                 SUMMARIES,
                 &self.summaries,
@@ -210,8 +250,16 @@ struct PreparedPieces<'a> {
     row: &'a DhtTorrentPiecesWrite,
 }
 
+#[cfg(test)]
 fn prepare_torrents<'a>(
     rows: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedTorrent<'a>>, PgDhtTorrentBatchWriterError> {
+    prepare_torrents_in_mode(rows, FileListWriteMode::DualWrite)
+}
+
+fn prepare_torrents_in_mode<'a>(
+    rows: &[&'a DhtTorrentWrite],
+    write_mode: FileListWriteMode,
 ) -> Result<Vec<PreparedTorrent<'a>>, PgDhtTorrentBatchWriterError> {
     let table = TORRENTS;
     let mut first_indexes = HashMap::with_capacity(rows.len());
@@ -231,18 +279,7 @@ fn prepare_torrents<'a>(
             .files_count
             .map(|value| checked_i32(table, row_index, "files_count", value))
             .transpose()?;
-        let files_data_present = row.files_data.is_some();
-        let file_extensions_present = row.file_extensions.is_some();
-        if files_data_present != file_extensions_present {
-            return Err(
-                PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
-                    torrent_index: row_index,
-                    info_hash: row.info_hash,
-                    files_data_present,
-                    file_extensions_present,
-                },
-            );
-        }
+        validate_file_list_durability(row_index, row, write_mode)?;
         let file_extensions = row.file_extensions.as_deref().unwrap_or(&[]);
         validate_extensions(table, row_index, "file_extensions", file_extensions)?;
         prepared.push(PreparedTorrent {
@@ -255,6 +292,120 @@ fn prepare_torrents<'a>(
     }
     prepared.sort_unstable_by_key(|torrent| torrent.row.info_hash);
     Ok(prepared)
+}
+
+fn validate_file_list_durability(
+    torrent_index: usize,
+    row: &DhtTorrentWrite,
+    write_mode: FileListWriteMode,
+) -> Result<(), PgDhtTorrentBatchWriterError> {
+    let files_data_present = row.files_data.is_some();
+    let file_extensions_present = row.file_extensions.is_some();
+    let has_legacy_files = !row.files.is_empty();
+
+    if write_mode == FileListWriteMode::BlobOnly && has_legacy_files {
+        return Err(
+            PgDhtTorrentBatchWriterError::LegacyFilesNotAllowedInBlobOnlyMode {
+                torrent_index,
+                info_hash: row.info_hash,
+                write_mode,
+                file_count: row.files.len(),
+            },
+        );
+    }
+
+    if row.files_status == FilesStatus::Multi {
+        match write_mode {
+            FileListWriteMode::BlobOnly => {
+                let Some(blob) = row.files_data.as_deref() else {
+                    return Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {
+                        torrent_index,
+                        info_hash: row.info_hash,
+                        write_mode,
+                        reason: "blob-only mode requires non-null files_data",
+                    });
+                };
+                if blob.is_empty() {
+                    return Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {
+                        torrent_index,
+                        info_hash: row.info_hash,
+                        write_mode,
+                        reason: "blob-only mode requires non-empty files_data",
+                    });
+                }
+                if !file_extensions_present {
+                    return Err(
+                        PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
+                            torrent_index,
+                            info_hash: row.info_hash,
+                            files_data_present,
+                            file_extensions_present,
+                        },
+                    );
+                }
+                if row.summary.is_none() {
+                    return Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                        torrent_index,
+                        info_hash: row.info_hash,
+                        reason: "blob-only multi-file torrent requires torrent_file_summary",
+                    });
+                }
+            }
+            FileListWriteMode::DualWrite => {
+                if !files_data_present && !has_legacy_files {
+                    return Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {
+                        torrent_index,
+                        info_hash: row.info_hash,
+                        write_mode,
+                        reason: "dual-write multi-file torrent requires files_data or legacy torrent_files",
+                    });
+                }
+                if !file_extensions_present {
+                    return Err(
+                        PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
+                            torrent_index,
+                            info_hash: row.info_hash,
+                            files_data_present,
+                            file_extensions_present,
+                        },
+                    );
+                }
+            }
+        }
+    } else if files_data_present || file_extensions_present {
+        return Err(
+            PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
+                torrent_index,
+                info_hash: row.info_hash,
+                files_data_present,
+                file_extensions_present,
+            },
+        );
+    }
+
+    if let Some(summary) = row.summary.as_ref() {
+        let expected_extensions = row.file_extensions.as_deref().unwrap_or(&[]);
+        if summary.extensions.as_slice() != expected_extensions {
+            return Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                torrent_index,
+                info_hash: row.info_hash,
+                reason: "summary extensions must match torrents.file_extensions",
+            });
+        }
+        let expected_compressed = row
+            .files_data
+            .as_deref()
+            .map(|blob| u64::try_from(blob.len()).expect("usize fits in u64"));
+        if summary.compressed_bytes != expected_compressed {
+            return Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                torrent_index,
+                info_hash: row.info_hash,
+                reason: "summary compressed_bytes must match files_data length",
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// The rows that the torrents have in another table, each with the info hash of its torrent.
@@ -501,16 +652,32 @@ fn build_torrents_query(rows: &[PreparedTorrent<'_>]) -> QueryBuilder<Postgres> 
     // was a count gets that, so that the triage doesn't ask for it again each time. The status decides, as for
     // whoever reads the torrent: the list may be in `torrent_files` alone. So a torrent that says `multi` and
     // has no list anywhere stays like that.
+    // On a DualWrite re-crawl of an existing `multi` torrent whose blob encoder fails (`EXCLUDED.files_data IS NULL`),
+    // preserve the existing durable blob when file count and extensions match so a transient fallback never destroys
+    // an already-committed blob.
     for column in [
         "files_status",
         "files_count",
         "files_data",
         "file_extensions",
     ] {
-        query.push(format_args!(
-            ", {column} = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' \
-             THEN COALESCE(torrents.{column}, EXCLUDED.{column}) ELSE EXCLUDED.{column} END"
-        ));
+        if column == "files_data" {
+            query.push(
+                ", files_data = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' \
+                 THEN COALESCE(torrents.files_data, EXCLUDED.files_data) \
+                 WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'multi' \
+                 AND EXCLUDED.files_data IS NULL \
+                 AND (torrents.files_count IS NULL OR torrents.files_count = EXCLUDED.files_count) \
+                 AND torrents.file_extensions = EXCLUDED.file_extensions \
+                 THEN torrents.files_data \
+                 ELSE EXCLUDED.files_data END",
+            );
+        } else {
+            query.push(format_args!(
+                ", {column} = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' \
+                 THEN COALESCE(torrents.{column}, EXCLUDED.{column}) ELSE EXCLUDED.{column} END"
+            ));
+        }
     }
     query
 }
@@ -556,7 +723,7 @@ fn build_summaries_query(rows: &[PreparedSummary<'_>]) -> QueryBuilder<Postgres>
             .push("CURRENT_TIMESTAMP");
     });
     query.push(
-        " ON CONFLICT (info_hash) DO UPDATE SET file_count = EXCLUDED.file_count, total_size = EXCLUDED.total_size, largest_file_size = EXCLUDED.largest_file_size, extensions = EXCLUDED.extensions, has_video = EXCLUDED.has_video, has_subtitle = EXCLUDED.has_subtitle, has_audio = EXCLUDED.has_audio, compressed_bytes = EXCLUDED.compressed_bytes, updated_at = EXCLUDED.updated_at",
+        " ON CONFLICT (info_hash) DO UPDATE SET file_count = EXCLUDED.file_count, total_size = EXCLUDED.total_size, largest_file_size = EXCLUDED.largest_file_size, extensions = EXCLUDED.extensions, has_video = EXCLUDED.has_video, has_subtitle = EXCLUDED.has_subtitle, has_audio = EXCLUDED.has_audio, compressed_bytes = COALESCE(EXCLUDED.compressed_bytes, CASE WHEN torrent_file_summary.file_count = EXCLUDED.file_count AND torrent_file_summary.extensions = EXCLUDED.extensions THEN torrent_file_summary.compressed_bytes ELSE NULL END), updated_at = EXCLUDED.updated_at",
     );
     query
 }
@@ -635,7 +802,7 @@ mod tests {
             private: value.is_multiple_of(2),
             files_status: FilesStatus::Multi,
             files_count: Some(1),
-            files_data: Some(vec![u8::try_from(value % 255).unwrap()]),
+            files_data: Some(vec![u8::try_from(value % 255).unwrap(); value + 1]),
             file_extensions: Some(vec!["mkv".to_owned()]),
             files: vec![file(value)],
             summary: Some(summary(value)),
@@ -745,7 +912,7 @@ mod tests {
             "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, meta_version, name, size, private, files_status, files_count, files_data, file_extensions, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::\"FilesStatus\", $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (info_hash) DO UPDATE SET name = EXCLUDED.name, updated_at = EXCLUDED.updated_at\
              , files_status = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_status, EXCLUDED.files_status) ELSE EXCLUDED.files_status END\
              , files_count = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_count, EXCLUDED.files_count) ELSE EXCLUDED.files_count END\
-             , files_data = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_data, EXCLUDED.files_data) ELSE EXCLUDED.files_data END\
+             , files_data = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_data, EXCLUDED.files_data) WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'multi' AND EXCLUDED.files_data IS NULL AND (torrents.files_count IS NULL OR torrents.files_count = EXCLUDED.files_count) AND torrents.file_extensions = EXCLUDED.file_extensions THEN torrents.files_data ELSE EXCLUDED.files_data END\
              , file_extensions = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.file_extensions, EXCLUDED.file_extensions) ELSE EXCLUDED.file_extensions END"
         );
         assert_eq!(
@@ -754,7 +921,7 @@ mod tests {
         );
         assert_eq!(
             queries[2].0,
-            "INSERT INTO torrent_file_summary (info_hash, file_count, total_size, largest_file_size, extensions, has_video, has_subtitle, has_audio, compressed_bytes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (info_hash) DO UPDATE SET file_count = EXCLUDED.file_count, total_size = EXCLUDED.total_size, largest_file_size = EXCLUDED.largest_file_size, extensions = EXCLUDED.extensions, has_video = EXCLUDED.has_video, has_subtitle = EXCLUDED.has_subtitle, has_audio = EXCLUDED.has_audio, compressed_bytes = EXCLUDED.compressed_bytes, updated_at = EXCLUDED.updated_at"
+            "INSERT INTO torrent_file_summary (info_hash, file_count, total_size, largest_file_size, extensions, has_video, has_subtitle, has_audio, compressed_bytes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (info_hash) DO UPDATE SET file_count = EXCLUDED.file_count, total_size = EXCLUDED.total_size, largest_file_size = EXCLUDED.largest_file_size, extensions = EXCLUDED.extensions, has_video = EXCLUDED.has_video, has_subtitle = EXCLUDED.has_subtitle, has_audio = EXCLUDED.has_audio, compressed_bytes = COALESCE(EXCLUDED.compressed_bytes, CASE WHEN torrent_file_summary.file_count = EXCLUDED.file_count AND torrent_file_summary.extensions = EXCLUDED.extensions THEN torrent_file_summary.compressed_bytes ELSE NULL END), updated_at = EXCLUDED.updated_at"
         );
         assert_eq!(
             queries[3].0,
@@ -777,40 +944,58 @@ mod tests {
             assert!(!torrent_updates.contains(preserved));
         }
         let summary_updates = queries[2].0.split_once("DO UPDATE SET").unwrap().1;
-        assert_eq!(summary_updates.matches(" = EXCLUDED.").count(), 9);
+        assert_eq!(summary_updates.matches(" = EXCLUDED.").count(), 10);
+        assert!(summary_updates.contains("compressed_bytes = COALESCE(EXCLUDED.compressed_bytes,"));
         assert!(!summary_updates.contains("created_at ="));
         assert!(!queries.iter().any(|query| query.0.contains("RETURNING")));
     }
 
     #[test]
     fn nullable_blob_and_extension_normalization_are_exact() {
-        let mut none = torrent(1);
-        none.files_data = None;
-        none.file_extensions = None;
-        let mut empty = torrent(2);
-        empty.files_data = Some(Vec::new());
-        empty.file_extensions = Some(Vec::new());
-        let rows = [none, empty];
+        let mut single = torrent(1);
+        single.files_status = FilesStatus::Single;
+        single.files_count = None;
+        single.files_data = None;
+        single.file_extensions = None;
+        single.files.clear();
+        single.summary = None;
+
+        let mut empty_ext = torrent(2);
+        empty_ext.files_data = Some(Vec::new());
+        empty_ext.file_extensions = Some(Vec::new());
+        empty_ext.summary.as_mut().unwrap().extensions = Vec::new();
+        empty_ext.summary.as_mut().unwrap().compressed_bytes = Some(0);
+
+        let mut fallback = torrent(3);
+        fallback.files_data = None;
+        fallback.file_extensions = Some(vec!["mkv".to_owned()]);
+        fallback.summary.as_mut().unwrap().compressed_bytes = None;
+
+        let rows = [single, empty_ext, fallback];
         let prepared = prepare_torrents(&rows.each_ref()).unwrap();
 
         assert!(prepared[0].row.files_data.is_none());
         assert!(prepared[1].row.files_data.as_ref().unwrap().is_empty());
+        assert!(prepared[2].row.files_data.is_none());
         assert_eq!(prepared[0].file_extensions, &[] as &[String]);
         assert_eq!(prepared[1].file_extensions, &[] as &[String]);
+        assert_eq!(prepared[2].file_extensions, ["mkv"]);
         let (sql, arguments, persistent) = inspect_query(build_torrents_query(&prepared));
-        assert_eq!(arguments, 22);
+        assert_eq!(arguments, 33);
         assert!(!persistent);
         assert!(sql.contains("$11, CURRENT_TIMESTAMP"));
         assert!(sql.contains("$22, CURRENT_TIMESTAMP"));
+        assert!(sql.contains("$33, CURRENT_TIMESTAMP"));
         assert!(!sql.contains("::jsonb"));
     }
 
     #[test]
-    fn blob_and_extension_presence_must_match_in_both_directions() {
-        let mut blob_only = torrent(1);
-        blob_only.file_extensions = None;
+    fn blob_and_extension_presence_and_write_mode_durability_are_enforced() {
+        // Multi-file torrent with blob but missing file_extensions is rejected.
+        let mut blob_only_no_ext = torrent(1);
+        blob_only_no_ext.file_extensions = None;
         assert!(matches!(
-            prepare_torrents(&[&blob_only]),
+            prepare_torrents(&[&blob_only_no_ext]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
@@ -819,18 +1004,111 @@ mod tests {
             }) if info_hash == id(1)
         ));
 
-        let mut extensions_only = torrent(2);
-        extensions_only.files_data = None;
-        extensions_only.file_extensions = Some(Vec::new());
+        // DualWrite fallback with legacy files but missing file_extensions (#800 bug) is rejected.
+        let mut dual_fallback_missing_ext = torrent(2);
+        dual_fallback_missing_ext.files_data = None;
+        dual_fallback_missing_ext.file_extensions = None;
+        dual_fallback_missing_ext
+            .summary
+            .as_mut()
+            .unwrap()
+            .compressed_bytes = None;
         assert!(matches!(
-            prepare_torrents(&[&extensions_only]),
+            prepare_torrents(&[&dual_fallback_missing_ext]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
                 files_data_present: false,
-                file_extensions_present: true,
+                file_extensions_present: false,
             }) if info_hash == id(2)
         ));
+
+        // DualWrite multi-file torrent with NEITHER blob NOR legacy files is rejected.
+        let mut omitted_list = torrent(3);
+        omitted_list.files_data = None;
+        omitted_list.files.clear();
+        omitted_list.summary.as_mut().unwrap().compressed_bytes = None;
+        assert!(matches!(
+            prepare_torrents(&[&omitted_list]),
+            Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {
+                torrent_index: 0,
+                info_hash,
+                write_mode: FileListWriteMode::DualWrite,
+                ..
+            }) if info_hash == id(3)
+        ));
+
+        // BlobOnly rejects legacy torrent_files rows.
+        let dual_row = torrent(4);
+        assert!(matches!(
+            Prepared::of_in_mode(&[dual_row], FileListWriteMode::BlobOnly),
+            Err(PgDhtTorrentBatchWriterError::LegacyFilesNotAllowedInBlobOnlyMode {
+                torrent_index: 0,
+                info_hash,
+                write_mode: FileListWriteMode::BlobOnly,
+                file_count: 1,
+            }) if info_hash == id(4)
+        ));
+
+        // BlobOnly rejects multi-file torrent with missing blob.
+        let mut blob_only_missing_blob = torrent(5);
+        blob_only_missing_blob.files.clear();
+        blob_only_missing_blob.files_data = None;
+        blob_only_missing_blob
+            .summary
+            .as_mut()
+            .unwrap()
+            .compressed_bytes = None;
+        assert!(matches!(
+            Prepared::of_in_mode(&[blob_only_missing_blob], FileListWriteMode::BlobOnly),
+            Err(PgDhtTorrentBatchWriterError::MissingDurableFileList {
+                torrent_index: 0,
+                info_hash,
+                write_mode: FileListWriteMode::BlobOnly,
+                ..
+            }) if info_hash == id(5)
+        ));
+
+        // Stale summary compressed_bytes or mismatched extensions are rejected in both modes.
+        let mut stale_bytes = torrent(6);
+        stale_bytes.files.clear();
+        stale_bytes.summary.as_mut().unwrap().compressed_bytes = Some(999);
+        assert!(matches!(
+            Prepared::of_in_mode(&[stale_bytes.clone()], FileListWriteMode::BlobOnly),
+            Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                torrent_index: 0,
+                info_hash,
+                ..
+            }) if info_hash == id(6)
+        ));
+        assert!(matches!(
+            Prepared::of_in_mode(&[stale_bytes], FileListWriteMode::DualWrite),
+            Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                torrent_index: 0,
+                info_hash,
+                ..
+            }) if info_hash == id(6)
+        ));
+
+        let mut stale_exts = torrent(7);
+        stale_exts.files.clear();
+        stale_exts.summary.as_mut().unwrap().extensions = vec!["srt".to_owned()];
+        assert!(matches!(
+            Prepared::of_in_mode(&[stale_exts], FileListWriteMode::BlobOnly),
+            Err(PgDhtTorrentBatchWriterError::SummaryMismatch {
+                torrent_index: 0,
+                info_hash,
+                ..
+            }) if info_hash == id(7)
+        ));
+
+        // Valid BlobOnly multi-file torrent prepares cleanly and emits ZERO torrent_files statements.
+        let mut valid_blob_only = torrent(8);
+        valid_blob_only.files.clear();
+        let batch = [valid_blob_only];
+        let prepared = Prepared::of_in_mode(&batch, FileListWriteMode::BlobOnly).unwrap();
+        let tables: Vec<_> = prepared.inserts().map(|insert| insert.table).collect();
+        assert_eq!(tables, [TORRENTS, SUMMARIES, SOURCES, PIECES]);
     }
 
     #[test]
@@ -849,7 +1127,8 @@ mod tests {
             ),
         ] {
             let mut row = torrent(1);
-            row.file_extensions = Some(extensions);
+            row.file_extensions = Some(extensions.clone());
+            row.summary.as_mut().unwrap().extensions = extensions;
             assert!(matches!(
                 prepare_torrents(&[&row]),
                 Err(PgDhtTorrentBatchWriterError::InvalidExtension {
@@ -881,6 +1160,7 @@ mod tests {
 
         let mut duplicate = torrent(2);
         duplicate.file_extensions = Some(vec!["mkv".to_owned(), "mkv".to_owned()]);
+        duplicate.summary.as_mut().unwrap().extensions = vec!["mkv".to_owned(), "mkv".to_owned()];
         assert!(matches!(
             prepare_torrents(&[&duplicate]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
@@ -897,9 +1177,13 @@ mod tests {
         let mut valid_empty = torrent(3);
         valid_empty.files_data = Some(Vec::new());
         valid_empty.file_extensions = Some(Vec::new());
+        valid_empty.summary.as_mut().unwrap().extensions = Vec::new();
+        valid_empty.summary.as_mut().unwrap().compressed_bytes = Some(0);
         let mut valid_sorted = torrent(4);
         valid_sorted.file_extensions =
             Some(vec!["1080p".to_owned(), "mkv".to_owned(), "srt".to_owned()]);
+        valid_sorted.summary.as_mut().unwrap().extensions =
+            vec!["1080p".to_owned(), "mkv".to_owned(), "srt".to_owned()];
         let torrents = [valid_empty, valid_sorted];
         let prepared = prepare_torrents(&torrents.each_ref()).unwrap();
         assert!(prepared[0].file_extensions.is_empty());
@@ -1092,8 +1376,6 @@ mod tests {
         cases.push((file_size, FILES, "size"));
         let count = with_summary(1, |summary| summary.file_count = i32::MAX as u32 + 1);
         cases.push((count, SUMMARIES, "file_count"));
-        let packed = with_summary(1, |it| it.compressed_bytes = Some(i64::MAX as u64 + 1));
-        cases.push((packed, SUMMARIES, "compressed_bytes"));
         for (torrent, expected_stage, expected_field) in cases {
             assert!(matches!(
                 Prepared::of(&[torrent]),
@@ -1105,10 +1387,19 @@ mod tests {
                 }) if table == expected_stage && field == expected_field
             ));
         }
+        let packed = with_summary(1, |it| it.compressed_bytes = Some(i64::MAX as u64 + 1));
+        assert!(matches!(
+            prepare_summaries(&[&packed]),
+            Err(PgDhtTorrentBatchWriterError::IntegerOutOfRange {
+                table: SUMMARIES,
+                row_index: 0,
+                field: "compressed_bytes",
+                ..
+            })
+        ));
 
         let mut maximum = with_summary(1, |summary| {
             summary.file_count = i32::MAX as u32;
-            summary.compressed_bytes = Some(i64::MAX as u64);
         });
         maximum.size = i64::MAX as u64;
         maximum.files_count = Some(i32::MAX as u32);
@@ -1121,7 +1412,14 @@ mod tests {
         assert_eq!(prepared.files[0].index, i32::MAX);
         assert_eq!(prepared.files[0].size, i64::MAX);
         assert_eq!(prepared.summaries[0].file_count, i32::MAX);
-        assert_eq!(prepared.summaries[0].compressed_bytes, Some(i64::MAX));
+        assert_eq!(prepared.summaries[0].compressed_bytes, Some(2));
+        let max_packed = with_summary(1, |summary| {
+            summary.compressed_bytes = Some(i64::MAX as u64)
+        });
+        assert_eq!(
+            prepare_summaries(&[&max_packed]).unwrap()[0].compressed_bytes,
+            Some(i64::MAX)
+        );
     }
 
     #[test]
@@ -1154,12 +1452,21 @@ mod tests {
         nul_cases.push((name, TORRENTS, "name", None));
         let mut file_extension = torrent(1);
         file_extension.file_extensions = Some(vec!["mk\0v".to_owned()]);
+        file_extension.summary.as_mut().unwrap().extensions = vec!["mk\0v".to_owned()];
         nul_cases.push((file_extension, TORRENTS, "file_extensions", Some(0)));
         let mut path = torrent(1);
         path.files[0].path = "bad\0path".to_owned();
         nul_cases.push((path, FILES, "path", None));
         let extension = with_summary(1, |it| it.extensions = vec!["m\0kv".to_owned()]);
-        nul_cases.push((extension, SUMMARIES, "extensions", Some(0)));
+        assert!(matches!(
+            prepare_summaries(&[&extension]),
+            Err(PgDhtTorrentBatchWriterError::TextContainsNul {
+                table: SUMMARIES,
+                row_index: 0,
+                field: "extensions",
+                element_index: Some(0),
+            })
+        ));
         for (torrent, table, field, element_index) in nul_cases {
             assert!(matches!(
                 Prepared::of(&[torrent]),
@@ -1242,6 +1549,271 @@ mod tests {
             },
         );
         assert_seen(&report, [("one job", 1), ("several jobs", 1)]);
+    }
+
+    #[test]
+    fn blob_write_durability_campaign_covers_dual_write_and_blob_only_modes() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use bitmagnet_metainfo::CheckedInfo;
+        use bitmagnet_model::{deserialize_files, serialize_files, BlobFile};
+        use sha1::{Digest as _, Sha1};
+
+        use crate::persist_torrent::{
+            DhtResolvedExistingV2, DhtTorrentPlanConfig, DhtTorrentPlanner,
+        };
+        use crate::DhtPersistTorrentRequest;
+
+        fn append_bytes(output: &mut Vec<u8>, value: &[u8]) {
+            output.extend_from_slice(value.len().to_string().as_bytes());
+            output.push(b':');
+            output.extend_from_slice(value);
+        }
+
+        fn make_request(
+            seed_id: u16,
+            files: &[(&str, u64)],
+            single_file: bool,
+        ) -> DhtPersistTorrentRequest {
+            let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+            let name = format!("campaign-torrent-{seed_id:04}");
+            let mut raw = b"d".to_vec();
+            if single_file {
+                raw.extend_from_slice(b"6:lengthi4096e4:name");
+                append_bytes(&mut raw, name.as_bytes());
+            } else {
+                raw.extend_from_slice(b"5:filesl");
+                for (path, size) in files {
+                    raw.extend_from_slice(b"d6:lengthi");
+                    raw.extend_from_slice(size.to_string().as_bytes());
+                    raw.extend_from_slice(b"e4:pathl");
+                    for part in path.split('/') {
+                        append_bytes(&mut raw, part.as_bytes());
+                    }
+                    raw.extend_from_slice(b"ee");
+                }
+                raw.extend_from_slice(b"e4:name");
+                append_bytes(&mut raw, name.as_bytes());
+            }
+            raw.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+            raw.extend_from_slice(&[u8::try_from(seed_id % 251 + 1).unwrap(); 20]);
+            raw.push(b'e');
+            let hash: [u8; 20] = Sha1::digest(&raw).into();
+            let admitted = CheckedInfo::new(hash, &raw)
+                .and_then(CheckedInfo::admit)
+                .expect("valid synthetic metainfo");
+            DhtPersistTorrentRequest {
+                info_hash: InfoHash::from_slice(&hash).unwrap(),
+                source_node_addr: source,
+                meta_info: Arc::new(admitted.into()),
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct CaseItem {
+            kind: u8, // 0 = single, 1 = multi, 2 = dup paths, 3 = extensionless, 4 = over-threshold
+            encode_fails: bool,
+        }
+
+        let item_gen = (gens::int(0..=4u8), gens::bool())
+            .map(|(kind, encode_fails)| CaseItem { kind, encode_fails });
+        let case_gen = (
+            gens::bool(),
+            gens::int(1..=3u64),
+            gens::vec(item_gen).len(1..=6),
+        );
+        let config = Config::default()
+            .name("crawler_blob_durability")
+            .seed(20_261_230)
+            .tests(300)
+            .no_regressions();
+
+        let report = bitmagnet_campaign::run(
+            &config,
+            case_gen,
+            |(is_blob_only, threshold, items): (bool, u64, Vec<CaseItem>)| {
+                let write_mode = if is_blob_only {
+                    FileListWriteMode::BlobOnly
+                } else {
+                    FileListWriteMode::DualWrite
+                };
+                let mut requests = Vec::with_capacity(items.len());
+                let mut failing_markers = std::collections::HashSet::new();
+                for (index, item) in items.iter().enumerate() {
+                    let id_num = u16::try_from(index + 1).unwrap();
+                    let req = match item.kind {
+                        0 => make_request(id_num, &[], true),
+                        1 => make_request(
+                            id_num,
+                            &[("dir/video.mkv", 2_000), ("dir/subs.srt", 100)],
+                            false,
+                        ),
+                        2 => make_request(
+                            id_num,
+                            &[("dir/dup.mkv", 1_000), ("dir/dup.mkv", 2_000)],
+                            false,
+                        ),
+                        3 => make_request(id_num, &[("dir/README", 2_048)], false),
+                        _ => make_request(
+                            id_num,
+                            &[
+                                ("dir/a.mkv", 1_024),
+                                ("dir/b.srt", 1_024),
+                                ("dir/c.flac", 1_024),
+                                ("dir/d.txt", 1_024),
+                            ],
+                            false,
+                        ),
+                    };
+                    if item.encode_fails {
+                        failing_markers.insert(req.info_hash);
+                    }
+                    requests.push(req);
+                }
+
+                let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
+                    save_pieces: false,
+                    save_files_threshold: threshold,
+                    file_list_write_mode: write_mode,
+                });
+
+                let mut seen = Seen::nothing();
+                let mut req_idx = 0usize;
+                let mut encoder = |files: &[BlobFile]| {
+                    // Find next multi-file retained request in input order.
+                    while req_idx < requests.len() {
+                        let req = &requests[req_idx];
+                        req_idx += 1;
+                        let info = req.meta_info.info();
+                        if info.is_dir() && (info.files().count() as u64) <= threshold {
+                            if failing_markers.contains(&req.info_hash) {
+                                return Err("injected failure".to_owned());
+                            }
+                            return serialize_files(files).map_err(|error| error.to_string());
+                        }
+                    }
+                    serialize_files(files).map_err(|error| error.to_string())
+                };
+                let plan = planner.plan_with_encoder(
+                    &requests,
+                    &DhtResolvedExistingV2::new(),
+                    &mut encoder,
+                );
+
+                if !plan.counts.conserves() {
+                    return Err(Refusal::new(
+                        "planner counts did not conserve",
+                        format!("{:?}", plan.counts),
+                    ));
+                }
+
+                let prepared = Prepared::of_in_mode(&plan.torrents, write_mode).map_err(|err| {
+                    Refusal::new(
+                        "planned torrents failed writer prevalidation",
+                        err.to_string(),
+                    )
+                })?;
+
+                let insert_tables: Vec<_> = prepared.inserts().map(|ins| ins.table).collect();
+                if write_mode == FileListWriteMode::BlobOnly && insert_tables.contains(&FILES) {
+                    return Err(Refusal::new(
+                        "BlobOnly mode emitted torrent_files insert",
+                        format!("{insert_tables:?}"),
+                    ));
+                }
+
+                for torrent in &plan.torrents {
+                    if torrent.files_status == FilesStatus::Multi {
+                        let Some(exts) = &torrent.file_extensions else {
+                            return Err(Refusal::new(
+                                "multi-file torrent missing file_extensions",
+                                format!("{torrent:?}"),
+                            ));
+                        };
+                        let Some(summary) = &torrent.summary else {
+                            return Err(Refusal::new(
+                                "multi-file torrent missing summary",
+                                format!("{torrent:?}"),
+                            ));
+                        };
+                        if exts != &summary.extensions {
+                            return Err(Refusal::new(
+                                "JSONB file_extensions disagrees with summary.extensions",
+                                format!("{exts:?} vs {:?}", summary.extensions),
+                            ));
+                        }
+                        if write_mode == FileListWriteMode::BlobOnly {
+                            let Some(blob) = &torrent.files_data else {
+                                return Err(Refusal::new(
+                                    "BlobOnly planned a blob-less multi-file torrent",
+                                    format!("{torrent:?}"),
+                                ));
+                            };
+                            let decoded = deserialize_files(blob).map_err(|err| {
+                                Refusal::new("BlobOnly blob failed to decode", err.to_string())
+                            })?;
+                            if decoded.len() != summary.file_count as usize {
+                                return Err(Refusal::new(
+                                    "decoded blob file count disagrees with summary",
+                                    format!("{} vs {}", decoded.len(), summary.file_count),
+                                ));
+                            }
+                            if summary.compressed_bytes != Some(blob.len() as u64) {
+                                return Err(Refusal::new(
+                                    "compressed_bytes disagrees with blob length",
+                                    format!("{:?} vs {}", summary.compressed_bytes, blob.len()),
+                                ));
+                            }
+                        } else if torrent.files_data.is_none() {
+                            if torrent.files.is_empty() || summary.compressed_bytes.is_some() {
+                                return Err(Refusal::new(
+                                    "DualWrite fallback invariant broken",
+                                    format!("{torrent:?}"),
+                                ));
+                            }
+                            seen.mark(true, "dual-write fallback keeps legacy rows and JSONB");
+                        }
+                    }
+                }
+
+                seen.mark(
+                    write_mode == FileListWriteMode::BlobOnly && plan.counts.projection_failed > 0,
+                    "blob-only refused unencodable multi-file torrent",
+                );
+                seen.mark(
+                    write_mode == FileListWriteMode::BlobOnly
+                        && plan.counts.projection_failed > 0
+                        && plan.counts.projected > 0,
+                    "blob-only preserved unaffected siblings",
+                );
+                seen.mark(
+                    plan.torrents
+                        .iter()
+                        .any(|t| t.files_status == FilesStatus::OverThreshold),
+                    "over-threshold torrent keeps actual count without list",
+                );
+                seen.mark(
+                    plan.torrents.iter().any(|t| {
+                        t.files_data.as_deref().is_some_and(|blob| {
+                            deserialize_files(blob)
+                                .is_ok_and(|f| f.len() == 2 && f[0].path == f[1].path)
+                        })
+                    }),
+                    "duplicate paths preserved in blob",
+                );
+                Ok(seen)
+            },
+        );
+        assert_seen(
+            &report,
+            [
+                ("dual-write fallback keeps legacy rows and JSONB", 1),
+                ("blob-only refused unencodable multi-file torrent", 1),
+                ("blob-only preserved unaffected siblings", 1),
+                ("over-threshold torrent keeps actual count without list", 1),
+                ("duplicate paths preserved in blob", 1),
+            ],
+        );
     }
 
     #[tokio::test]

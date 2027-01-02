@@ -490,6 +490,10 @@ fn every_cli_field_has_an_explicit_go_compatible_environment_name() {
                 "BITMAGNET_DHT_CRAWLER_EXPECTED_GOOSE_VERSION".to_owned()
             ),
             (
+                "file_list_write_mode".to_owned(),
+                "DHT_CRAWLER_FILE_LIST_WRITE_MODE".to_owned()
+            ),
+            (
                 "metainfo_encrypted_second_try".to_owned(),
                 "METAINFO_REQUESTER_ENCRYPTED_SECOND_TRY".to_owned()
             ),
@@ -605,6 +609,7 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
                 plan_config: DhtTorrentPlanConfig {
                     save_files_threshold: threshold,
                     save_pieces,
+                    file_list_write_mode: crate::FileListWriteMode::DualWrite,
                 },
                 ..DhtPersistTorrentWorkerConfig::default()
             }
@@ -643,6 +648,30 @@ fn the_number_of_closer_nodes_reaches_the_lookup_and_is_seven_at_most() {
     }
     let negative = [supported_args(), vec![flag, "-1"]].concat();
     assert!(try_parse_without_environment(&negative).is_err());
+}
+
+#[test]
+fn file_list_write_mode_flag_selects_dual_write_or_blob_only_and_rejects_unknown_values() {
+    let flag = "--dht-crawler-file-list-write-mode";
+    for (args, expected) in [
+        (vec![], crate::FileListWriteMode::DualWrite),
+        (
+            vec![flag, "dual_write"],
+            crate::FileListWriteMode::DualWrite,
+        ),
+        (vec![flag, "blob_only"], crate::FileListWriteMode::BlobOnly),
+    ] {
+        let args = [supported_args(), args].concat();
+        let config = parse_without_environment(&args);
+        assert_eq!(config.file_list_write_mode(), expected, "{args:?}");
+        let downstream = config.downstream_config().expect("mode is supported");
+        assert_eq!(
+            downstream.persist_torrent.plan_config.file_list_write_mode, expected,
+            "{args:?}"
+        );
+    }
+    let invalid = [supported_args(), vec![flag, "invalid_mode"]].concat();
+    assert!(try_parse_without_environment(&invalid).is_err());
 }
 
 #[test]

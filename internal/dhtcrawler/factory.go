@@ -88,6 +88,10 @@ func New(params Params) Result {
 					if err != nil {
 						return err
 					}
+					writeMode, err := ParseFileListWriteMode(params.Config.FileListWriteMode)
+					if err != nil {
+						return err
+					}
 					c = crawler{
 						kTable:                       params.KTable,
 						client:                       cl,
@@ -124,6 +128,7 @@ func New(params Params) Result {
 						),
 						saveFilesThreshold: params.Config.SaveFilesThreshold,
 						savePieces:         params.Config.SavePieces,
+						fileListWriteMode:  writeMode,
 						rescrapeThreshold:  params.Config.RescrapeThreshold,
 						dao:                query,
 						ignoreHashes: &ignoreHashes{

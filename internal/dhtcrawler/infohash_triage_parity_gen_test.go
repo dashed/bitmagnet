@@ -44,13 +44,13 @@ var updateDHTCrawlerInfoHashTriageParity = flag.Bool(
 	"rewrite the Rust DHT crawler info-hash-triage parity fixture",
 )
 
-const crawlerInfoHashTriageFixtureSHA256 = "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995"
+const crawlerInfoHashTriageFixtureSHA256 = "42416c231522f8bf107a67692540a7d0bd70916918bc4c35de630e6cff81d9ea"
 
 var crawlerInfoHashTriageExpectedNormalizedASTSHA256 = map[string]string{
-	"config.NewDefaultConfig":     "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
+	"config.NewDefaultConfig":     "2afa453bd1d03fa7ef52c3c006fb5ab85fe322713f69ec70f8a88eca3be90339",
 	"crawler.nodeHasPeersForHash": "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":               "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                 "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
+	"factory.New":                 "fa99af11c0b84f97afc9fbbd7548cb63ed5509e36e13a664c5c71aba2fa05437",
 	"infohash.triageResult":       "fc0569527db2ab92684d7b4585f6971a95bb16e8698a7f80f2d68bbacb9e1435",
 	"infohash.runInfoHashTriage":  "16bcce4617f94752c8e02f6a621b40a4c77373a35136cec507564528686ac822",
 }

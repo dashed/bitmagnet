@@ -25,7 +25,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl"
 ));
-const FIXTURE_SHA256: &str = "fa1a99e2e32690995ee55bcec247e46de68149ea7f3d95dfbfab1044daee28d4";
+const FIXTURE_SHA256: &str = "074878babe23fa438b322b07dd97cc84205af8301cc60adb41f197c88dcb3dd1";
 const FIXTURE_IDS: [&str; 5] = [
     "production_source_callback_interval_put_and_fanout_contract",
     "actual_buffered_lane_mutated_interface_node_candidate_skipped",
@@ -101,12 +101,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
+        "98b222144c0370ac31a5ae0351dee4a38a515023dc0166fdad9b4fbc0c7249b1",
     ),
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
+        "251d35bab733fb8253dbbd6cff904fd14f4c2df9e16fee647627fb49f7fe1e3d",
     ),
     (
         "internal/dhtcrawler/discovered_nodes.go",
@@ -116,7 +116,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
+        "80ee4b10b2ef4959787c5a8204fe7d2d90e3949e0c06afb9639dcc21e3261f2a",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -174,14 +174,14 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_ignore_hashes.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_ignore_hashes.jsonl"),
-        "13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7",
+        "cdc2c70230a4bb7aa126501b8c18106e49374b2bce9edaf4c15722f0e6f99218",
     ),
     (
         "testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl",
         include_bytes!(
             "../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl"
         ),
-        "9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c",
+        "b222873191bc80b824e5cae04e7b415f4454ea34a5ef178887a1a959b75e8c15",
     ),
     (
         "testdata/parity/dht/ktable_temporal.jsonl",

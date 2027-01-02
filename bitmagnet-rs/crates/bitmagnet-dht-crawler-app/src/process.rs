@@ -1,13 +1,17 @@
 //! What the crawler brings to the frame of a program: its start and its work.
 
 use anyhow::Context as _;
-use bitmagnet_dht_crawler::{DhtCrawlerAppProjection, DhtCrawlerPipelineSupervisor};
+use bitmagnet_dht_crawler::{
+    DhtCrawlerAppProjection, DhtCrawlerPipelineSupervisor, FileListWriteMode,
+};
 use bitmagnet_program::{Start, Work};
 
 use crate::{register_writer_metrics, writer_http_router};
 
-/// What the crawler may do in the database, and has to be allowed to.
+/// What the crawler may do in the database in dual-write mode, and has to be allowed to.
 const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
+/// What the crawler may do in the database in blob-only mode (no `public.torrent_files` grant).
+const ROLE_BLOB_ONLY: &str = include_str!("../../../../testdata/roles/dht_crawler_blob_only.sql");
 
 /// Connects to PostgreSQL, checks its schema and what the crawler may do there, binds the UDP socket and builds the crawler.
 ///
@@ -34,7 +38,16 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
         |pool| async move { pool.close().await },
     )?;
 
-    let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool, ROLE).await?;
+    let role = match projection
+        .downstream
+        .persist_torrent
+        .plan_config
+        .file_list_write_mode
+    {
+        FileListWriteMode::DualWrite => ROLE,
+        FileListWriteMode::BlobOnly => ROLE_BLOB_ONLY,
+    };
+    let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool, role).await?;
     tracing::info!(dht_addr = %supervisor.local_addr(), "listening to the DHT");
     let observability = supervisor.observability_handle();
     register_writer_metrics(observability.clone());

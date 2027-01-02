@@ -424,8 +424,10 @@ impl DhtCrawlerDownstreamComposition {
             Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
         let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<DhtTorrentBatchWriter> =
-            Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
+        let torrent_writer: Arc<DhtTorrentBatchWriter> = Arc::new(
+            PgDhtTorrentBatchWriter::new(pool.clone())
+                .with_file_list_write_mode(config.persist_torrent.plan_config.file_list_write_mode),
+        );
         let budget = Budget::new(HELD_LIMIT);
         let wire = DhtPeerWireMetaInfoRequester::with_config(
             metainfo_peer_id,
@@ -872,6 +874,7 @@ mod tests {
                 plan_config: crate::DhtTorrentPlanConfig {
                     save_files_threshold: 500_000,
                     save_pieces: true,
+                    file_list_write_mode: crate::FileListWriteMode::DualWrite,
                 },
                 ..DhtPersistTorrentWorkerConfig::default()
             },

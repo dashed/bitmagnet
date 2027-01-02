@@ -1,8 +1,40 @@
 package dhtcrawler
 
 import (
+	"fmt"
 	"time"
 )
+
+// FileListWriteMode selects how the crawler writes multi-file lists for torrents
+// within SaveFilesThreshold. It is intentionally separate from read-side feature
+// flags (such as search_features.drop_compatible_reads).
+type FileListWriteMode string
+
+const (
+	// FileListWriteModeDualWrite persists both the compressed torrents.files_data blob
+	// and legacy torrent_files rows. When blob encoding fails, legacy rows, summary,
+	// consistent torrents.file_extensions JSONB projection, and same-transaction
+	// classification work are committed atomically.
+	FileListWriteModeDualWrite FileListWriteMode = "dual_write"
+	// FileListWriteModeBlobOnly persists multi-file lists solely in torrents.files_data
+	// (never inserting into torrent_files). On blob encoding failure, the torrent is
+	// refused atomically without altering prior state or unaffected batch members.
+	FileListWriteModeBlobOnly FileListWriteMode = "blob_only"
+)
+
+// ParseFileListWriteMode resolves a configured write mode, defaulting empty to
+// dual_write and failing closed on unknown values.
+func ParseFileListWriteMode(mode FileListWriteMode) (FileListWriteMode, error) {
+	switch mode {
+	case "", FileListWriteModeDualWrite:
+		return FileListWriteModeDualWrite, nil
+	case FileListWriteModeBlobOnly:
+		return FileListWriteModeBlobOnly, nil
+	default:
+		return "", fmt.Errorf("invalid dht_crawler.file_list_write_mode %q: want %q or %q",
+			mode, FileListWriteModeDualWrite, FileListWriteModeBlobOnly)
+	}
+}
 
 type Config struct {
 	// ScalingFactor is a rough proxy for resource usage of the crawler; concurrency and buffer size of the various
@@ -20,6 +52,9 @@ type Config struct {
 	// The pieces take up quite a lot of space, and aren't currently very useful,
 	// but they may be used by future features.
 	SavePieces bool
+	// FileListWriteMode controls whether multi-file lists are dual-written (blob + torrent_files)
+	// or written as blobs only (never touching torrent_files). Separate from read-side flags.
+	FileListWriteMode FileListWriteMode
 	// RescrapeThreshold is the amount of time that must pass before a torrent is rescraped
 	// to count seeders and leechers.
 	RescrapeThreshold time.Duration
@@ -32,6 +67,7 @@ func NewDefaultConfig() Config {
 		ReseedBootstrapNodesInterval: time.Minute,
 		SaveFilesThreshold:           100,
 		SavePieces:                   false,
+		FileListWriteMode:            FileListWriteModeDualWrite,
 		RescrapeThreshold:            time.Hour * 24 * 30,
 	}
 }
