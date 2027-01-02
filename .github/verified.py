@@ -105,6 +105,7 @@ COUNTS = {
         "live-PG search service (Spock drives it, and Ephyra compares it with Go)",
         "live-PG stores (the search index followers and the Parquet store)",
         "long tests (release)",
+        "storage-opt proofs, controls, and Pareto checks",
         "test",
         "which images have changed",
         "whole crawlers on a made-up DHT",
