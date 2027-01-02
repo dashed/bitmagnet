@@ -121,6 +121,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Importer | [The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work](#import-saves) | L1, L2, L3 | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 | Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
+| Storage optimization | [Same-file `(extension, [min_size, max_size])` existence summaries never emit a false definitive answer, never fall back unnecessarily on an admitted finite partition, never decide definitively on incomplete or stale evidence, and restore the exact full-list outcome on fallback](#storage-opt-file-filter) | L1, L3, L5 | L5 | P0 |
 
 ## DHT messages
 
@@ -2028,6 +2029,28 @@ A program takes all its settings at the start, or ends there and names one that 
 - **Way to L3:** The same model and driver for each program.
 - **Done when:** The rule names no file but the owner's, and the driver runs with every program.
 - **Depends on:** [#272](https://github.com/dashed/bitmagnet/issues/272)
+
+## Storage optimization
+
+### storage-opt-file-filter
+
+Same-file `(extension, [min_size, max_size])` existence summaries never emit a false definitive answer, never fall back unnecessarily on an admitted finite partition, never decide definitively on incomplete or stale evidence, and restore the exact full-list outcome on fallback.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-storage-opt/src/file_filter.rs`
+- **Programs:** `bitmagnet-storage-opt`
+- **Ways around it:** none known
+- **Now:** L1, L3, L5. Pure canonical semantics and tri-state partition occupancy decisions live in `bitmagnet-storage-opt::file_filter`. Eleven Lean 4 theorems verified under pinned `slean` prove tri-state soundness, exact fallback equivalence across all six file-list states (`KnownComplete`, `AbsentByPolicy`, `Partial`, `Stale`, `Missing`, `Damaged`), completeness (no unnecessary fallback for arbitrary valid finite partitions), lower-bound sufficiency and minimality of per-extension maximum (`Option Nat`), and the `2^|D|` exact range-query lower bound via singleton queries. Ephyra runs 2,000 randomized differential cases against the executable Lean 4 oracle (`file-filter-oracle`) covering all six list states, all three summary freshness states, Unicode paths, empty extensions, duplicate paths/indices, and out-of-domain sizes. Four Kani harnesses prove the real Rust bitmask decision, completeness/freshness guards, same-file coupling, and lower-bound summary directly. The companion `minimax.rs` module exhaustively cross-checks all Bell(8) = 4,140 set partitions across 38,154,240 `(design, subset, interval)` cases with zero incorrect definitive answers and zero unnecessary fallbacks. Lean theorems give no separate L2 claim here because CI checks no Lean-model mutation control.
+- **Specification:** `bitmagnet-lean/Bitmagnet/StorageOpt/FileFilter.lean`
+- **Evidence:** `theorem Bitmagnet.StorageOpt.FileFilter.*`, `generated storage_opt_file_filter_lean`, `harness bitmagnet_storage_opt::file_filter::proofs::*`
+- **Proven:** Every definitive `Yes`/`No` bitmask summary decision matches the full scan and `Unknown` occurs only when two subsets sharing the summary disagree (`harness bitmagnet_storage_opt::file_filter::proofs::bitmask_tri_state_is_sound_and_never_falls_back_unnecessarily`); Non-complete file lists and stale or absent summaries never yield a definitive `Yes`/`No` decision (`harness bitmagnet_storage_opt::file_filter::proofs::guarded_summary_never_decides_definitively_on_incomplete_or_non_current`); Same-file matching never combines an extension from one file with a size from another file (`harness bitmagnet_storage_opt::file_filter::proofs::same_file_coupling_rejects_cross_file_extension_and_size_combination`); Per-extension maximum size plus absent state answers every lower-bound query identically to a full scan (`harness bitmagnet_storage_opt::file_filter::proofs::lower_bound_max_summary_matches_full_scan`)
+- **Refused:** 4 bugs planted in the code by [`planted/storage-opt.toml`](spec/planted/storage-opt.toml), when somebody starts them; 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Five planted-bug controls in `planted/storage-opt.toml` (combining two files across extensions/sizes, always falling back, suppressing a legitimate `Yes`, deciding definitively on incomplete evidence, and missing noncontiguous partitions) and five Kani planted-bug controls in `kani_controls.py` verify that each defect class fails for its intended reason.
+- **Bounds:** Lean 4 theorems quantify over arbitrary finite partitions, size lists, and intervals. Kani harnesses verify arbitrary valid partitions of `{1..=8}`, arbitrary 8-bit subsets and nonempty intervals, all five non-complete evidence statuses and three freshness states, two arbitrary files with 64-bit sizes for same-file coupling, and up to four 64-bit sizes for lower-bound max summaries. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Wiring compact summaries into PostgreSQL search storage and measured query-plan benchmarks (tracked in #795, #796, and #793).
+- **Architecture:** Done for the pure canonical oracle and bounded minimax synthesis slice; PostgreSQL summary storage integration follows in subsequent #793 slices.
+- **Way to L5:** Lean 4 unbounded proofs plus executable Lean oracle conformance via Ephyra and Kani implementation proofs on the pure Rust decision kernel.
+- **Done when:** All 11 Lean theorems verify cleanly under pinned slean, 2,000 Ephyra Rust-vs-Lean differential cases pass with full branch coverage, all 4 Kani harnesses and all planted-bug controls pass, and the 38,154,240-case minimax experiment verifies zero errors and zero unnecessary fallbacks.
+- **Depends on:** [#794](https://github.com/dashed/bitmagnet/issues/794), [#797](https://github.com/dashed/bitmagnet/issues/797)
 
 ## One abstraction for each class of defects
 

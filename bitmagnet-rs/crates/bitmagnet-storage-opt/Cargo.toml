@@ -1,0 +1,18 @@
+[package]
+name = "bitmagnet-storage-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Canonical file-search semantics, tri-state partition summaries, and exact minimax experiment (#794, #797)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+
+[lints]
+workspace = true

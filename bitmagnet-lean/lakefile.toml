@@ -1,5 +1,5 @@
 name = "bitmagnet"
-defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape", "crawler-flow", "one-each", "node-handover", "cached-block-filter", "exact-top-k"]
+defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape", "crawler-flow", "one-each", "node-handover", "cached-block-filter", "exact-top-k", "file-filter-oracle"]
 
 [leanOptions]
 autoImplicit = false
@@ -47,3 +47,7 @@ root = "Conformance.CachedBlockFilter"
 [[lean_exe]]
 name = "exact-top-k"
 root = "Conformance.ExactTopK"
+
+[[lean_exe]]
+name = "file-filter-oracle"
+root = "Conformance.FileFilter"

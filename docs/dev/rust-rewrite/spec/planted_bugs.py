@@ -84,6 +84,7 @@ HELPERS = {
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
     "lean-versions": LAKE.format("versions"),
+    "lean-file-filter-oracle": LAKE.format("file-filter-oracle"),
 }
 
 

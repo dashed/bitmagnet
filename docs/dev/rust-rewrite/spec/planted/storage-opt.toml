@@ -1,0 +1,112 @@
+# Planted-bug controls for `bitmagnet-storage-opt` (#794, #797).
+# Demonstrates that cross-file combinations, always-unknown fallbacks,
+# suppressed legitimate results, false definite answers on incomplete lists,
+# and missing partitions are each caught for their exact intended reason.
+
+[programs.lean]
+cargo = "-p bitmagnet-storage-opt --test lean_file_filter"
+helpers = { BITMAGNET_LEAN_FILE_FILTER_ORACLE = "lean-file-filter-oracle" }
+
+[programs.controls]
+cargo = "-p bitmagnet-storage-opt --test minimax_and_controls"
+
+[[bugs]]
+name = "combines extension from one file with size from another"
+file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
+edits = [
+  { old = '''        FileListState::KnownComplete { files } => OracleOutcome::Definitive {
+            matched: files.iter().any(|file| file_matches(file, query)),
+        },''', new = '''        FileListState::KnownComplete { files } => OracleOutcome::Definitive {
+            matched: files
+                .iter()
+                .any(|file| file.effective_extension() == normalize_extension(&query.extension))
+                && files.iter().any(|file| query.interval.contains(file.size)),
+        },''' },
+]
+caught_by = [
+  { program = "controls", test = "negative_control_cross_file_ext_size_rejected", message = "small .mkv + large .zip must NOT satisfy .mkv >= 50" },
+  { program = "lean", test = "rust_file_filter_conforms_to_lean_oracle", property = "storage_opt_file_filter_lean", message = "Rust file-filter decision diverged from Lean 4 oracle" },
+]
+
+[[bugs]]
+name = "always falls back to Unknown even when uniquely determined"
+file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
+edits = [
+  { old = '''    if any_occupied_contained {
+        return SummaryDecision::Yes;
+    }
+
+    let all_occupied_disjoint = groups
+        .iter()
+        .zip(occ.iter())
+        .all(|(group, &is_occ)| !is_occ || group.iter().all(|&sz| !interval.contains(sz)));
+    if all_in_domain && all_occupied_disjoint {
+        return SummaryDecision::No;
+    }''', new = '''    let _ = (any_occupied_contained, groups, occ, interval);''' },
+]
+caught_by = [
+  { program = "controls", test = "all_six_list_states_and_three_freshness_states_force_expected_decisions", message = "assertion `left == right` failed" },
+  { program = "lean", test = "rust_file_filter_conforms_to_lean_oracle", property = "storage_opt_file_filter_lean", message = "Rust file-filter decision diverged from Lean 4 oracle" },
+]
+
+[[bugs]]
+name = "suppresses a legitimate Yes result as No"
+file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
+edits = [
+  { old = '''    if any_occupied_contained {
+        return SummaryDecision::Yes;
+    }''', new = '''    if any_occupied_contained {
+        return SummaryDecision::No;
+    }''' },
+]
+caught_by = [
+  { program = "controls", test = "all_six_list_states_and_three_freshness_states_force_expected_decisions", message = "assertion `left == right` failed" },
+  { program = "lean", test = "rust_file_filter_conforms_to_lean_oracle", property = "storage_opt_file_filter_lean", message = "Rust file-filter decision diverged from Lean 4 oracle" },
+]
+
+[[bugs]]
+name = "returns a definite No on non-complete file list evidence"
+file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
+edits = [
+  { old = '''pub fn eval_summary(
+    status: Option<EvidenceStatus>,
+    freshness: SummaryFreshness,
+    partition: &Partition,
+    summary: &OccupancySummary,
+    interval: SizeInterval,
+) -> SummaryDecision {
+    if let Some(status) = status {
+        return SummaryDecision::Unknown {
+            reason: FallbackReason::IncompleteEvidence { status },
+        };
+    }''', new = '''pub fn eval_summary(
+    status: Option<EvidenceStatus>,
+    freshness: SummaryFreshness,
+    partition: &Partition,
+    summary: &OccupancySummary,
+    interval: SizeInterval,
+) -> SummaryDecision {
+    if let Some(_status) = status {
+        return SummaryDecision::No;
+    }''' },
+]
+caught_by = [
+  { program = "controls", test = "all_six_list_states_and_three_freshness_states_force_expected_decisions", message = "assertion `left == right` failed" },
+  { program = "lean", test = "rust_file_filter_conforms_to_lean_oracle", property = "storage_opt_file_filter_lean", message = "Rust file-filter decision diverged from Lean 4 oracle" },
+]
+
+[[bugs]]
+name = "misses noncontiguous set partitions when enumerating Bell(8)"
+file = "crates/bitmagnet-storage-opt/src/minimax.rs"
+edits = [
+  { old = '''        for g in 0..next_group {
+            rgs[pos] = g;
+            backtrack(pos + 1, n, next_group, rgs, out);
+        }''', new = '''        if next_group > 0 {
+            rgs[pos] = next_group - 1;
+            backtrack(pos + 1, n, next_group, rgs, out);
+        }''' },
+]
+caught_by = [
+  { program = "controls", test = "bell_numbers_1_through_8_and_partition_validity", message = "partition count must match exactly" },
+]

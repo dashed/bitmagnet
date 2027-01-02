@@ -74,6 +74,8 @@ members = [
     # Offline storage footprint inventory (read-only snapshot) and repeatable
     # disposable-restore benchmark + deterministic smoke workload harness (#795).
     "crates/bitmagnet-storage-bench",
+    # Canonical file-search semantics and partition summary minimax experiment (#794, #797).
+    "crates/bitmagnet-storage-opt",
 ]
 
 [workspace.package]

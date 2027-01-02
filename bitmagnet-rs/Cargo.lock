@@ -1651,6 +1651,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-storage-opt"
+version = "0.1.0"
+dependencies = [
+ "bitmagnet-campaign",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bitmagnet-tape"
 version = "0.1.0"
 dependencies = [

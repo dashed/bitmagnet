@@ -3238,3 +3238,33 @@ accept = "The rule names no file but the owner's, and the driver runs with every
 priority = "P2"
 target = 3
 needs = ["[#272](https://github.com/dashed/bitmagnet/issues/272)"]
+
+# ---- Storage optimization ----
+
+[[guarantee]]
+id = "storage-opt-file-filter"
+part = "Storage optimization"
+promise = "Same-file `(extension, [min_size, max_size])` existence summaries never emit a false definitive answer, never fall back unnecessarily on an admitted finite partition, never decide definitively on incomplete or stale evidence, and restore the exact full-list outcome on fallback"
+owner = ["bitmagnet-rs/crates/bitmagnet-storage-opt/src/file_filter.rs"]
+spec = ["bitmagnet-lean/Bitmagnet/StorageOpt/FileFilter.lean"]
+programs = ["bitmagnet-storage-opt"]
+levels = [1, 3, 5]
+state = "Pure canonical semantics and tri-state partition occupancy decisions live in `bitmagnet-storage-opt::file_filter`. Eleven Lean 4 theorems verified under pinned `slean` prove tri-state soundness, exact fallback equivalence across all six file-list states (`KnownComplete`, `AbsentByPolicy`, `Partial`, `Stale`, `Missing`, `Damaged`), completeness (no unnecessary fallback for arbitrary valid finite partitions), lower-bound sufficiency and minimality of per-extension maximum (`Option Nat`), and the `2^|D|` exact range-query lower bound via singleton queries. Ephyra runs 2,000 randomized differential cases against the executable Lean 4 oracle (`file-filter-oracle`) covering all six list states, all three summary freshness states, Unicode paths, empty extensions, duplicate paths/indices, and out-of-domain sizes. Four Kani harnesses prove the real Rust bitmask decision, completeness/freshness guards, same-file coupling, and lower-bound summary directly. The companion `minimax.rs` module exhaustively cross-checks all Bell(8) = 4,140 set partitions across 38,154,240 `(design, subset, interval)` cases with zero incorrect definitive answers and zero unnecessary fallbacks. Lean theorems give no separate L2 claim here because CI checks no Lean-model mutation control."
+evidence = ["theorem Bitmagnet.StorageOpt.FileFilter.*", "generated storage_opt_file_filter_lean", "harness bitmagnet_storage_opt::file_filter::proofs::*"]
+planted = ["planted/storage-opt.toml", "kani_controls.py"]
+bounds = "Lean 4 theorems quantify over arbitrary finite partitions, size lists, and intervals. Kani harnesses verify arbitrary valid partitions of `{1..=8}`, arbitrary 8-bit subsets and nonempty intervals, all five non-complete evidence statuses and three freshness states, two arbitrary files with 64-bit sizes for same-file coupling, and up to four 64-bit sizes for lower-bound max summaries. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+controls = "Five planted-bug controls in `planted/storage-opt.toml` (combining two files across extensions/sizes, always falling back, suppressing a legitimate `Yes`, deciding definitively on incomplete evidence, and missing noncontiguous partitions) and five Kani planted-bug controls in `kani_controls.py` verify that each defect class fails for its intended reason."
+missing = "Wiring compact summaries into PostgreSQL search storage and measured query-plan benchmarks (tracked in #795, #796, and #793)."
+change = "Done for the pure canonical oracle and bounded minimax synthesis slice; PostgreSQL summary storage integration follows in subsequent #793 slices."
+technique = "Lean 4 unbounded proofs plus executable Lean oracle conformance via Ephyra and Kani implementation proofs on the pure Rust decision kernel."
+accept = "All 11 Lean theorems verify cleanly under pinned slean, 2,000 Ephyra Rust-vs-Lean differential cases pass with full branch coverage, all 4 Kani harnesses and all planted-bug controls pass, and the 38,154,240-case minimax experiment verifies zero errors and zero unnecessary fallbacks."
+priority = "P0"
+target = 5
+needs = ["[#794](https://github.com/dashed/bitmagnet/issues/794)", "[#797](https://github.com/dashed/bitmagnet/issues/797)"]
+[guarantee.runs]
+"generated storage_opt_file_filter_lean" = "eval_with_fallback"
+[guarantee.states]
+"harness bitmagnet_storage_opt::file_filter::proofs::bitmask_tri_state_is_sound_and_never_falls_back_unnecessarily" = "Every definitive `Yes`/`No` bitmask summary decision matches the full scan and `Unknown` occurs only when two subsets sharing the summary disagree"
+"harness bitmagnet_storage_opt::file_filter::proofs::guarded_summary_never_decides_definitively_on_incomplete_or_non_current" = "Non-complete file lists and stale or absent summaries never yield a definitive `Yes`/`No` decision"
+"harness bitmagnet_storage_opt::file_filter::proofs::same_file_coupling_rejects_cross_file_extension_and_size_combination" = "Same-file matching never combines an extension from one file with a size from another file"
+"harness bitmagnet_storage_opt::file_filter::proofs::lower_bound_max_summary_matches_full_scan" = "Per-extension maximum size plus absent state answers every lower-bound query identically to a full scan"
