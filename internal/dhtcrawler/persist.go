@@ -3,6 +3,7 @@ package dhtcrawler
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -65,8 +66,22 @@ func (c *crawler) persistTorrentsInParts(ctx context.Context, is []infoHashWithM
 	})
 }
 
+// ErrBlobEncodingFailed reports that blob encoding failed for a required multi-file list
+// in FileListWriteModeBlobOnly, so the torrent was refused atomically.
+var ErrBlobEncodingFailed = errors.New("blob encoding failed in blob-only mode")
+
 // persistTorrentBatch persists the torrents in one transaction.
 func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMetaInfo) error {
+	writeMode, modeErr := ParseFileListWriteMode(c.fileListWriteMode)
+	if modeErr != nil {
+		return modeErr
+	}
+
+	serialize := c.serializeFiles
+	if serialize == nil {
+		serialize = blobmigration.SerializeFiles
+	}
+
 	torrentsToPersist := make([]*model.Torrent, 0, len(is))
 
 	var torrentFilesToPersist []*model.TorrentFile
@@ -78,6 +93,7 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 	var torrentPiecesToPersist []*model.TorrentPieces
 
 	hashMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
+	scrapeMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
 
 	var hashesToClassify []protocol.ID
 
@@ -101,13 +117,24 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 
 		hashMap[i.infoHash] = i
 
-		if t, err := createTorrentModel(
-			i.infoHash, i.metaInfo, c.savePieces, c.saveFilesThreshold); err != nil {
+		if t, err := createTorrentModelWithMode(
+			i.infoHash, i.metaInfo, c.savePieces, c.saveFilesThreshold, writeMode, serialize); err != nil {
+			if errors.Is(err, ErrBlobEncodingFailed) {
+				c.torrentsDropped.WithLabelValues("blob_encoding_failed").Inc()
+				c.logger.Errorw("refusing multi-file torrent in blob-only mode after blob encoding failure",
+					"infoHash", i.infoHash, "error", err)
+
+				continue
+			}
+
+			scrapeMap[i.infoHash] = i
 			c.logger.Errorf("error creating torrent model: %s", err.Error())
 		} else {
-			for _, f := range t.Files {
-				fc := f
-				torrentFilesToPersist = append(torrentFilesToPersist, &fc)
+			if writeMode == FileListWriteModeDualWrite {
+				for _, f := range t.Files {
+					fc := f
+					torrentFilesToPersist = append(torrentFilesToPersist, &fc)
+				}
 			}
 
 			if len(t.Files) > 0 {
@@ -141,9 +168,14 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 			}
 
 			torrentsToPersist = append(torrentsToPersist, &t)
+			scrapeMap[i.infoHash] = i
 
 			hashesToClassify = append(hashesToClassify, i.infoHash)
 		}
+	}
+
+	if len(torrentsToPersist) == 0 {
+		return nil
 	}
 
 	jobs, err := classifyJobs(hashesToClassify)
@@ -156,7 +188,7 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 			return err
 		}
 
-		if len(torrentFilesToPersist) > 0 {
+		if writeMode == FileListWriteModeDualWrite && len(torrentFilesToPersist) > 0 {
 			if err := tx.WithContext(ctx).TorrentFile.Clauses(clause.OnConflict{
 				DoNothing: true,
 			}).CreateInBatches(torrentFilesToPersist, 100); err != nil {
@@ -195,7 +227,7 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 	c.persistedTotal.With(prometheus.Labels{"entity": "Torrent"}).Add(float64(len(torrentsToPersist)))
 	c.logger.Debugw("persisted torrents", "count", len(torrentsToPersist))
 
-	for _, i := range hashMap {
+	for _, i := range scrapeMap {
 		select {
 		case <-ctx.Done():
 			return nil
@@ -223,6 +255,24 @@ func torrentPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
 	updates := clause.AssignmentColumns([]string{"name", "updated_at"})
 
 	for _, column := range []string{"files_status", "files_count", "files_data", "file_extensions"} {
+		if column == "files_data" {
+			updates = append(updates, clause.Assignment{
+				Column: clause.Column{Name: column},
+				Value: gorm.Expr(
+					"CASE WHEN torrents.files_status = 'multi' AND excluded.files_status = 'over_threshold' " +
+						"THEN COALESCE(torrents.files_data, excluded.files_data) " +
+						"WHEN torrents.files_status = 'multi' AND excluded.files_status = 'multi' " +
+						"AND excluded.files_data IS NULL " +
+						"AND (torrents.files_count IS NULL OR torrents.files_count = excluded.files_count) " +
+						"AND torrents.file_extensions = excluded.file_extensions " +
+						"THEN torrents.files_data " +
+						"ELSE excluded.files_data END",
+				),
+			})
+
+			continue
+		}
+
 		updates = append(updates, clause.Assignment{Column: clause.Column{Name: column}, Value: gorm.Expr(fmt.Sprintf(
 			"CASE WHEN torrents.files_status = 'multi' AND excluded.files_status = 'over_threshold' "+
 				"THEN COALESCE(torrents.%[1]s, excluded.%[1]s) ELSE excluded.%[1]s END", column,
@@ -237,21 +287,31 @@ func torrentPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
 }
 
 func torrentFileSummaryPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
+	updates := clause.AssignmentColumns([]string{
+		"file_count",
+		"total_size",
+		"largest_file_size",
+		"extensions",
+		"has_video",
+		"has_subtitle",
+		"has_audio",
+		"updated_at",
+	})
+	updates = append(updates, clause.Assignment{
+		Column: clause.Column{Name: "compressed_bytes"},
+		Value: gorm.Expr(
+			"COALESCE(excluded.compressed_bytes, " +
+				"CASE WHEN torrent_file_summary.file_count = excluded.file_count " +
+				"AND torrent_file_summary.extensions = excluded.extensions " +
+				"THEN torrent_file_summary.compressed_bytes ELSE NULL END)",
+		),
+	})
+
 	return tx.Torrent.UnderlyingDB().WithContext(ctx).
 		Table(model.TableNameTorrentFileSummary).
 		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "info_hash"}},
-			DoUpdates: clause.AssignmentColumns([]string{
-				"file_count",
-				"total_size",
-				"largest_file_size",
-				"extensions",
-				"has_video",
-				"has_subtitle",
-				"has_audio",
-				"compressed_bytes",
-				"updated_at",
-			}),
+			Columns:   []clause.Column{{Name: "info_hash"}},
+			DoUpdates: updates,
 		})
 }
 
@@ -261,6 +321,33 @@ func createTorrentModel(
 	savePieces bool,
 	saveFilesThreshold uint,
 ) (model.Torrent, error) {
+	return createTorrentModelWithMode(
+		hash,
+		parsed,
+		savePieces,
+		saveFilesThreshold,
+		FileListWriteModeDualWrite,
+		blobmigration.SerializeFiles,
+	)
+}
+
+func createTorrentModelWithMode(
+	hash protocol.ID,
+	parsed metainfo.ParsedInfo,
+	savePieces bool,
+	saveFilesThreshold uint,
+	writeMode FileListWriteMode,
+	serialize func([]model.TorrentFile) ([]byte, error),
+) (model.Torrent, error) {
+	writeMode, modeErr := ParseFileListWriteMode(writeMode)
+	if modeErr != nil {
+		return model.Torrent{}, modeErr
+	}
+
+	if serialize == nil {
+		serialize = blobmigration.SerializeFiles
+	}
+
 	info := parsed.Info
 	name := info.BestName()
 
@@ -319,9 +406,19 @@ func createTorrentModel(
 	var fileExts []string
 
 	if len(files) > 0 {
-		if blobData, blobErr := blobmigration.SerializeFiles(files); blobErr == nil {
+		exts := blobmigration.ExtractUniqueExtensions(files)
+
+		blobData, blobErr := serialize(files)
+		if blobErr != nil {
+			if writeMode == FileListWriteModeBlobOnly {
+				return model.Torrent{}, fmt.Errorf("%w: %w", ErrBlobEncodingFailed, blobErr)
+			}
+			// DualWrite fallback: keep legacy torrent_files rows, summary (compressed_bytes = NULL),
+			// and consistent torrents.file_extensions derived from the exact persisted file list.
+			fileExts = exts
+		} else {
 			filesData = blobData
-			fileExts = blobmigration.ExtractUniqueExtensions(files)
+			fileExts = exts
 		}
 	}
 

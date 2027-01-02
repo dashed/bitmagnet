@@ -12,6 +12,7 @@ use sqlx::PgPool;
 
 use self::transaction::{Attempt, PgSaver};
 use crate::batch_write::DhtBatchWriter;
+use crate::persist_torrent::FileListWriteMode;
 use crate::pg_source_batch_writer::Scrape;
 use crate::pg_torrent_batch_writer::Prepared;
 use crate::{DhtSourceWrite, DhtTorrentWrite};
@@ -58,6 +59,7 @@ impl Default for PgSaveLimits {
 #[must_use = "the adapter must be installed as a DHT torrent batch writer"]
 pub struct PgDhtTorrentBatchWriter {
     saver: PgSaver,
+    write_mode: FileListWriteMode,
 }
 
 impl PgDhtTorrentBatchWriter {
@@ -65,13 +67,20 @@ impl PgDhtTorrentBatchWriter {
     pub fn new(pool: PgPool) -> Self {
         Self {
             saver: PgSaver::new(pool),
+            write_mode: FileListWriteMode::DualWrite,
         }
     }
 
     pub fn with_limits(self, limits: PgSaveLimits) -> Self {
         Self {
             saver: self.saver.with_limits(limits),
+            ..self
         }
+    }
+
+    /// Configure whether this writer dual-writes legacy `torrent_files` rows or writes blobs only.
+    pub fn with_file_list_write_mode(self, write_mode: FileListWriteMode) -> Self {
+        Self { write_mode, ..self }
     }
 }
 
@@ -81,7 +90,7 @@ impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
         let mut left: Vec<_> = torrents.iter().collect();
         let mut left_out = Vec::new();
         loop {
-            let prepared = Prepared::for_save(left)?;
+            let prepared = Prepared::for_save_in_mode(left, self.write_mode)?;
             let blocked = match self.saver.write(&prepared).await? {
                 Attempt::Blocked(blocked) => blocked,
                 Attempt::NeedsJobs(pending) => {

@@ -39,7 +39,7 @@ var updateDHTCrawlerScrapeParity = flag.Bool(
 	"rewrite the Rust DHT crawler scrape parity fixture",
 )
 
-const crawlerScrapeFixtureSHA256 = "ea6a35df3c02493c1c2a84ae2be2ee66e2e108ae2d3fd332924c57248beb5baa"
+const crawlerScrapeFixtureSHA256 = "3faa02487377e6e1579fdbd4d30f6986d245943a9659967a8067ece0b71d972f"
 
 var crawlerScrapeFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -62,13 +62,13 @@ var crawlerScrapeExpectedNormalizedASTSHA256 = map[string]string{
 	"buffered.Run":                          "0a8f90020ab24fb50cad498fcf376777cde3b5f6aa6424da3e66b15b54e3292f",
 	"client.GetPeersScrapeResult":           "29ab4bacfa43d6fcf24bae657383eb602540d7c7e4f0383981d093fc4b1491bb",
 	"client.serverAdapter.GetPeersScrape":   "8c51361928643a78fd8e53b47d27e856e95d793a9a979212bec1eaec7544e3de",
-	"config.NewDefaultConfig":               "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
+	"config.NewDefaultConfig":               "2afa453bd1d03fa7ef52c3c006fb5ab85fe322713f69ec70f8a88eca3be90339",
 	"crawler.infoHashWithScrape":            "c9f4fdef915a61322eeaab348afd5896744000a5382416f474de44f21a6f835c",
 	"crawler.nodeHasPeersForHash":           "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":                         "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
 	"dht.ScrapeBloomFilter.ToBloomFilter":   "e059407f4ec58d9dced133d4add48bf41ed499fa15546d270ac17a882148608b",
 	"discovery.NewDiscoveredNodes":          "8fcfcd3864cc5e815edbc40e3dd96393bddeb97ccf7c8eaa7fb30c7ad6382a17",
-	"factory.New":                           "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
+	"factory.New":                           "fa99af11c0b84f97afc9fbbd7548cb63ed5509e36e13a664c5c71aba2fa05437",
 	"ktable.DropAddr":                       "ab8ca0a52e22a72b0e37325cbccccf98de5211fc415e0ae139015ccdc9e91cd3",
 	"ktable.NodeResponded":                  "d941aca8cb4aee9283dd9ab81c2e86d64a74d71dd3b20e867c0933d537fde542",
 	"ktable.PutNode":                        "f85a3fc30b4e45d98dadc9b26ff08b34a49e97d01757e4aa8d69757b0cacdc00",
@@ -981,9 +981,9 @@ func crawlerScrapePrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/scrape_bloom.jsonl":                 "760f868a2cb53d8342e02c84b99ec0335fa20df52d5d2695b00d3f7e2d7ac287",
 		"testdata/parity/dht/ktable_core.jsonl":                  "b49854c20df24afec5f9bf76c22b2bdd12ca0a629cd3f199a742d44adf99844e",
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
-		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "b45962149afb823c9ba8c89080b204cccef9c4b3dad552e1eba5206f719db51e",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "42416c231522f8bf107a67692540a7d0bd70916918bc4c35de630e6cff81d9ea",
+		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "4a467cb1804cf48dbb0aa6150989b8159ead3d5aeace5f36ac651821e5baa498",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "9374be7609f3e80ba6d128db2334eab5c35bea53c58a39d87a387e11596ccdb2",
 	}
 	crawlerScrapeValidateDigests(t, want)
 	return want
@@ -995,10 +995,10 @@ func crawlerScrapeSourceDigests(t *testing.T) map[string]string {
 		"internal/bloom/bloom.go":                             "7fd2ef4970e108eb6b66d05f73aa0772864a93bdb49bee8e27697a321a8a9106",
 		"internal/concurrency/batching_channel.go":            "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
 		"internal/concurrency/buffered_concurrent_channel.go": "4be882800ec66d0c1709319fe029d61773c3f4a37bdb409e3a2f7d5d415d954c",
-		"internal/dhtcrawler/config.go":                       "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
-		"internal/dhtcrawler/crawler.go":                      "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
+		"internal/dhtcrawler/config.go":                       "98b222144c0370ac31a5ae0351dee4a38a515023dc0166fdad9b4fbc0c7249b1",
+		"internal/dhtcrawler/crawler.go":                      "251d35bab733fb8253dbbd6cff904fd14f4c2df9e16fee647627fb49f7fe1e3d",
 		"internal/dhtcrawler/discovered_nodes.go":             "22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027",
-		"internal/dhtcrawler/factory.go":                      "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
+		"internal/dhtcrawler/factory.go":                      "80ee4b10b2ef4959787c5a8204fe7d2d90e3949e0c06afb9639dcc21e3261f2a",
 		"internal/dhtcrawler/scrape.go":                       "bf051e1c248e11acbcf7503122d958be0c43ec1986443f27eba993b5974f0694",
 		"internal/protocol/id.go":                             "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
 		"internal/protocol/dht/scrape.go":                     "7dd152311451eb95c580bb7e49822a51b775bd532bc2add14c9feea8432af6bd",

@@ -41,11 +41,35 @@ pub(crate) const fn keeps_file_list(files: u64, limit: u64) -> bool {
     files <= limit
 }
 
+/// How a crawler persists multi-file lists for torrents within `save_files_threshold`.
+///
+/// This is a write-side capability boundary, intentionally separate from read-side flags
+/// (such as `DropCompatibleReads`). During cutover an operator may read exclusively from
+/// blobs while still dual-writing; switching to [`Self::BlobOnly`] stops writing to
+/// `torrent_files` and requires a complete durable compressed blob for every retained
+/// multi-file list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileListWriteMode {
+    /// Persist both the compressed `torrents.files_data` blob and legacy `torrent_files`
+    /// rows. If blob encoding fails, commit the legacy `torrent_files` rows, matching
+    /// `torrent_file_summary` (`compressed_bytes = NULL`), consistent `torrents.file_extensions`
+    /// JSONB projection derived from the persisted file list, and same-transaction
+    /// classification work atomically.
+    #[default]
+    DualWrite,
+    /// Persist multi-file lists only in `torrents.files_data` (never inserting into
+    /// `torrent_files`, working even when `torrent_files` is absent). If blob encoding fails,
+    /// refuse that torrent atomically — preserving prior committed state on replacements and
+    /// preserving unaffected batch members.
+    BlobOnly,
+}
+
 /// Pure torrent-projection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtTorrentPlanConfig {
     pub save_pieces: bool,
     pub save_files_threshold: u64,
+    pub file_list_write_mode: FileListWriteMode,
 }
 
 impl Default for DhtTorrentPlanConfig {
@@ -53,6 +77,7 @@ impl Default for DhtTorrentPlanConfig {
         Self {
             save_pieces: false,
             save_files_threshold: DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD,
+            file_list_write_mode: FileListWriteMode::DualWrite,
         }
     }
 }
@@ -96,9 +121,20 @@ impl DhtTorrentPlanner {
         requests: &[DhtPersistTorrentRequest],
         existing_v2: &DhtResolvedExistingV2,
     ) -> DhtTorrentPersistPlan {
-        plan_with(requests, existing_v2, self.config, &mut |files| {
+        self.plan_with_encoder(requests, existing_v2, &mut |files| {
             serialize_files(files).map_err(|error| error.to_string())
         })
+    }
+
+    /// Plan one ordered batch with an explicit blob encoder.
+    #[must_use]
+    pub(crate) fn plan_with_encoder(
+        &self,
+        requests: &[DhtPersistTorrentRequest],
+        existing_v2: &DhtResolvedExistingV2,
+        encode_blob: &mut BlobEncoder<'_>,
+    ) -> DhtTorrentPersistPlan {
+        plan_with(requests, existing_v2, self.config, encode_blob)
     }
 }
 
@@ -119,8 +155,10 @@ pub(crate) fn names(
 /// torrent. That it was found in the DHT and that a job has to read it goes without saying: the writer
 /// makes both from the torrent.
 ///
-/// As in Go, `file_extensions` is `None` if there is no `files_data`, and otherwise the sorted extensions,
-/// also if no file has one.
+/// `file_extensions` is `None` when no file list is persisted (`Single`, `OverThreshold`, `NoInfo`),
+/// and otherwise the sorted unique extensions derived from the exact persisted file list (including
+/// in `DualWrite` fallback when `files_data` is `None` and legacy `torrent_files` rows carry the list,
+/// and as `Some(vec![])` when a persisted multi-file list has no extractable extensions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentWrite {
     pub info_hash: InfoHash,
@@ -167,10 +205,11 @@ pub struct DhtTorrentPiecesWrite {
     pub pieces: Vec<u8>,
 }
 
-/// Stable planner diagnostics for Go-compatible availability fallbacks.
+/// Stable planner diagnostics for blob encoding fallbacks and refusals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DhtTorrentPlanDiagnostic {
-    /// Go keeps the relational projection when optional blob encoding fails.
+    /// Blob encoding failed: in `DualWrite` mode the legacy rows, summary, and consistent
+    /// `file_extensions` projection are kept; in `BlobOnly` mode the torrent is refused.
     BlobEncodingFailed {
         input_index: u64,
         info_hash: InfoHash,
@@ -178,11 +217,21 @@ pub(crate) enum DhtTorrentPlanDiagnostic {
     },
 }
 
-/// A request to save metadata under a hash that is not its own.
+/// Why a request could not be projected into a durable torrent write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DhtTorrentProjectionFailureReason {
+    /// The metadata does not match the requested info hash.
+    WrongMetadata,
+    /// In `BlobOnly` mode, a required multi-file list could not be encoded into a durable blob.
+    BlobEncodingFailed,
+}
+
+/// A request that could not be projected into a durable torrent write.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DhtTorrentProjectionFailure {
     pub input_index: u64,
     pub info_hash: InfoHash,
+    pub reason: DhtTorrentProjectionFailureReason,
 }
 
 /// Exact planner conservation counters.
@@ -269,7 +318,7 @@ impl Scrapes {
     }
 }
 
-type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;
+pub(crate) type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;
 
 fn plan_with(
     requests: &[DhtPersistTorrentRequest],
@@ -296,38 +345,52 @@ fn plan_with(
             Verdict::Save => true,
         };
 
-        plan.scrapes.0.push(Scrape {
-            request: DhtInfoHashTriageRequest {
-                info_hash: primary,
-                source_node_addr: request.source_node_addr,
-            },
-            is_planned: false,
-        });
-
+        let scrape_request = DhtInfoHashTriageRequest {
+            info_hash: primary,
+            source_node_addr: request.source_node_addr,
+        };
         let input_index = u64::try_from(input_index).expect("usize fits in u64");
         if !is_its_metadata {
+            plan.scrapes.0.push(Scrape {
+                request: scrape_request,
+                is_planned: false,
+            });
             plan.projection_failures.push(DhtTorrentProjectionFailure {
                 input_index,
                 info_hash: primary,
+                reason: DhtTorrentProjectionFailureReason::WrongMetadata,
             });
             plan.counts.projection_failed += 1;
             continue;
         }
         let (torrent, diagnostic) = project_request(input_index, request, config, encode_blob);
         plan.diagnostics.extend(diagnostic);
+        let Some(torrent) = torrent else {
+            // In BlobOnly mode an unencodable multi-file list is explicitly refused without
+            // queuing a write or scrape, preserving prior committed state and unaffected siblings.
+            plan.projection_failures.push(DhtTorrentProjectionFailure {
+                input_index,
+                info_hash: primary,
+                reason: DhtTorrentProjectionFailureReason::BlobEncodingFailed,
+            });
+            plan.counts.projection_failed += 1;
+            continue;
+        };
+        plan.scrapes.0.push(Scrape {
+            request: scrape_request,
+            is_planned: true,
+        });
         plan.torrents.push(torrent);
-        if let Some(scrape) = plan.scrapes.0.last_mut() {
-            scrape.is_planned = true;
-        }
         plan.counts.projected += 1;
     }
     debug_assert!(plan.counts.conserves());
-    debug_assert_eq!(
-        u64::try_from(plan.scrapes.0.len()).expect("usize fits in u64"),
-        plan.counts
-            .projected
-            .checked_add(plan.counts.projection_failed)
-            .expect("terminal counts cannot exceed input")
+    debug_assert!(
+        u64::try_from(plan.scrapes.0.len()).expect("usize fits in u64")
+            <= plan
+                .counts
+                .projected
+                .checked_add(plan.counts.projection_failed)
+                .expect("terminal counts cannot exceed input")
     );
     plan
 }
@@ -369,12 +432,13 @@ pub(crate) fn classifier_jobs(torrents: &[&DhtTorrentWrite]) -> Result<Vec<Queue
 }
 
 /// The rows of a torrent. Its metadata is admitted, so its names are text, and its numbers fit into their columns.
+/// Returns `None` in [`FileListWriteMode::BlobOnly`] when a required multi-file list cannot be encoded into a durable blob.
 fn project_request(
     input_index: u64,
     request: &DhtPersistTorrentRequest,
     config: DhtTorrentPlanConfig,
     encode_blob: &mut BlobEncoder<'_>,
-) -> (DhtTorrentWrite, Option<DhtTorrentPlanDiagnostic>) {
+) -> (Option<DhtTorrentWrite>, Option<DhtTorrentPlanDiagnostic>) {
     let parsed: &Admitted = &request.meta_info;
     let primary = request.info_hash;
     let v1 = parsed.info_hash_v1().map(|hash| {
@@ -384,6 +448,7 @@ fn project_request(
     let info = parsed.info();
     let name = text(info.name()).into_owned();
     let size = parsed.size();
+    let write_legacy_files = config.file_list_write_mode == FileListWriteMode::DualWrite;
 
     let mut files_status = FilesStatus::Single;
     let mut files_count = None;
@@ -411,11 +476,13 @@ fn project_request(
                     }
                     path.push_str(&text(component));
                 }
-                file_writes.push(DhtTorrentFileWrite {
-                    index,
-                    path: path.clone(),
-                    size: file.length,
-                });
+                if write_legacy_files {
+                    file_writes.push(DhtTorrentFileWrite {
+                        index,
+                        path: path.clone(),
+                        size: file.length,
+                    });
+                }
                 blob_files.push(BlobFile {
                     index,
                     extension: file_extension_from_path(&path).unwrap_or_default(),
@@ -432,12 +499,13 @@ fn project_request(
     let mut summary = None;
     if !blob_files.is_empty() {
         let mut counted = file_summary(size, &blob_files);
-        counted.compressed_bytes = match encode_blob(&blob_files) {
+        match encode_blob(&blob_files) {
             Ok(blob) => {
                 let length = u64::try_from(blob.len()).expect("usize fits in u64");
                 file_extensions = Some(counted.extensions.clone());
                 files_data = Some(blob);
-                Some(length)
+                counted.compressed_bytes = Some(length);
+                summary = Some(counted);
             }
             Err(error) => {
                 diagnostic = Some(DhtTorrentPlanDiagnostic::BlobEncodingFailed {
@@ -445,10 +513,23 @@ fn project_request(
                     info_hash: primary,
                     error,
                 });
-                None
+                match config.file_list_write_mode {
+                    FileListWriteMode::DualWrite => {
+                        // Preserve consistent JSONB file_extensions alongside legacy torrent_files
+                        // rows and summary (with compressed_bytes = NULL) so JSONB and fallback
+                        // readers agree 100%.
+                        file_extensions = Some(counted.extensions.clone());
+                        counted.compressed_bytes = None;
+                        summary = Some(counted);
+                    }
+                    FileListWriteMode::BlobOnly => {
+                        // Never acknowledge or write a multi-file torrent without a complete
+                        // durable blob when torrent_files is not written.
+                        return (None, diagnostic);
+                    }
+                }
             }
-        };
-        summary = Some(counted);
+        }
     }
 
     let pieces = if config.save_pieces {
@@ -475,7 +556,7 @@ fn project_request(
         summary,
         pieces,
     };
-    (torrent, diagnostic)
+    (Some(torrent), diagnostic)
 }
 
 /// A name of admitted metadata, which is text already.
@@ -611,6 +692,7 @@ mod tests {
         DhtTorrentPlanConfig {
             save_pieces: case["savePieces"].as_bool().expect("savePieces is bool"),
             save_files_threshold: number(case, "saveFilesThreshold"),
+            file_list_write_mode: FileListWriteMode::DualWrite,
         }
     }
 
@@ -922,6 +1004,7 @@ mod tests {
             DhtTorrentPlanConfig {
                 save_pieces: false,
                 save_files_threshold: 100,
+                file_list_write_mode: FileListWriteMode::DualWrite,
             }
         );
         assert_eq!(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT, 100);
@@ -1034,6 +1117,7 @@ mod tests {
         let failure = DhtTorrentProjectionFailure {
             input_index: 0,
             info_hash: InfoHash::ZERO,
+            reason: DhtTorrentProjectionFailureReason::WrongMetadata,
         };
         assert_eq!(plan.projection_failures, [failure]);
         assert!(plan.torrents.is_empty());
@@ -1086,6 +1170,7 @@ mod tests {
                 [DhtTorrentProjectionFailure {
                     input_index,
                     info_hash: failed.info_hash,
+                    reason: DhtTorrentProjectionFailureReason::WrongMetadata,
                 }],
                 "the failure names the original input"
             );
@@ -1164,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_failure_keeps_relational_projection_and_classifier() {
+    fn blob_failure_keeps_relational_projection_consistent_jsonb_and_classifier() {
         let rows = fixture_rows();
         let case = &rows[2]["input"]["cases"][0];
         let request = fixture_request(case, "127.0.0.1:6881".parse().unwrap());
@@ -1181,8 +1266,13 @@ mod tests {
         assert_eq!(torrent.files.len(), 3);
         assert!(torrent.pieces.is_some());
         assert!(torrent.files_data.is_none());
-        assert!(torrent.file_extensions.is_none());
-        assert_eq!(torrent.summary.as_ref().unwrap().compressed_bytes, None);
+        let summary = torrent.summary.as_ref().unwrap();
+        assert_eq!(summary.compressed_bytes, None);
+        // Critical #800 invariant: DualWrite fallback must keep torrents.file_extensions
+        // identical to summary.extensions and legacy torrent_files extensions so JSONB
+        // and fallback readers agree 100%.
+        assert_eq!(torrent.file_extensions, Some(summary.extensions.clone()));
+        assert!(!summary.extensions.is_empty());
         assert_eq!(jobs_of(&plan.torrents).len(), 1);
         assert_eq!(plan.counts.projected, 1);
         assert!(matches!(
@@ -1190,6 +1280,82 @@ mod tests {
             [DhtTorrentPlanDiagnostic::BlobEncodingFailed { error, .. }]
                 if error == "scripted encoder failure"
         ));
+    }
+
+    #[test]
+    fn blob_only_encoder_failure_refuses_atomically_and_preserves_unaffected_siblings() {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+        let failing = request_from_raw(raw_multi(b"broken.mkv"), source);
+        let healthy = request_from_raw(raw_multi(b"healthy.srt"), source);
+        let single = request_from_raw(raw_single(b"single.mp4"), source);
+        let config = DhtTorrentPlanConfig {
+            file_list_write_mode: FileListWriteMode::BlobOnly,
+            ..DhtTorrentPlanConfig::default()
+        };
+        let mut encoder = |files: &[BlobFile]| {
+            if files.iter().any(|file| file.path.contains("broken")) {
+                Err("scripted blob-only failure".to_owned())
+            } else {
+                serialize_files(files).map_err(|error| error.to_string())
+            }
+        };
+
+        let plan = plan_with(
+            &[failing.clone(), healthy.clone(), single.clone()],
+            &DhtResolvedExistingV2::new(),
+            config,
+            &mut encoder,
+        );
+
+        assert!(plan.counts.conserves());
+        assert_eq!(plan.counts.input, 3);
+        assert_eq!(plan.counts.projected, 2);
+        assert_eq!(plan.counts.projection_failed, 1);
+        assert_eq!(
+            plan.projection_failures,
+            [DhtTorrentProjectionFailure {
+                input_index: 0,
+                info_hash: failing.info_hash,
+                reason: DhtTorrentProjectionFailureReason::BlobEncodingFailed,
+            }]
+        );
+        assert_eq!(plan.diagnostics.len(), 1);
+
+        // Only healthy multi-file and single-file torrents are planned and scraped.
+        assert_eq!(plan.torrents.len(), 2);
+        assert_eq!(plan.torrents[0].info_hash, healthy.info_hash);
+        assert!(
+            plan.torrents[0].files.is_empty(),
+            "BlobOnly never populates legacy torrent_files rows"
+        );
+        let blob = plan.torrents[0]
+            .files_data
+            .as_deref()
+            .expect("durable blob");
+        assert_eq!(
+            plan.torrents[0].summary.as_ref().unwrap().compressed_bytes,
+            Some(blob.len() as u64)
+        );
+        assert_eq!(
+            plan.torrents[0].file_extensions,
+            Some(vec!["srt".to_owned()])
+        );
+        assert_eq!(plan.torrents[1].info_hash, single.info_hash);
+        assert!(plan.torrents[1].files_data.is_none());
+        assert!(plan.torrents[1].file_extensions.is_none());
+
+        assert_eq!(plan.scrapes.0.len(), 2);
+        assert!(plan
+            .scrapes
+            .0
+            .iter()
+            .all(|scrape| scrape.request.info_hash != failing.info_hash));
+        let jobs = jobs_of(&plan.torrents);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            hashes_of(&jobs[0]),
+            [healthy.info_hash.to_string(), single.info_hash.to_string()]
+        );
     }
 
     #[test]
@@ -1241,6 +1407,7 @@ mod tests {
         let failure = DhtTorrentProjectionFailure {
             input_index: 0,
             info_hash: another_hash,
+            reason: DhtTorrentProjectionFailureReason::WrongMetadata,
         };
         assert_eq!(plan.projection_failures, [failure]);
         assert_eq!(plan.torrents.len(), 1);

@@ -8,9 +8,9 @@ A torrent gets its content from a `process_torrent` job. So whoever changes some
 
 **How each writer is checked** on PostgreSQL
 
-- Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail.
+- Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail. `TestPersistBlobDurabilityDualWriteAndBlobOnly` checks dual-write fallback consistency (legacy `torrent_files` rows, summary, consistent `torrents.file_extensions` JSONB projection, and same-tx `process_torrent` job) and blob-only atomic refusal when blob encoding fails.
 - Go's importer: the drivers of [`import_stream.spock`](spec/import_stream.spock) have storage that writes everything but the job.
-- Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
+- Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs. `save_pg::blob_durability` checks dual-write fallback consistency, blob-only atomic refusal (preserving prior committed replacements and unaffected batch siblings), and a full save/classify/search/open lifecycle on a schema where `torrent_files` is absent (using `testdata/roles/dht_crawler_blob_only.sql`). Both crawlers separate write capability (`FileListWriteMode`: `dual_write` vs `blob_only`) from read flags.
 - The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job. One test refuses every job insert, checks all five tables, then retries the same file and checks both job fingerprints.
 
 ### Extension backfill

@@ -16,7 +16,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_bootstrap_ping_producer.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_bootstrap_ping_producer.jsonl");
-const FIXTURE_SHA256: &str = "8ef2256daa759d5a800d6d68aee52f3269043e42f387c1f27576a5833cd1510a";
+const FIXTURE_SHA256: &str = "d24dabeac2c741e093b36c5a86694995a41075d1f03e642d6066a46aac659989";
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_defaults_and_lifecycle_contract",
     "ordered_numeric_ipv4_ipv6_delivery_then_cancel_before_second_round",
@@ -132,17 +132,17 @@ const GO_SOURCES: [(&str, &[u8], &str); 7] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
+        "98b222144c0370ac31a5ae0351dee4a38a515023dc0166fdad9b4fbc0c7249b1",
     ),
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
+        "251d35bab733fb8253dbbd6cff904fd14f4c2df9e16fee647627fb49f7fe1e3d",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
+        "80ee4b10b2ef4959787c5a8204fe7d2d90e3949e0c06afb9639dcc21e3261f2a",
     ),
     (
         "internal/dhtcrawler/ping.go",

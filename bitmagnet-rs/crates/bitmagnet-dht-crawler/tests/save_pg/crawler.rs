@@ -17,7 +17,8 @@ use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
-    DhtTorrentPlanConfig, PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
+    DhtTorrentPlanConfig, FileListWriteMode, PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup,
+    PgSaveLimits,
 };
 use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
@@ -40,6 +41,7 @@ pub(super) const FILES: u64 = 3;
 const PLAN: DhtTorrentPlanConfig = DhtTorrentPlanConfig {
     save_pieces: true,
     save_files_threshold: FILES,
+    file_list_write_mode: FileListWriteMode::DualWrite,
 };
 
 /// Where a crawler has stopped.

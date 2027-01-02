@@ -104,11 +104,12 @@ pub use persist_source::{
 };
 pub use persist_torrent::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentPlanConfig,
-    DhtTorrentWrite, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
+    DhtTorrentWrite, FileListWriteMode, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
 };
 pub use persist_torrent_worker::{
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
-    DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
+    BlobEncoderHook, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle,
+    DhtTorrentBatchWriter,
 };
 pub use pg_save::{PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter, PgSaveLimits};
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;

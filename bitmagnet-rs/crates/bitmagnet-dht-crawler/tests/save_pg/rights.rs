@@ -56,6 +56,7 @@ async fn save(database: &Database, torrent: &DhtPersistTorrentRequest) -> Result
             plan_config: DhtTorrentPlanConfig {
                 save_pieces: true,
                 save_files_threshold: FILES,
+                ..DhtTorrentPlanConfig::default()
             },
             ..DhtPersistTorrentWorkerConfig::default()
         },
