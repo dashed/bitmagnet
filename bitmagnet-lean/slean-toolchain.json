@@ -1,0 +1,53 @@
+{
+  "compiler": "slean",
+  "repo": "vjeux/slean",
+  "tag": "v4.36.0-slean.1.31.0",
+  "toolchain": "vjeux/slean:v4.36.0-slean.1.31.0",
+  "lean_version": "4.36.0",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "commit": "40115ef1712df58f3b962a063e4c42a4870f2473",
+  "archives": {
+    "linux-x86_64": {
+      "file": "slean-4.36.0-slean.1.31.0-linux.tar.zst",
+      "sha256": "1a0b1aa38d8e43a464d864856630caef20a9b95280ce18bb80d621abb1cbb436",
+      "platform": "linux",
+      "arch": "x86_64"
+    },
+    "linux-aarch64": {
+      "file": "slean-4.36.0-slean.1.31.0-linux_aarch64.tar.zst",
+      "sha256": "79333936d48edceb055785e2aab8b9d6d157b4c10fbbd7bf98afe4a4619cb406",
+      "platform": "linux",
+      "arch": "aarch64"
+    },
+    "darwin-x86_64": {
+      "file": "slean-4.36.0-slean.1.31.0-darwin.tar.zst",
+      "sha256": "240e0fbd4365e37835a45bf2cb96a7558a6b72dd8ffcd6bfd4a198a1aee9f012",
+      "platform": "darwin",
+      "arch": "x86_64"
+    },
+    "darwin-aarch64": {
+      "file": "slean-4.36.0-slean.1.31.0-darwin_aarch64.tar.zst",
+      "sha256": "fc6d5f3b8a6ebadce64b0b5b14f4abd69b88f67be866fa7144eded67356e4619",
+      "platform": "darwin",
+      "arch": "aarch64"
+    }
+  },
+  "installers": {
+    "linux-x86_64": {
+      "file": "slean-install-linux",
+      "sha256": "5aa634333dd968dadc8d3d42bf44a8f631decafde42c7716d3a16857dd645ce0"
+    },
+    "linux-aarch64": {
+      "file": "slean-install-linux_aarch64",
+      "sha256": "2de3c7de4adfa96fa1a641edcb53bbf183b87b719e8af0d28464f5151284c1db"
+    },
+    "darwin-x86_64": {
+      "file": "slean-install-darwin",
+      "sha256": "55a269d799dfa926d46602d8155137ba50b6692030632656dbe037b57268206a"
+    },
+    "darwin-aarch64": {
+      "file": "slean-install-darwin_aarch64",
+      "sha256": "723e46b107126aeb927b61a6c072b8fee8cf8eb54d4f09d6a2789470a43d6890"
+    }
+  }
+}

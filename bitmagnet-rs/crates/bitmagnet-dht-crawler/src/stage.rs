@@ -1338,7 +1338,50 @@ mod tests {
         ]
         .map(|from| (stage(from), stage(Position::Maintenance)));
 
-        let mut lean = Command::new("lean")
+        let pin: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../bitmagnet-lean/slean-toolchain.json"
+        ))
+        .expect("parse slean-toolchain.json");
+        let lean_bin = std::env::var_os("LEAN")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("lean"));
+        let prefix_out = Command::new(&lean_bin)
+            .arg("--print-prefix")
+            .output()
+            .expect("query pinned slean prefix");
+        assert!(
+            prefix_out.status.success(),
+            "failed to query `{}` --print-prefix: {}",
+            lean_bin.display(),
+            String::from_utf8_lossy(&prefix_out.stderr)
+        );
+        let prefix = std::path::PathBuf::from(
+            String::from_utf8(prefix_out.stdout)
+                .expect("utf8 prefix")
+                .trim(),
+        );
+        let release_path = prefix.join("slean-release.json");
+        let release: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&release_path).unwrap_or_else(|err| {
+                panic!(
+                    "expected pinned slean at {} (missing {}): {err}; official Lean fallback is disallowed",
+                    prefix.display(),
+                    release_path.display()
+                )
+            }),
+        )
+        .expect("parse slean-release.json");
+        assert_eq!(release["tag"], pin["tag"], "wrong slean release tag");
+        assert_eq!(
+            release["lean_version"], pin["lean_version"],
+            "wrong slean Lean version"
+        );
+        assert_eq!(
+            release["commit"], pin["commit"],
+            "wrong slean release commit"
+        );
+
+        let mut lean = Command::new(&lean_bin)
             .args(["--stdin", "-DautoImplicit=false", "-DwarningAsError=true"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

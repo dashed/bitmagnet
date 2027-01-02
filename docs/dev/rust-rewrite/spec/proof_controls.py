@@ -166,15 +166,15 @@ def joined(folder, translation):
     return "\n".join(head + lines) + "\n", [(None, None)] * len(head) + where
 
 
-def lean(folder, translation, scratch):
+def lean(folder, translation, scratch, *, lake=None, env=None):
     """({promise: its axioms}, [(module, theorem, message)] of the errors)"""
     text, where = joined(folder, translation)
     file = Path(scratch) / f"{folder}.lean"
     file.write_text(text)
     # As `lake build` has it, but one thread for each, and all errors.
     printed = planted_bugs.output(
-        [campaigns.LAKE, "env", "lean", "--json", "-j1", "-DautoImplicit=false", "-DmaxErrors=0", str(file)],
-        LIMIT, cwd=campaigns.PROOFS)
+        [lake or campaigns.LAKE, "env", "lean", "--json", "-j1", "-DautoImplicit=false", "-DmaxErrors=0", str(file)],
+        LIMIT, cwd=campaigns.PROOFS, env=env)
     axioms, errors = {}, []
     for line in printed.splitlines():
         try:
@@ -222,13 +222,13 @@ def translated(folder, workspace, scratch):
     return file.read_text()
 
 
-def without_a_bug(folder, workspace, scratch):
+def without_a_bug(folder, workspace, scratch, *, lake=None, env=None):
     """The crate as it is has to go through in the same way, or a refusal would say nothing."""
     try:
         translation = translated(folder, workspace, scratch)
         if translation != source(f"{folder}.Translated"):
             raise NotCaught("the translation is not the committed one")
-        axioms, errors = lean(folder, translation, scratch)
+        axioms, errors = lean(folder, translation, scratch, lake=lake, env=env)
         if errors:
             raise NotCaught("at {1} Lean says: {2}".format(*errors[0]))
         if bad := [name for name in promises(folder).values() if axioms.get(name, {"?"}) - USUAL]:
@@ -237,12 +237,12 @@ def without_a_bug(folder, workspace, scratch):
         sys.exit(f"Without a bug, {folder}: {why}")
 
 
-def plant(folder, workspaces, rows):
+def plant(folder, workspaces, rows, *, lake=None, env=None):
     """Whether all bugs of the folder were refused as predicted."""
     bugs = planted()[folder]
     with tempfile.TemporaryDirectory() as scratch:
         began = time.monotonic()
-        without_a_bug(folder, workspaces[0], scratch)
+        without_a_bug(folder, workspaces[0], scratch, lake=lake, env=env)
         print(f"{folder}: without a bug every proof goes through ({time.monotonic() - began:.0f} s)", flush=True)
 
     def one(bug, workspace):
@@ -252,7 +252,7 @@ def plant(folder, workspaces, rows):
                 translation = translated(folder, workspace, scratch)
                 if translation == source(f"{folder}.Translated"):
                     raise NotCaught("the translation is the same as without this bug")
-                said, lost = refused(folder, catch, *lean(folder, translation, scratch))
+                said, lost = refused(folder, catch, *lean(folder, translation, scratch, lake=lake, env=env))
             caught = True
         except NotCaught as why:
             caught, said, lost = False, str(why), []
@@ -263,6 +263,14 @@ def plant(folder, workspaces, rows):
         return caught
 
     return [bug.name for bug in bugs], each(bugs, one, workspaces)
+
+
+def verify_toolchain():
+    """Verify that the pinned slean toolchain is active for bitmagnet-proofs."""
+    try:
+        return campaigns.verified_slean(campaigns.PROOFS)
+    except campaigns.NoVerdict as error:
+        sys.exit(f"slean toolchain check failed: {error}")
 
 
 def main():
@@ -277,10 +285,13 @@ def main():
     if not folders:
         return 0
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
+    compiler = verify_toolchain()
+    lake = str(compiler.lake) if compiler is not None else campaigns.LAKE
+    env = compiler.env() if compiler is not None else None
     names, caught, rows = [], [], []
     with copies(AT_ONCE) as made:
         for folder in folders:
-            for all_of_them, more in zip((names, caught), plant(folder, made, rows), strict=True):
+            for all_of_them, more in zip((names, caught), plant(folder, made, rows, lake=lake, env=env), strict=True):
                 all_of_them += more
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as file:

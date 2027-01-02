@@ -279,9 +279,12 @@ jobs:
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
       - uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
       - name: Build the crawler accounting, handover, cached-filter, and scrape references
         working-directory: bitmagnet-lean
-        run: lake build --wfail rescrape crawler-flow one-each node-handover cached-block-filter
+        run: |
+          "$LAKE" build --wfail rescrape crawler-flow one-each node-handover cached-block-filter
       - name: Install Everystate for the two writers at a stop
         run: npm install --global --ignore-scripts everystate@0.4.6
       - name: Compare generated crawler histories with Spock, Everystate and Lean
@@ -2488,18 +2491,20 @@ jobs:
       # An explicit subset by hand can leave out the Rust tests that record the observations.
       - uses: ./.github/actions/lean
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+        with:
+          cache-lean-build: "true"
       - name: Compare the first lock of each competing pair with Lean
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
         working-directory: bitmagnet-lean
         run: |
-          lake build --wfail competing
+          "$LAKE" build --wfail competing
           .lake/build/bin/competing < "$RUNNER_TEMP/competing-polls"
       - name: Compare changed classifications and settlements with Lean
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
         working-directory: bitmagnet-lean
         run: |
-          lake build --wfail Bitmagnet.Queue.ChangedVerdict
-          python3 -IB Conformance/changed.py all "$SPOCK_TRACE_DIR" lake env lean
+          "$LAKE" build --wfail Bitmagnet.Queue.ChangedVerdict
+          python3 -IB Conformance/changed.py all "$SPOCK_TRACE_DIR" "$LAKE" env lean
       # A step above can pass although a model, a driver or a generated campaign is gone from it.
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
@@ -2521,7 +2526,7 @@ jobs:
           cargo test --no-run -p bitmagnet-service --test limit_pg
 
   # Proofs about the Rust code's rules, and the definitions that they are about beside that code. It
-  # takes only what official Lean, built from nothing, says.
+  # takes only what the pinned slean toolchain says, with no fallback to official Lean or ambient PATH.
   lean:
     name: Lean proofs, and their definitions beside the Rust code
     if: (!inputs.jobs || contains(inputs.jobs, ',lean,'))
@@ -2564,6 +2569,8 @@ jobs:
           shared-key: drive-pg
           save-if: false
       - uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the proofs, and check which theorems there are and what they rest on

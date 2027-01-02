@@ -24,10 +24,15 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 
 ## Running it
 
-Lean 4.36.0, and nothing else: there is no Mathlib. Official Lean decides, and CI builds with it from
-nothing. Another implementation is fine for quick work, but not in the same `.lake` folder.
+Both local development and required CI use the pinned [slean](https://github.com/vjeux/slean) release for
+Lean 4.36.0 declared in [`slean-toolchain.json`](slean-toolchain.json) (`vjeux/slean:v4.36.0-slean.1.31.0`),
+with no Mathlib. There is no silent fallback to official Lean, ambient `PATH`, or `elan`. Keep builds from
+other Lean implementations out of this `.lake` folder.
 
 ```sh
+bitmagnet-lean/toolchain.py install                # downloads, verifies SHA-256, and checks the pinned slean
+eval "$(bitmagnet-lean/toolchain.py print-env)"    # puts pinned slean on PATH and exports LAKE, LEAN, SLEAN_PREFIX
+bitmagnet-lean/toolchain.py check                  # prints exact slean release, prefix, lake, nested lean, and revision
 docs/dev/rust-rewrite/spec/campaigns.py theorems   # lake build, then each theorem and its axioms against the list
 cd bitmagnet-rs
 BITMAGNET_LEAN_BATCH_PLANNER=$PWD/../bitmagnet-lean/.lake/build/bin/batch-planner \
@@ -44,12 +49,12 @@ The full PostgreSQL job gives the `competing` reader the output of one test in i
 The remaining parity tests run separately against the same disposable database.
 To repeat the comparison, use a disposable PostgreSQL instance.
 It needs `POSTGRES_DSN`, Go, Rust, Spock and Everystate. Run from the repository root with
-the official Lean toolchain. Keep the successful transcript for the optional second check.
+the pinned `slean` toolchain active (`eval "$(bitmagnet-lean/toolchain.py print-env)"`).
 
 ```sh
 set -eu
 polls=$(mktemp)
-(cd bitmagnet-lean && lake build competing)
+(cd bitmagnet-lean && "$LAKE" build competing)
 (cd bitmagnet-rs && cargo test --locked -p bitmagnet-live-parity --test job_parity -- \
   handoff::competition::two_due_jobs_compete_through_a_handoff \
   --exact --ignored --show-output --test-threads=1 --color never) >"$polls"
@@ -60,8 +65,9 @@ The reader requires all 64 numbered polls. It compares each lock with the origin
 ranked Lean choices. Inputs may repeat. The proof assumes two distinct ranks with one
 priority below the bound and the other at or above it. The database test checks settlement.
 
-For an additional comparison, set `SLEAN` to the absolute path of a compatible SLean 4.36.0
-binary. Use the same transcript and a fresh directory, separate from the official build.
+For an optional manual cross-check with official Lean 4.36.0 (kept separate from required CI),
+set `OFFICIAL_LEAN` to the absolute path of an official Lean 4.36.0 binary and run in a fresh
+scratch directory, separate from the slean `.lake` build.
 
 ```sh
 (
@@ -69,9 +75,9 @@ binary. Use the same transcript and a fresh directory, separate from the officia
   scratch=$(mktemp -d)
   mkdir -p "$scratch/Bitmagnet/Queue"
   export LEAN_PATH="$scratch"
-  "${SLEAN:?}" -DautoImplicit=false -o "$scratch/Bitmagnet/Queue/Competing.olean" \
+  "${OFFICIAL_LEAN:?}" -DautoImplicit=false -o "$scratch/Bitmagnet/Queue/Competing.olean" \
     Bitmagnet/Queue/Competing.lean
-  "$SLEAN" -DautoImplicit=false --run Conformance/Competing.lean <"$polls"
+  "$OFFICIAL_LEAN" -DautoImplicit=false --run Conformance/Competing.lean <"$polls"
 )
 ```
 
@@ -467,14 +473,14 @@ The exact backoff, standby lag, concurrent pulls of the job and uncertain rollba
 this model.
 
 [The comparison](Conformance/changed.py) gives [the Lean program](Conformance/ChangedVerdict.lean)
-only the test inputs. The full PostgreSQL job in CI uses official Lean. A selection of individual
-crates by hand can omit the programs that record the runs, so it leaves this comparison out.
+only the test inputs. The full PostgreSQL job in CI uses the pinned `slean` toolchain. A selection
+of individual crates by hand can omit the programs that record the runs, so it leaves this comparison out.
 
 To repeat it, use the same disposable PostgreSQL 16 setup and migrations as
 [the Rust workflow](../.github/workflows/rust.yml). The worker fixtures clear the database named
 `bitmagnet_processor_writer_load_test`. Start in the repository root with Go, Cargo, Everystate
-and the Lean toolchain installed. Use fresh build directories for separate runs with official
-Lean 4.36.0 and SLean 4.36.0-slean.1.12.0.
+and the pinned `slean` toolchain active (`eval "$(bitmagnet-lean/toolchain.py print-env)"`). Use
+separate build directories if you also run an optional manual cross-check with official Lean 4.36.0.
 
 ```sh
 set -eu

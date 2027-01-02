@@ -2635,6 +2635,7 @@ generated nodes_that_are_due   passed 1000 tests, seed 20261225
 
 [lean]
 
+tool slean       v4.36.0-slean.1.31.0
 tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
@@ -2837,7 +2838,8 @@ test bitmagnet_blocking::versions::beside_lean::a_freeze_is_no_change_and_every_
 
 [proofs]
 
-tool lean  4.36.0
+tool slean  v4.36.0-slean.1.31.0
+tool lean   4.36.0
 
 # Each promise of bitmagnet-proofs, whose theorems are about Rust code that Aeneas translated.
 proof bitmagnet_batch_plan.a_database_can_answer_so                  Classical.choice, Quot.sound, propext

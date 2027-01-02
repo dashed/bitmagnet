@@ -1,27 +1,65 @@
 name: Lean
 description: >-
-  Installs Lean and Lake, in the version that bitmagnet-lean/lean-toolchain names, from an archive with a
-  known checksum.
+  Installs the pinned slean Lean 4 toolchain from bitmagnet-lean/slean-toolchain.json,
+  verifies its SHA-256 checksum, and checks that lake and nested lean invocations use that
+  exact installation with no fallback to official Lean or ambient PATH/elan.
+inputs:
+  cache-lean-build:
+    description: >-
+      Cache bitmagnet-lean/.lake/build keyed by the slean pin, platform, and bitmagnet-lean
+      inputs to avoid redundant builds across jobs.
+    required: false
+    default: "false"
+outputs:
+  tag:
+    description: Pinned slean release tag
+    value: ${{ steps.pin.outputs.tag }}
+  lean_version:
+    description: Compatible Lean 4 version
+    value: ${{ steps.pin.outputs.lean_version }}
+  commit:
+    description: Pinned slean commit
+    value: ${{ steps.pin.outputs.commit }}
+  platform:
+    description: Host platform key
+    value: ${{ steps.pin.outputs.platform }}
+  sha256:
+    description: Verified SHA-256 checksum of the slean archive
+    value: ${{ steps.pin.outputs.sha256 }}
+  prefix:
+    description: Installed slean prefix directory
+    value: ${{ steps.install.outputs.prefix }}
+  lake:
+    description: Installed slean lake binary path
+    value: ${{ steps.install.outputs.lake }}
+  lean:
+    description: Installed slean lean binary path
+    value: ${{ steps.install.outputs.lean }}
 runs:
   using: composite
   steps:
-    - name: Keep the download of Lean
+    - name: Read authoritative slean pin
+      id: pin
+      shell: bash
+      run: python3 -B bitmagnet-lean/toolchain.py pin-env >> "$GITHUB_OUTPUT"
+    - name: Keep the download of slean
       uses: actions/cache@v4
       with:
-        path: ~/lean-download
-        key: lean-2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
-    - name: Install Lean
+        path: ~/slean-download
+        key: slean-download-${{ steps.pin.outputs.tag }}-${{ steps.pin.outputs.platform }}-${{ steps.pin.outputs.sha256 }}
+    - name: Install and verify slean
+      id: install
       shell: bash
-      env:
-        VERSION: 4.36.0
-        # Of the archive. A new version needs a new one, also in the key above.
-        SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
       run: |
-        archive="lean-$VERSION-linux.tar.zst"
-        mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
-        cd ~/lean-download
-        [ -f "$archive" ] || curl --fail --silent --show-error --location --retry 3 --output "$archive" \
-          "https://github.com/leanprover/lean4/releases/download/v$VERSION/$archive"
-        echo "$SHA256  $archive" | sha256sum --check
-        tar --zstd --extract --file "$archive" --directory "$RUNNER_TEMP/lean" --strip-components 1
-        echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+        python3 -B bitmagnet-lean/toolchain.py install \
+          --download-dir ~/slean-download \
+          --prefix "$RUNNER_TEMP/slean" \
+          --github-env
+    - name: Keep the slean build of bitmagnet-lean
+      if: ${{ inputs.cache-lean-build == 'true' }}
+      uses: actions/cache@v4
+      with:
+        path: |
+          bitmagnet-lean/.lake/build/lib
+          bitmagnet-lean/.lake/build/ir
+        key: slean-lean-build-${{ steps.pin.outputs.tag }}-${{ steps.pin.outputs.platform }}-${{ steps.pin.outputs.sha256 }}-${{ hashFiles('bitmagnet-lean/slean-toolchain.json', 'bitmagnet-lean/lean-toolchain', 'bitmagnet-lean/lakefile.toml', 'bitmagnet-lean/lake-manifest.json', 'bitmagnet-lean/Bitmagnet/**/*.lean', 'bitmagnet-lean/Conformance/**/*.lean') }}

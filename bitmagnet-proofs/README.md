@@ -1,7 +1,8 @@
 # Proofs about translated Rust code
 
 The theorems here are about the Rust code itself. [Charon and Aeneas](https://github.com/AeneasVerif/aeneas) turn
-a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven about the result. In
+a crate of `bitmagnet-rs` into Lean, and the pinned [slean](https://github.com/vjeux/slean) Lean 4.36.0
+toolchain checks what is proven about the result. In
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
@@ -32,51 +33,42 @@ Each folder has the same files:
 
 ## Running it
 
+Both local development and required CI use the pinned [slean](https://github.com/vjeux/slean) release for
+Lean 4.36.0 declared in [`../bitmagnet-lean/slean-toolchain.json`](../bitmagnet-lean/slean-toolchain.json)
+(`vjeux/slean:v4.36.0-slean.1.31.0`). Each workspace's `lean-toolchain` keeps the compatible upstream Lean
+version (`leanprover/lean4:v4.36.0`) because Mathlib's `lake exe cache` requires it to match Mathlib's own
+`lean-toolchain`, while `toolchain.py` exports `ELAN_TOOLCHAIN=vjeux/slean:v4.36.0-slean.1.31.0` and strictly
+enforces that `lake` and nested `lake env lean` come from the pinned `slean` release. Official Lean's prebuilt
+Aeneas archive is not compatible with `slean`, so `./tools.sh libraries` fetches the pinned Mathlib cache and
+builds Aeneas from its pinned source with `slean`, caching the result under `.tools/slean-aeneas-build` keyed
+by compiler pin, platform, and dependency pins.
+
 ```sh
-./tools.sh translator   # Charon, Aeneas and their Rust compiler
-./translate.sh          # writes Translated.lean, or compares with --check
-./tools.sh libraries    # the compiled libraries of Aeneas and Mathlib
+../bitmagnet-lean/toolchain.py install                # downloads, verifies SHA-256, and checks pinned slean
+eval "$(../bitmagnet-lean/toolchain.py print-env)"    # puts pinned slean on PATH and exports LAKE, LEAN, SLEAN_PREFIX
+./tools.sh translator                                 # Charon, Aeneas and their Rust compiler
+./translate.sh                                        # writes Translated.lean, or compares with --check
+./tools.sh libraries                                  # Mathlib's pinned cache and slean-built Aeneas
 ../docs/dev/rust-rewrite/spec/campaigns.py proofs
 ```
 
-Lean is 4.36.0. The last command builds the proofs and compares each promise, with the axioms that it rests on,
-with the list. It fails on any axiom besides `propext`, `Classical.choice` and `Quot.sound`, in a promise, a
-lemma or the translation. So it fails on `sorry`, on `native_decide`, and on a function that Aeneas could only
-name and not translate.
+The last command verifies the active `slean` installation (with no silent fallback to official Lean, ambient
+`PATH`, or `elan`), builds the proofs, and compares each promise, with the axioms that it rests on, with the
+list. It fails on any axiom besides `propext`, `Classical.choice` and `Quot.sound`, in a promise, a lemma or
+the translation. So it fails on `sorry`, on `native_decide`, and on a function that Aeneas could only name
+and not translate.
 
-### Optional comparison with SLean
+### Optional manual cross-check with official Lean
 
-CI uses official Lean 4.36.0. In [one comparison](https://github.com/dashed/bitmagnet/actions/runs/52087281220/job/161057556410)
-SLean 1.12.0 could not reuse the prepared Aeneas build. After a rebuild from the pinned source,
+Required CI uses the pinned `slean` toolchain as the authoritative Lean 4.36.0 compiler. In a historical
+comparison on [the revision in #531](https://github.com/dashed/bitmagnet/commit/6175a89e9d030e87c4c114283dc95f15082f0f95),
 [SLean](https://github.com/dashed/bitmagnet/actions/runs/52089241283/job/161063843300) and
-[official Lean](https://github.com/dashed/bitmagnet/actions/runs/52087752420/job/161059151436) reported
-the same 168 promise names and axiom lists on [the revision in #531](https://github.com/dashed/bitmagnet/commit/6175a89e9d030e87c4c114283dc95f15082f0f95).
-For each of 228 changes to the Rust code, the same proofs failed.
+[official Lean](https://github.com/dashed/bitmagnet/actions/runs/52087752420/job/161059151436) agreed on all
+168 promise names, axiom lists, and 228 planted Rust mutations after rebuilding Aeneas.
 
-Use a separate fresh copy of the repository. Start in `bitmagnet-proofs` with official Lean 4.36.0 on
-`PATH`. Set `SLEAN` to the absolute installation directory of the verified
-[Linux x86_64 release](https://github.com/vjeux/slean/releases/tag/v4.36.0-slean.1.12.0).
-
-```sh
-(
-  set -eu
-  test ! -e .lake
-  ./tools.sh translator
-  ./translate.sh --check
-  ./tools.sh libraries
-  unset CI REPOSITORY
-  export PATH="$SLEAN/bin:$PATH" LAKE="$SLEAN/bin/lake"
-  test "$(command -v lake)" = "$LAKE"
-  test "$(lake env lean --print-prefix)" = "$SLEAN"
-  mv .lake/packages/aeneas/backends/lean/.lake/build .lake/aeneas-official
-  timeout -k 30s 26m lake build Aeneas
-  lake build --no-build Aeneas
-  ../docs/dev/rust-rewrite/spec/campaigns.py proofs
-  ../docs/dev/rust-rewrite/spec/proof_controls.py NodeAnswers
-)
-```
-
-The last command checks the five changed versions of `NodeAnswers`. Omit `NodeAnswers` to run every group.
+To run an optional manual cross-check against official Lean 4.36.0 outside required CI, use a separate fresh
+copy of the repository so official Lean and `slean` `.lake` artifacts never mix. Keep any official Lean
+cross-check separate from required CI and never weaken proofs or fall back silently if `slean` rejects a file.
 
 ### Adding a crate
 
@@ -138,10 +130,13 @@ CI does this for the crates whose code, proofs or list has changed, and for all 
 - **The translation.** That Charon and Aeneas give Lean the meaning that the Rust code has. Nothing proves this.
   The recorded answers of Go run against the compiled crate, not against the translation.
 - **Aeneas's Lean library**, which says what `usize`, arrays, `Vec` and the functions of the standard library do.
-- **Lean's kernel**, and `rustc` for the program that runs.
-- **The downloads**, which are pinned in `tools.sh`: Aeneas, its library, and the compiled files of Mathlib by
-  checksum. The sources are pinned by revision, in `lake-manifest.json`. Nothing here checks the
-  proofs of Mathlib again, and the axioms of its theorems are those that Lean noted when it compiled them.
+- **The `slean` kernel** (pinned by release tag, commit, and SHA-256 in
+  [`../bitmagnet-lean/slean-toolchain.json`](../bitmagnet-lean/slean-toolchain.json), targeting Lean 4.36.0),
+  and `rustc` for the program that runs.
+- **The downloads**, which are pinned by checksum: `slean` in `bitmagnet-lean/slean-toolchain.json`, and
+  Charon/Aeneas and the compiled files of Mathlib in `tools.sh`. Aeneas's Lean library is built from its
+  pinned source (`lake-manifest.json`) with `slean`. Nothing here checks the proofs of Mathlib again, and the
+  axioms of its theorems are those that Lean noted when it compiled them.
 
 ## What is not covered
 

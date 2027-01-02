@@ -33,6 +33,7 @@ SPOCK, EVERYSTATE and LAKE name the binaries.
 
 import contextlib
 import ctypes
+import importlib.util
 import json
 import os
 import re
@@ -444,12 +445,12 @@ def end_all_with_this():
         signal.signal(number, stop)
 
 
-def run(*command, cwd=SPEC, verdicts=(), minutes=TOOL_MINUTES):
+def run(*command, cwd=SPEC, verdicts=(), minutes=TOOL_MINUTES, env=None):
     """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
     called = " ".join(map(str, command))
     minutes = minutes and minutes * PATIENCE
     try:
-        printed, code = within(minutes and 60 * minutes, command, cwd=cwd)
+        printed, code = within(minutes and 60 * minutes, command, cwd=cwd, env=env)
     except OSError as error:
         raise NoVerdict(f"{command[0]} did not start: {error.strerror}") from error
     except subprocess.TimeoutExpired:
@@ -737,13 +738,37 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
-def built(project, parts):
+def load_toolchain_module():
+    """Load the authoritative slean toolchain verifier from bitmagnet-lean/toolchain.py."""
+    path = Path(__file__).resolve().parents[4] / "bitmagnet-lean/toolchain.py"
+    spec = importlib.util.spec_from_file_location("bitmagnet_slean_toolchain", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def verified_slean(project):
+    """Verify the pinned slean toolchain for `project`, with zero fallback to official Lean or ambient PATH."""
+    tc = load_toolchain_module()
+    try:
+        compiler = tc.verify(project=project, lake=LAKE, root=ROOT)
+    except tc.ToolchainError as error:
+        raise NoVerdict(str(error)) from error
+    for line in compiler.summary_lines():
+        print(line, file=sys.stderr)
+    return compiler
+
+
+def built(project, parts, compiler=None):
     """What Theorems.lean reports of a Lean project, after building it. Each list of files is read by itself."""
+    lake = str(compiler.lake) if compiler is not None else LAKE
+    env = compiler.env() if compiler is not None else None
     # `--wfail`, because a proof with `sorry` in it is only a warning.
-    if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
+    if subprocess.run([lake, "build", "--wfail"], cwd=project, env=env).returncode != 0:
         raise NoVerdict("`lake build` failed")
-    return "".join(run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
-                       cwd=project, minutes=5) for files in parts)
+    return "".join(run(lake, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
+                       cwd=project, env=env, minutes=5) for files in parts)
 
 
 def modules_of(project, files):
@@ -751,13 +776,17 @@ def modules_of(project, files):
 
 
 def theorems():
-    yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")])))
+    compiler = verified_slean(LEAN)
+    yield "tool slean", compiler.tag, ""
+    yield "tool lean", compiler.lean_version, ""
+    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")], compiler)))
 
 
 def proofs():
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
-    yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
+    compiler = verified_slean(PROOFS)
+    yield "tool slean", compiler.tag, ""
+    yield "tool lean", compiler.lean_version, ""
     # Two crates may each have a type `Next`. Lean refuses to read both translations at once, because Aeneas
     # puts something of each such type outside the crate's namespace.
     crates = []
@@ -769,7 +798,7 @@ def proofs():
                 if PROOFS / folder / f"{name}.lean" not in files:
                     raise NoVerdict(f"{folder} has no {name}.lean")
             crates.append(files)
-    yield from sorted(from_proofs(built(PROOFS, crates)))
+    yield from sorted(from_proofs(built(PROOFS, crates, compiler)))
 
 
 def kani(crates, *options, workspace=WORKSPACE):
@@ -961,7 +990,7 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: {difference(ended, wanted[campaign])}")
         else:
-            good = campaign.startswith(("theorem ", "proof ")) or re.match(
+            good = campaign.startswith(("theorem ", "proof ", "tool ")) or re.match(
                 r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")

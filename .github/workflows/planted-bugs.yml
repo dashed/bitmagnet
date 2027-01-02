@@ -46,6 +46,8 @@ jobs:
           go-version: "1.23.6"
       - if: ${{ contains(steps.divide.outputs.helpers, '"lean-') }}
         uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
       - name: Build what the tests start
         if: ${{ steps.divide.outputs.helpers != '[]' }}
         run: docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST" "$RUNNER_TEMP/helpers"

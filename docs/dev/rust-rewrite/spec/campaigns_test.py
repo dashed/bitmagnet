@@ -1385,8 +1385,6 @@ class Proofs(unittest.TestCase):
     def test_each_crate_is_read_by_itself(self):
         """Lean can't read two translations at once that each have a type of the same name."""
         def run(*command, cwd, **_):
-            if command[-1] == "--short-version":
-                return "4.36.0"
             modules = command[command.index("--run") + 2:]
             if len({module.split(".")[0] for module in modules}) > 1:
                 raise campaigns.NoVerdict("environment already contains 'instDiscriminantNextIsize'")
@@ -1400,10 +1398,154 @@ class Proofs(unittest.TestCase):
                 (proofs / folder).mkdir()
                 for name in ("Promises", "Spec", "Translated"):
                     (proofs / folder / f"{name}.lean").touch()
-            with (mock.patch.multiple(campaigns, PROOFS=proofs, run=run),
+            fake_compiler = mock.Mock(
+                tag="v4.36.0-slean.1.31.0",
+                lean_version="4.36.0",
+                lake=proofs / "slean/bin/lake",
+                env=lambda: {},
+            )
+            with (mock.patch.multiple(campaigns, PROOFS=proofs, run=run, verified_slean=lambda _: fake_compiler),
                   mock.patch.object(campaigns.subprocess, "run", return_value=mock.Mock(returncode=0))):
                 found = list(campaigns.proofs())
-        self.assertEqual([name for name, *_ in found], ["tool lean", "proof List.ends", "proof Tree.ends"])
+        self.assertEqual([name for name, *_ in found], [
+            "tool slean", "tool lean", "proof List.ends", "proof Tree.ends"])
+
+
+class SleanToolchain(unittest.TestCase):
+    """Authoritative slean pin verification: zero silent fallback to official Lean, ambient PATH, or elan."""
+
+    def make_repo(self, scratch, *, tag="v4.36.0-slean.1.31.0", lean_version="4.36.0",
+                  commit="40115ef1712df58f3b962a063e4c42a4870f2473",
+                  include_release=True, release_overrides=None,
+                  nested_lean_override=None, lake_outside_prefix=False,
+                  lean_toolchain_override=None, proofs_toolchain_override=None):
+        repo = scratch / "repo"
+        (repo / "bitmagnet-lean").mkdir(parents=True)
+        (repo / "bitmagnet-proofs").mkdir(parents=True)
+        pin = {
+            "compiler": "slean",
+            "repo": "vjeux/slean",
+            "tag": tag,
+            "toolchain": f"vjeux/slean:{tag}",
+            "lean_version": lean_version,
+            "lean_toolchain": f"leanprover/lean4:v{lean_version}",
+            "commit": commit,
+            "archives": {
+                "linux-x86_64": {
+                    "file": f"slean-{tag.lstrip('v')}-linux.tar.zst",
+                    "sha256": "0" * 64,
+                    "platform": "linux",
+                    "arch": "x86_64",
+                }
+            },
+        }
+        (repo / "bitmagnet-lean/slean-toolchain.json").write_text(json.dumps(pin))
+        (repo / "bitmagnet-lean/lean-toolchain").write_text(
+            (lean_toolchain_override or pin["lean_toolchain"]) + "\n")
+        (repo / "bitmagnet-proofs/lean-toolchain").write_text(
+            (proofs_toolchain_override or pin["lean_toolchain"]) + "\n")
+
+        prefix = scratch / "slean-prefix"
+        bin_dir = prefix / "bin"
+        bin_dir.mkdir(parents=True)
+        if include_release:
+            release = {"tag": tag, "lean_version": lean_version, "commit": commit}
+            if release_overrides:
+                release.update(release_overrides)
+            (prefix / "slean-release.json").write_text(json.dumps(release))
+
+        lean_bin = bin_dir / "lean"
+        lean_bin.write_text(
+            "#!/bin/sh\n"
+            f'case "$1" in\n'
+            f'  --print-prefix) echo "{prefix}" ;;\n'
+            f'  --short-version) echo "{lean_version}" ;;\n'
+            f'  --version) echo "Lean (version {lean_version}, Release)" ;;\n'
+            f'  *) exit 0 ;;\n'
+            f'esac\n'
+        )
+        lean_bin.chmod(0o755)
+
+        nested_dir = bin_dir
+        if nested_lean_override is not None:
+            other_dir = scratch / "other-lean/bin"
+            other_dir.mkdir(parents=True)
+            other_lean = other_dir / "lean"
+            other_lean.write_text(lean_bin.read_text())
+            other_lean.chmod(0o755)
+            nested_dir = other_dir
+
+        lake_script = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f'  echo "Lake version 5.0.0 (Lean version {lean_version})"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "env" ]; then\n'
+            '  shift\n'
+            f'  PATH="{nested_dir}:$PATH" exec "$@"\n'
+            'fi\n'
+            'exit 0\n'
+        )
+        if lake_outside_prefix:
+            elan_dir = scratch / "elan/bin"
+            elan_dir.mkdir(parents=True)
+            lake_bin = elan_dir / "lake"
+        else:
+            lake_bin = bin_dir / "lake"
+        lake_bin.write_text(lake_script)
+        lake_bin.chmod(0o755)
+        return repo, prefix, lake_bin
+
+    def test_accepts_pinned_slean_and_pins_env(self):
+        tc = campaigns.load_toolchain_module()
+        with tempfile.TemporaryDirectory() as scratch:
+            repo, prefix, lake_bin = self.make_repo(Path(scratch))
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True):
+                verified = tc.verify(project=repo / "bitmagnet-lean", lake=lake_bin, root=repo)
+            self.assertEqual(verified.tag, "v4.36.0-slean.1.31.0")
+            self.assertEqual(verified.lean_version, "4.36.0")
+            self.assertEqual(verified.prefix, prefix.resolve())
+            env = verified.env({"PATH": "/usr/bin:/bin"})
+            self.assertTrue(env["PATH"].startswith(str(prefix.resolve() / "bin") + os.pathsep))
+            self.assertEqual(env["LAKE"], str(prefix.resolve() / "bin/lake"))
+            self.assertEqual(env["LEAN"], str(prefix.resolve() / "bin/lean"))
+
+    def test_rejects_official_lean_wrong_pin_and_fallbacks(self):
+        tc = campaigns.load_toolchain_module()
+        cases = [
+            ("official Lean without slean-release.json", {"include_release": False}, "not slean"),
+            ("wrong slean tag", {"release_overrides": {"tag": "v4.36.0-slean.1.10.0"}}, "wrong slean release"),
+            ("wrong slean commit", {"release_overrides": {"commit": "deadbeef"}}, "wrong slean commit"),
+            ("wrong Lean version", {"release_overrides": {"lean_version": "4.35.0"}}, "incompatible slean Lean"),
+            ("nested lean mismatch (#591)", {"nested_lean_override": True}, "nested `lake env lean`"),
+            ("elan proxy outside prefix", {"lake_outside_prefix": True}, "elan shims and ambient PATH"),
+            ("drifted bitmagnet-lean/lean-toolchain", {"lean_toolchain_override": "leanprover/lean4:v4.35.0"},
+             "bitmagnet-lean/lean-toolchain"),
+            ("drifted bitmagnet-proofs/lean-toolchain", {"proofs_toolchain_override": "leanprover/lean4:v4.35.0"},
+             "bitmagnet-proofs/lean-toolchain"),
+        ]
+        for label, kwargs, expected_msg in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as scratch:
+                repo, _, lake_bin = self.make_repo(Path(scratch), **kwargs)
+                with (mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True),
+                      self.assertRaises(tc.ToolchainError) as raised):
+                    tc.verify(project=repo / "bitmagnet-lean", lake=lake_bin, root=repo)
+                self.assertIn(expected_msg, str(raised.exception))
+
+    def test_rejects_missing_lake_and_mismatched_slean_prefix(self):
+        tc = campaigns.load_toolchain_module()
+        with tempfile.TemporaryDirectory() as scratch:
+            repo, _, lake_bin = self.make_repo(Path(scratch))
+            with (mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True),
+                  self.assertRaises(tc.ToolchainError) as missing):
+                tc.verify(project=repo / "bitmagnet-lean", lake="/nonexistent/lake", root=repo)
+            self.assertIn("does not exist", str(missing.exception))
+            with (mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "SLEAN_PREFIX": str(Path(scratch) / "other")},
+                                  clear=True),
+                  self.assertRaises(tc.ToolchainError) as mismatch):
+                tc.verify(project=repo / "bitmagnet-lean", lake=lake_bin, root=repo)
+            self.assertIn("SLEAN_PREFIX=", str(mismatch.exception))
 
 
 class Harnesses(unittest.TestCase):
@@ -2355,6 +2497,7 @@ for line in lines:
             try:
                 with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "bitmagnet-rs", PROOFS=proofs,
                                           LAKE=str(scratch / "lake")),
+                      mock.patch.object(proof_controls, "verify_toolchain", return_value=None),
                       mock.patch.object(evidence, "ROOT", scratch), mock.patch.object(planted_bugs, "LISTS", scratch),
                       mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(scratch / "summary")}),
                       mock.patch.object(sys, "argv", ["proof_controls.py", *arguments]),
