@@ -3227,6 +3227,7 @@ proof bitmagnet_job_plan.what_nobody_mentions_is_not_done                   Clas
 proof bitmagnet_job_plan.whole_job_stops_never_split                        Classical.choice, Quot.sound, propext
 refinement bitmagnet_job_plan.deterministic_split_refines_spec              Classical.choice, Quot.sound, propext
 refinement bitmagnet_job_plan.job_plan_refines_spec                         Classical.choice, Quot.sound, propext
+refinement bitmagnet_job_plan.outcome_accounting_refines_spec               Classical.choice, Quot.sound, propext
 
 proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
@@ -3671,6 +3672,7 @@ harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reaso
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers
 
 harness bitmagnet_processor::worker::proofs::abstain_reason_lasts_only_for_sole_resolver                 3 covers
+harness bitmagnet_processor::worker::proofs::persist_stop_preserves_unknown_commits_and_never_loses_torrents  7 covers
 harness bitmagnet_processor::worker::proofs::plan_stop_never_refuses_transient_or_sole_cancellation      5 covers
 harness bitmagnet_processor::worker::proofs::unknown_commit_and_worker_stops_never_lose_torrents         4 covers
 

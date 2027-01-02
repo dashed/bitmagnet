@@ -278,6 +278,46 @@ const fn commit_stop() -> Stop {
     Stop::Unknown
 }
 
+/// Pure classification of why persisting or blocking a job stopped without committing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistStop {
+    /// It may work next time.
+    Transient,
+    /// Nobody knows whether the write or deletion committed.
+    UnknownCommit,
+    /// The blocked-torrent filter or deletion target stays locked.
+    NotNow(AbstainReason),
+    /// PostgreSQL refused data in the job; only a sole consumer splits or fails it.
+    RefusedUnnamed(AbstainReason),
+}
+
+/// Pure decision rule for how [`ProcessTorrentWorker::write`] and
+/// [`ProcessTorrentWorker::deletion_failure`] classify a persistence or blocking error.
+const fn persist_stop(
+    is_blocking: bool,
+    is_blocking_locked: bool,
+    is_commit: bool,
+    is_about_the_data: bool,
+    consumer: Consumer,
+) -> PersistStop {
+    if is_blocking {
+        if is_blocking_locked {
+            return PersistStop::NotNow(AbstainReason::Filter);
+        }
+        if is_commit {
+            return PersistStop::UnknownCommit;
+        }
+        return PersistStop::Transient;
+    }
+    if is_about_the_data && matches!(consumer, Consumer::Sole) {
+        return PersistStop::RefusedUnnamed(AbstainReason::Unsupported);
+    }
+    if is_commit {
+        return PersistStop::UnknownCommit;
+    }
+    PersistStop::Transient
+}
+
 /// Why nothing is written for a job.
 struct Stopped {
     stop: Stop,
@@ -833,17 +873,20 @@ impl ProcessTorrentWorker {
             Err(PersistError::Blocking(error)) => {
                 return Err(self.deletion_failure(&job.id, &error, notes));
             }
-            Err(error) if consumer == Consumer::Sole && error.is_about_the_data() => {
-                let reason = AbstainReason::Unsupported;
-                return Err(Stopped::by_limit(
-                    Refusal::Unnamed,
-                    reason,
-                    &error,
-                    consumer,
-                ));
+            Err(error) => {
+                let is_commit = matches!(error, PersistError::Commit(_));
+                return Err(
+                    match persist_stop(false, false, is_commit, error.is_about_the_data(), consumer)
+                    {
+                        PersistStop::RefusedUnnamed(reason) => {
+                            Stopped::by_limit(Refusal::Unnamed, reason, &error, consumer)
+                        }
+                        PersistStop::UnknownCommit => Stopped::by_commit(&error),
+                        PersistStop::NotNow(reason) => Stopped::not_now(reason, error.to_string()),
+                        PersistStop::Transient => Stopped::for_now(&error),
+                    },
+                );
             }
-            Err(PersistError::Commit(error)) => return Err(Stopped::by_commit(&error)),
-            Err(error) => return Err(Stopped::for_now(&error)),
         };
         if let Verdict::Done(children) = ended.verdict() {
             for child in children.iter().filter(|child| child.why() == Why::Changed) {
@@ -892,8 +935,15 @@ impl ProcessTorrentWorker {
     fn deletion_failure(&self, job_id: &str, error: &BlockError, notes: &JobNotes) -> Stopped {
         let (cause, sqlstate) = blocking_cause(error);
         let op = self.count_blocking_failure(error, sqlstate.as_deref());
-        if matches!(error, BlockError::Locked { .. }) {
-            return Stopped::not_now(AbstainReason::Filter, cause);
+        let decision = persist_stop(
+            true,
+            matches!(error, BlockError::Locked { .. }),
+            matches!(error, BlockError::Commit(_)),
+            false,
+            Consumer::Sole,
+        );
+        if let PersistStop::NotNow(reason) = decision {
+            return Stopped::not_now(reason, cause);
         }
         tracing::error!(
             job_id = %job_id,
@@ -904,9 +954,11 @@ impl ProcessTorrentWorker {
         );
         let _ = notes.deletion_failed.set(());
         let text = format!("blocking whole-torrent deletes failed: {cause}");
-        match error {
-            BlockError::Commit(_) => Stopped::by_commit(&text),
-            _ => Stopped::for_now(&text),
+        match decision {
+            PersistStop::UnknownCommit => Stopped::by_commit(&text),
+            PersistStop::Transient | PersistStop::RefusedUnnamed(_) | PersistStop::NotNow(_) => {
+                Stopped::for_now(&text)
+            }
         }
     }
 
@@ -2703,8 +2755,8 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
-    use super::{commit_stop, plan_stop, AbstainReason, PlanStop};
-    use bitmagnet_job_plan::{Consumer, Stop};
+    use super::{commit_stop, persist_stop, plan_stop, AbstainReason, PersistStop, PlanStop};
+    use bitmagnet_job_plan::{Consumer, Job, Plan, Refusal, Stop, Verdict};
 
     fn any_consumer() -> Consumer {
         if kani::any() {
@@ -2723,6 +2775,27 @@ mod proofs {
             4 => AbstainReason::Conflict,
             5 => AbstainReason::Unsupported,
             _ => AbstainReason::Filter,
+        }
+    }
+
+    /// Empty slice keeps CBMC heap-free while exercising the real `Job::new` + `Job::stopped`
+    /// verdict transitions; non-empty jobs of every size (with duplicates and splits) are proven
+    /// unboundedly in `bitmagnet-proofs/JobPlan` (`Promises.lean` and `Refinement.lean`).
+    fn assert_stopped_verdict(consumer: Consumer, plan: &Plan<u8>) {
+        assert_eq!(
+            *plan.options(),
+            42,
+            "stopped plan must preserve parent options"
+        );
+        assert!(
+            !matches!(plan.verdict(), Verdict::Done(_)),
+            "a stopped non-splittable job must never mark work Done"
+        );
+        if matches!(plan.verdict(), Verdict::Failed) {
+            assert!(
+                matches!(consumer, Consumer::Sole),
+                "only a sole consumer may fail a stopped job for good"
+            );
         }
     }
 
@@ -2800,6 +2873,7 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(3)]
     fn unknown_commit_and_worker_stops_never_lose_torrents() {
         let consumer = any_consumer();
         let is_transient: bool = kani::any();
@@ -2814,6 +2888,12 @@ mod proofs {
             matches!(commit, Stop::Unknown),
             "an unknown commit outcome must always retry the job"
         );
+        let commit_plan = Job::new(&[], 7, 42u8).stopped(commit, consumer);
+        assert!(
+            matches!(commit_plan.verdict(), Verdict::Again),
+            "an unknown commit must produce Verdict::Again"
+        );
+        assert_stopped_verdict(consumer, &commit_plan);
 
         let decision = plan_stop(
             is_transient,
@@ -2847,6 +2927,17 @@ mod proofs {
             );
         }
 
+        let stop = match decision {
+            PlanStop::Transient => Stop::Transient,
+            PlanStop::NotNow(_) => Stop::NotNow,
+            PlanStop::RefusedPayload(_) => Stop::Refused(Refusal::Payload),
+            PlanStop::RefusedTorrents(_) | PlanStop::RefusedUnnamed(_) => {
+                Stop::Refused(Refusal::Unnamed)
+            }
+        };
+        let plan = Job::new(&[], 7, 42u8).stopped(stop, consumer);
+        assert_stopped_verdict(consumer, &plan);
+
         kani::cover!(matches!(decision, PlanStop::Transient));
         kani::cover!(matches!(decision, PlanStop::NotNow(_)));
         kani::cover!(matches!(decision, PlanStop::RefusedPayload(_)));
@@ -2854,5 +2945,89 @@ mod proofs {
             decision,
             PlanStop::RefusedTorrents(_) | PlanStop::RefusedUnnamed(_)
         ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn persist_stop_preserves_unknown_commits_and_never_loses_torrents() {
+        let is_blocking: bool = kani::any();
+        let is_blocking_locked: bool = kani::any();
+        let is_commit: bool = kani::any();
+        let is_about_the_data: bool = kani::any();
+        let consumer = any_consumer();
+
+        let decision = persist_stop(
+            is_blocking,
+            is_blocking_locked,
+            is_commit,
+            is_about_the_data,
+            consumer,
+        );
+
+        if is_blocking {
+            if is_blocking_locked {
+                assert!(
+                    matches!(decision, PersistStop::NotNow(AbstainReason::Filter)),
+                    "a locked bloom filter must abstain as NotNow(Filter)"
+                );
+            } else if is_commit {
+                assert!(
+                    matches!(decision, PersistStop::UnknownCommit),
+                    "a blocking commit error must map to UnknownCommit"
+                );
+            } else {
+                assert!(
+                    matches!(decision, PersistStop::Transient),
+                    "other blocking errors must retry as Transient"
+                );
+            }
+        } else if is_about_the_data && matches!(consumer, Consumer::Sole) {
+            assert!(
+                matches!(
+                    decision,
+                    PersistStop::RefusedUnnamed(AbstainReason::Unsupported)
+                ),
+                "sole worker data errors must refuse as RefusedUnnamed(Unsupported)"
+            );
+        } else if is_commit {
+            assert!(
+                matches!(decision, PersistStop::UnknownCommit),
+                "a non-data commit error must map to UnknownCommit"
+            );
+        } else {
+            assert!(
+                matches!(decision, PersistStop::Transient),
+                "other persistence errors must retry as Transient"
+            );
+        }
+
+        let stop = match decision {
+            PersistStop::Transient => Stop::Transient,
+            PersistStop::UnknownCommit => commit_stop(),
+            PersistStop::NotNow(_) => Stop::NotNow,
+            PersistStop::RefusedUnnamed(_) => Stop::Refused(Refusal::Unnamed),
+        };
+        let plan = Job::new(&[], 7, 42u8).stopped(stop, consumer);
+        assert_stopped_verdict(consumer, &plan);
+        if matches!(decision, PersistStop::UnknownCommit) {
+            assert!(
+                matches!(plan.verdict(), Verdict::Again),
+                "UnknownCommit must always retry the entire parent job"
+            );
+        }
+
+        kani::cover!(matches!(decision, PersistStop::Transient));
+        kani::cover!(matches!(decision, PersistStop::UnknownCommit));
+        kani::cover!(matches!(
+            decision,
+            PersistStop::NotNow(AbstainReason::Filter)
+        ));
+        kani::cover!(matches!(
+            decision,
+            PersistStop::RefusedUnnamed(AbstainReason::Unsupported)
+        ));
+        kani::cover!(matches!(plan.verdict(), Verdict::Again));
+        kani::cover!(matches!(plan.verdict(), Verdict::Leave));
+        kani::cover!(matches!(plan.verdict(), Verdict::Failed));
     }
 }
