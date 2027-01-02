@@ -312,7 +312,7 @@ jobs:
     name: live-PG search queries (against Go's fixtures, with index backfills)
     if: (!inputs.jobs || contains(inputs.jobs, ',test-search-pg,'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 4.7
+    timeout-minutes: 20 # includes bitmagnet-storage-bench (#795)
     services:
       postgres:
         image: postgres:16-alpine

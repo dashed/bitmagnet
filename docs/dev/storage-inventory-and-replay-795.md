@@ -112,13 +112,13 @@ cargo run -p bitmagnet-storage-bench -- reconcile --input /tmp/storage-inventory
 
 Historical deployment figures below come from the June 2026 HEL1/FSN1 measurements (~16.97M multi-file torrents / ~857–879M file rows) and represent **different components of an earlier deployment**. Never subtract historical figures directly from a fresh snapshot without matching corpus size, migration head, and enabled components:
 
-| Component | Historical deployment figure (2026-06) | Source doc | Fresh measurement provenance |
-| --- | ---: | --- | --- |
-| `torrent_files` total | ~276 GB (119 GB heap + 157 GB indexes) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `tables["torrent_files"].table_total_bytes` (`None` when retired) |
-| `torrents.files_data` compressed bytes | ~16 GB (14.5 GB RUN-2 corpus) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `corpus.blob_compressed_bytes.total_bytes` (subset of `torrents` heap+TOAST; never double-counted) |
-| `torrent_file_summary` total | ~3.3 GB (16.98M rows) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `tables["torrent_file_summary"].table_total_bytes` |
-| `torrents_file_extensions_idx` (JSONB GIN) | +119 MB (+0.8 MB TOAST) | [`fba1-jsonb-dropgate-results.md`](./fba1-jsonb-dropgate-results.md) | `tables["torrents"].indexes["torrents_file_extensions_idx"].size_bytes` |
-| DuckDB-on-Parquet sidecar | 3.86 GB slim / ~12.3 GB optimized | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `sidecars[kind="parquet"].total_bytes` |
-| L3 per-torrent pathsearch index (`WithFreqs`) | ~14.0 GiB keyed (13.32 GiB keyless) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `sidecars[kind="pathsearch"].total_bytes` |
+| Component                                     | Historical deployment figure (2026-06) | Source doc                                                                 | Fresh measurement provenance                                                                       |
+| --------------------------------------------- | -------------------------------------: | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `torrent_files` total                         | ~276 GB (119 GB heap + 157 GB indexes) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `tables["torrent_files"].table_total_bytes` (`None` when retired)                                  |
+| `torrents.files_data` compressed bytes        |          ~16 GB (14.5 GB RUN-2 corpus) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `corpus.blob_compressed_bytes.total_bytes` (subset of `torrents` heap+TOAST; never double-counted) |
+| `torrent_file_summary` total                  |                  ~3.3 GB (16.98M rows) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `tables["torrent_file_summary"].table_total_bytes`                                                 |
+| `torrents_file_extensions_idx` (JSONB GIN)    |                +119 MB (+0.8 MB TOAST) | [`fba1-jsonb-dropgate-results.md`](./fba1-jsonb-dropgate-results.md)       | `tables["torrents"].indexes["torrents_file_extensions_idx"].size_bytes`                            |
+| DuckDB-on-Parquet sidecar                     |      3.86 GB slim / ~12.3 GB optimized | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `sidecars[kind="parquet"].total_bytes`                                                             |
+| L3 per-torrent pathsearch index (`WithFreqs`) |    ~14.0 GiB keyed (13.32 GiB keyless) | [`space-savings-vs-torrent-files.md`](./space-savings-vs-torrent-files.md) | `sidecars[kind="pathsearch"].total_bytes`                                                          |
 
 Synthetic smoke runs are always tagged `"synthetic": true` so they can never be mistaken for production snapshot measurements.
