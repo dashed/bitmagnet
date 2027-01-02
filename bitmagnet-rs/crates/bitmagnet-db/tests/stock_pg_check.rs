@@ -5,9 +5,10 @@
 #[path = "support/stock_pg.rs"]
 mod stock_pg;
 
+use bitmagnet_db::{connect, DbConfig};
 use stock_pg::{
-    check_schema_dump, check_server_snapshot, normalize_schema_dump, ColumnOption,
-    SchemaDumpFinding, ServerSnapshot,
+    check_schema_dump, check_server_snapshot, normalize_schema_dump, verify_stock_server,
+    ColumnOption, SchemaDumpFinding, ServerSnapshot,
 };
 
 #[test]
@@ -188,5 +189,23 @@ ALTER TABLE ONLY public.torrents ALTER COLUMN name SET DEFAULT '';";
     assert_eq!(
         normalize_schema_dump(pg1616_db1),
         normalize_schema_dump(pg1616_db2)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn live_postgres_passes_stock_server_check() {
+    let cfg = DbConfig::from_env().expect("config from env");
+    let pool = connect(&cfg).await.expect("connect");
+    let provenance = verify_stock_server(&pool)
+        .await
+        .expect("live PostgreSQL server must satisfy stock server check");
+    assert!(
+        !provenance.server_version.is_empty(),
+        "server_version must be non-empty"
+    );
+    assert!(
+        !provenance.version_banner.is_empty(),
+        "version_banner must be non-empty"
     );
 }
