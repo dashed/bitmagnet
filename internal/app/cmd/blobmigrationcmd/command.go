@@ -1,6 +1,7 @@
 package blobmigrationcmd
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,14 +21,16 @@ import (
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/urfave/cli/v2"
 	"go.uber.org/fx"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 const (
-	kvKeyStatus     = "blob_migration:status"
-	kvKeyTotal      = "blob_migration:total_count"
-	kvKeyStartedAt  = "blob_migration:started_at"
-	kvKeyVerifiedAt = "blob_migration:verified_at"
+	kvKeyStatus             = "blob_migration:status"
+	kvKeyTotal              = "blob_migration:total_count"
+	kvKeyStartedAt          = "blob_migration:started_at"
+	kvKeyVerifiedAt         = "blob_migration:verified_at"
+	kvKeyVerificationRecord = consistency.VerificationRecordKVKey
 	// Per-range checkpoint, done-flag, and migrated-counter key prefixes (suffixed with the range id).
 	// migrated is per-range (summed for status) to avoid single-row contention at high concurrency.
 	kvKeyCursorPrefix   = "blob_migration:cursor:"
@@ -121,8 +124,9 @@ func (p Params) startCmd() *cli.Command {
 				}
 
 				if err := d.Torrent.UnderlyingDB().WithContext(ctx.Context).
-					Exec("DELETE FROM key_values WHERE key LIKE ? OR key LIKE ? OR key LIKE ?",
-						kvKeyCursorPrefix+"%", kvKeyRangePrefix+"%", kvKeyMigratedPrefix+"%").Error; err != nil {
+					Exec("DELETE FROM key_values WHERE key LIKE ? OR key LIKE ? OR key LIKE ? OR key IN (?, ?)",
+						kvKeyCursorPrefix+"%", kvKeyRangePrefix+"%", kvKeyMigratedPrefix+"%",
+						kvKeyVerifiedAt, kvKeyVerificationRecord).Error; err != nil {
 					return fmt.Errorf("clearing range state: %w", err)
 				}
 
@@ -253,6 +257,21 @@ func (p Params) statusCmd() *cli.Command {
 
 			if verifiedAt := m[kvKeyVerifiedAt]; verifiedAt != "" {
 				tw.AppendRow(table.Row{"Verified At", verifiedAt})
+			}
+
+			if rawRec := m[kvKeyVerificationRecord]; rawRec != "" {
+				if rec, parseErr := consistency.ParseVerificationRecord(rawRec); parseErr == nil {
+					state := "valid"
+					if rec.Invalidated {
+						state = "invalidated: " + rec.InvalidationReason
+					}
+
+					tw.AppendRow(table.Row{
+						"Full Parity Record",
+						fmt.Sprintf("%s (mode=%s, schema=%d, algo=%d, checked=%d)",
+							state, rec.Mode, rec.SchemaVersion, rec.AlgorithmVersion, rec.TotalChecked),
+					})
+				}
 			}
 
 			tw.Render()
@@ -465,22 +484,29 @@ func (p Params) verifyCmd() *cli.Command {
 
 			strictE := ctx.Bool("strict-e")
 			fileIndexSet := ctx.Bool("file-index-set")
+			full := ctx.Bool("full")
 			if strictE && fileIndexSet {
 				return fmt.Errorf("--strict-e and --file-index-set are mutually exclusive")
 			}
 
-			if fileIndexSet && !ctx.Bool("full") {
+			if fileIndexSet && !full {
 				return fmt.Errorf(
 					"--file-index-set requires --full; sampled checks cannot prove set equality",
 				)
 			}
 
-			// sampleSize 0 = full. Parallel streaming (no ORDER BY RANDOM / join / per-torrent reads).
+			authoritativeFullParity := full && !strictE && !fileIndexSet
+			if authoritativeFullParity {
+				return runFullParityVerify(ctx, d, parallelism, chunkSize)
+			}
+
+			// Diagnostic verification modes (sampled, --strict-e, --file-index-set) NEVER
+			// write or refresh the cleanup-authorizing verification record.
 			sampleSize := 0
-			if ctx.Bool("full") {
+			if full {
 				_, _ = fmt.Fprintf(
 					ctx.App.Writer,
-					"Running full parallel verification (%d workers, chunk %d)...\n",
+					"Running full parallel diagnostic verification (%d workers, chunk %d)...\n",
 					parallelism, chunkSize,
 				)
 			} else {
@@ -499,63 +525,37 @@ func (p Params) verifyCmd() *cli.Command {
 
 				_, _ = fmt.Fprintf(
 					ctx.App.Writer,
-					"Sampling %d of %d migrated torrents (%.0f%%, %d workers)...\n",
+					"Sampling %d of %d migrated torrents (%.0f%%, %d workers; diagnostic only)...\n",
 					sampleSize, count, ctx.Float64("sample-rate")*100, parallelism,
 				)
 			}
 
-			check := consistency.CheckAll
-			if strictE {
-				check = consistency.CheckAllStrictE
-
-				_, _ = fmt.Fprintln(
-					ctx.App.Writer,
-					"strict-e mode: asserting raw blob `e` == path-derived extension (torrent_files-independent).",
-				)
-			}
-
 			var summary consistency.Summary
-			if fileIndexSet {
+
+			switch {
+			case fileIndexSet:
 				_, _ = fmt.Fprintln(
 					ctx.App.Writer,
-					"file-index-set mode: read-only full parity for (info_hash, file_index), "+
+					"file-index-set diagnostic: read-only parity for (info_hash, file_index), "+
 						"modulo legacy duplicate-path collapse.",
 				)
 
 				summary, err = consistency.CheckAllFileIndexSet(ctx.Context, d, parallelism, chunkSize)
-			} else {
-				if ctx.Bool("full") && !strictE {
-					_, _ = fmt.Fprintln(
-						ctx.App.Writer,
-						"full mode: allowing only legacy duplicate-path collapse under "+
-							"PRIMARY KEY (info_hash, path).",
-					)
-				}
+			case strictE:
+				_, _ = fmt.Fprintln(
+					ctx.App.Writer,
+					"strict-e diagnostic: asserting raw blob `e` == path-derived extension (torrent_files-independent).",
+				)
 
-				summary, err = check(ctx.Context, d, parallelism, chunkSize, sampleSize)
+				summary, err = consistency.CheckAllStrictE(ctx.Context, d, parallelism, chunkSize, sampleSize)
+			default:
+				summary, err = consistency.CheckAll(ctx.Context, d, parallelism, chunkSize, sampleSize)
 			}
 			if err != nil {
 				return fmt.Errorf("verification failed: %w", err)
 			}
 
-			tw := table.NewWriter()
-			tw.SetOutputMirror(ctx.App.Writer)
-			tw.AppendHeader(table.Row{"Metric", "Value"})
-			tw.AppendRow(table.Row{"Checked", summary.TotalChecked})
-			tw.AppendRow(table.Row{"Matches", summary.Matches})
-			tw.AppendRow(table.Row{"Mismatches", summary.Mismatches})
-			tw.AppendRow(table.Row{"Errors", summary.Errors})
-			if fileIndexSet || summary.LegacyDuplicatePathTorrents > 0 ||
-				summary.LegacyDuplicatePathFiles > 0 {
-				tw.AppendRow(
-					table.Row{
-						"Legacy duplicate-path torrents",
-						summary.LegacyDuplicatePathTorrents,
-					},
-				)
-				tw.AppendRow(table.Row{"Legacy duplicate-path files", summary.LegacyDuplicatePathFiles})
-			}
-			tw.Render()
+			renderVerifySummary(ctx, summary, fileIndexSet)
 
 			if summary.Mismatches > 0 || summary.Errors > 0 {
 				_, _ = fmt.Fprintln(ctx.App.Writer, "\nVerification FAILED.")
@@ -563,6 +563,7 @@ func (p Params) verifyCmd() *cli.Command {
 					_, _ = fmt.Fprintf(ctx.App.Writer, "  Mismatch: %s (blob=%d, rows=%d)\n",
 						detail.InfoHash, detail.BlobFiles, detail.RowFiles)
 				}
+
 				return fmt.Errorf(
 					"verification found %d mismatches and %d errors",
 					summary.Mismatches,
@@ -570,23 +571,203 @@ func (p Params) verifyCmd() *cli.Command {
 				)
 			}
 
-			if fileIndexSet {
-				_, _ = fmt.Fprintln(
-					ctx.App.Writer,
-					"\nVerification PASSED (read-only; timestamp not updated).",
-				)
-				return nil
-			}
+			_, _ = fmt.Fprintln(
+				ctx.App.Writer,
+				"\nDiagnostic verification PASSED (cleanup verification record not updated; "+
+					"run 'blob-migration verify --full' for cleanup authorization).",
+			)
 
-			now := time.Now()
-			if err := upsertKV(ctx, d, kvKeyVerifiedAt, now.Format(time.RFC3339), now); err != nil {
-				return err
-			}
-
-			_, _ = fmt.Fprintln(ctx.App.Writer, "\nVerification PASSED.")
 			return nil
 		},
 	}
+}
+
+func runFullParityVerify(ctx *cli.Context, d *dao.Query, parallelism, chunkSize int) error {
+	_, _ = fmt.Fprintf(
+		ctx.App.Writer,
+		"Running authoritative full-corpus parity verification (%d workers, chunk %d)...\n",
+		parallelism, chunkSize,
+	)
+	_, _ = fmt.Fprintln(
+		ctx.App.Writer,
+		"full parity mode: checking eligibility, bidirectional file parity (with legacy "+
+			"duplicate-path collapse), raw blob extensions, file_extensions, and torrent_file_summary.",
+	)
+
+	db := d.Torrent.UnderlyingDB().WithContext(ctx.Context)
+
+	dbID, err := consistency.CaptureDatabaseIdentity(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing database identity: %w", err)
+	}
+
+	schemaVersion, err := consistency.CaptureSchemaVersion(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing schema version: %w", err)
+	}
+
+	startedAt, err := consistency.CaptureDBTime(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing start timestamp: %w", err)
+	}
+
+	snapBefore, err := consistency.CaptureCorpusWatermark(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing pre-scan corpus watermark: %w", err)
+	}
+
+	summary, rangesCovered, err := consistency.CheckFullParity(ctx.Context, d, parallelism, chunkSize)
+	if err != nil {
+		return fmt.Errorf("full parity verification failed: %w", err)
+	}
+
+	completedAt, err := consistency.CaptureDBTime(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing completion timestamp: %w", err)
+	}
+
+	snapAfter, err := consistency.CaptureCorpusWatermark(ctx.Context, db)
+	if err != nil {
+		return fmt.Errorf("capturing post-scan corpus watermark: %w", err)
+	}
+
+	renderVerifySummary(ctx, summary, true)
+
+	if summary.Mismatches > 0 || summary.Errors > 0 || summary.EligibilityViolations > 0 {
+		reason := fmt.Sprintf(
+			"full parity verification failed (%d mismatches, %d errors, %d eligibility violations)",
+			summary.Mismatches,
+			summary.Errors,
+			summary.EligibilityViolations,
+		)
+		_ = invalidateVerificationRecord(ctx, db, reason, completedAt)
+
+		_, _ = fmt.Fprintln(ctx.App.Writer, "\nVerification FAILED (any prior parity record invalidated).")
+		for _, detail := range summary.MismatchDetails {
+			_, _ = fmt.Fprintf(ctx.App.Writer, "  Mismatch: %s (blob=%d, rows=%d, issues=%d)\n",
+				detail.InfoHash, detail.BlobFiles, detail.RowFiles, len(detail.Mismatches))
+		}
+
+		return fmt.Errorf(
+			"verification found %d mismatches, %d errors, and %d eligibility violations",
+			summary.Mismatches,
+			summary.Errors,
+			summary.EligibilityViolations,
+		)
+	}
+
+	if diffs := snapBefore.Diff(snapAfter); len(diffs) > 0 {
+		reason := "concurrent corpus changes during full verification: " + strings.Join(diffs, ", ")
+		_ = invalidateVerificationRecord(ctx, db, reason, completedAt)
+
+		_, _ = fmt.Fprintln(ctx.App.Writer, "\nVerification FAILED (concurrent corpus mutation detected).")
+
+		return fmt.Errorf(
+			"concurrent corpus changes detected during full verification (%s); "+
+				"re-run 'blob-migration verify --full' when writers are quiesced",
+			strings.Join(diffs, ", "),
+		)
+	}
+
+	rec := consistency.VerificationRecord{
+		RecordVersion:               consistency.VerificationRecordVersion,
+		Mode:                        consistency.VerificationModeFullParity,
+		AlgorithmVersion:            consistency.VerificationAlgorithmVersion,
+		SchemaVersion:               schemaVersion,
+		Database:                    dbID,
+		FullScan:                    true,
+		SampleSize:                  0,
+		RangesTotal:                 parallelism,
+		RangesCovered:               rangesCovered,
+		RangeSpan:                   consistency.FullRangeSpan,
+		StartedAt:                   startedAt,
+		CompletedAt:                 completedAt,
+		TotalChecked:                summary.TotalChecked,
+		Matches:                     summary.Matches,
+		ValidWithoutBlob:            summary.ValidWithoutBlob,
+		Mismatches:                  summary.Mismatches,
+		Errors:                      summary.Errors,
+		EligibilityViolations:       summary.EligibilityViolations,
+		LegacyDuplicatePathTorrents: summary.LegacyDuplicatePathTorrents,
+		LegacyDuplicatePathFiles:    summary.LegacyDuplicatePathFiles,
+		Watermark:                   snapAfter,
+		ConcurrentChangesDetected:   false,
+		Invalidated:                 false,
+	}
+
+	if verr := consistency.ValidateVerificationRecord(rec, consistency.ValidationContext{
+		Now:           completedAt,
+		Database:      dbID,
+		SchemaVersion: schemaVersion,
+		Watermark:     snapAfter,
+		MaxAge:        consistency.MaxVerificationAge,
+	}); verr != nil {
+		return fmt.Errorf("internal verification record self-check failed: %w", verr)
+	}
+
+	encoded, err := rec.Marshal()
+	if err != nil {
+		return fmt.Errorf("encoding verification record: %w", err)
+	}
+
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		txDao := dao.Use(tx)
+		if uErr := upsertKV(ctx, txDao, kvKeyVerificationRecord, encoded, completedAt); uErr != nil {
+			return uErr
+		}
+
+		return upsertKV(ctx, txDao, kvKeyVerifiedAt, completedAt.Format(time.RFC3339), completedAt)
+	}); err != nil {
+		return fmt.Errorf("persisting verification record: %w", err)
+	}
+
+	_, _ = fmt.Fprintln(ctx.App.Writer, "\nVerification PASSED (full parity record saved).")
+
+	return nil
+}
+
+func renderVerifySummary(ctx *cli.Context, summary consistency.Summary, showExtended bool) {
+	tw := table.NewWriter()
+	tw.SetOutputMirror(ctx.App.Writer)
+	tw.AppendHeader(table.Row{"Metric", "Value"})
+	tw.AppendRow(table.Row{"Checked", summary.TotalChecked})
+	tw.AppendRow(table.Row{"Matches", summary.Matches})
+	if showExtended || summary.ValidWithoutBlob > 0 {
+		tw.AppendRow(table.Row{"Valid without blob", summary.ValidWithoutBlob})
+	}
+	tw.AppendRow(table.Row{"Mismatches", summary.Mismatches})
+	tw.AppendRow(table.Row{"Errors", summary.Errors})
+	if showExtended || summary.EligibilityViolations > 0 {
+		tw.AppendRow(table.Row{"Eligibility violations", summary.EligibilityViolations})
+	}
+	if showExtended || summary.LegacyDuplicatePathTorrents > 0 || summary.LegacyDuplicatePathFiles > 0 {
+		tw.AppendRow(table.Row{"Legacy duplicate-path torrents", summary.LegacyDuplicatePathTorrents})
+		tw.AppendRow(table.Row{"Legacy duplicate-path files", summary.LegacyDuplicatePathFiles})
+	}
+	tw.Render()
+}
+
+func invalidateVerificationRecord(ctx *cli.Context, db *gorm.DB, reason string, now time.Time) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		txDao := dao.Use(tx)
+
+		raw, err := getKV(ctx, txDao, kvKeyVerificationRecord)
+		if err == nil && raw != "" {
+			if existing, parseErr := consistency.ParseVerificationRecord(raw); parseErr == nil {
+				if encoded, mErr := existing.MarkInvalidated(reason).Marshal(); mErr == nil {
+					if uErr := upsertKV(ctx, txDao, kvKeyVerificationRecord, encoded, now); uErr != nil {
+						return uErr
+					}
+				}
+			} else {
+				if dErr := tx.Exec("DELETE FROM key_values WHERE key = ?", kvKeyVerificationRecord).Error; dErr != nil {
+					return dErr
+				}
+			}
+		}
+
+		return tx.Exec("DELETE FROM key_values WHERE key = ?", kvKeyVerifiedAt).Error
+	})
 }
 
 func (p Params) backfillExtCmd() *cli.Command {
@@ -824,6 +1005,12 @@ func (p Params) backfillBytesCmd() *cli.Command {
 }
 
 func (p Params) cleanupCmd() *cli.Command {
+	// Final destructive retirement stays disabled in the production CLI until
+	// all consumer and writer prerequisites are established.
+	return p.cleanupCmdWithOptions(false)
+}
+
+func (p Params) cleanupCmdWithOptions(allowFinalRetirement bool) *cli.Command {
 	return &cli.Command{
 		Name:  "cleanup",
 		Usage: "Drop the torrent_files table after migration is verified",
@@ -839,7 +1026,33 @@ func (p Params) cleanupCmd() *cli.Command {
 				return err
 			}
 
-			gates, ok := p.checkCleanupGates(ctx, d)
+			db := d.Torrent.UnderlyingDB().WithContext(ctx.Context)
+
+			var (
+				gates   []gate
+				allPass bool
+			)
+
+			// Acquire a writer fence (advisory lock + SHARE table locks in canonical
+			// writer order) and revalidate every gate against live database state in
+			// the same transaction that executes the final mutation.
+			txErr := db.Transaction(func(tx *gorm.DB) error {
+				if fenceErr := consistency.AcquireCleanupWriterFence(ctx.Context, tx); fenceErr != nil {
+					return fenceErr
+				}
+
+				gates, allPass = p.checkCleanupGatesInTx(ctx, tx, dao.Use(tx), allowFinalRetirement)
+				if !allPass {
+					return nil
+				}
+
+				if dropErr := tx.Exec("DROP TABLE IF EXISTS torrent_files").Error; dropErr != nil {
+					return fmt.Errorf("DROP TABLE failed: %w", dropErr)
+				}
+
+				return nil
+			})
+
 			for _, g := range gates {
 				status := "PASS"
 				if !g.passed {
@@ -848,20 +1061,15 @@ func (p Params) cleanupCmd() *cli.Command {
 				_, _ = fmt.Fprintf(ctx.App.Writer, "  [%s] %s\n", status, g.description)
 			}
 
-			if !ok {
+			if txErr != nil {
+				return txErr
+			}
+
+			if !allPass {
 				return fmt.Errorf("cleanup aborted: one or more safety gates failed")
 			}
 
-			_, _ = fmt.Fprintln(
-				ctx.App.Writer,
-				"\nAll safety gates passed. Dropping torrent_files table...",
-			)
-
-			db := d.Torrent.UnderlyingDB().WithContext(ctx.Context)
-			if err := db.Exec("DROP TABLE IF EXISTS torrent_files").Error; err != nil {
-				return fmt.Errorf("DROP TABLE failed: %w", err)
-			}
-
+			_, _ = fmt.Fprintln(ctx.App.Writer, "\nAll safety gates passed under writer fence.")
 			_, _ = fmt.Fprintln(ctx.App.Writer, "torrent_files table dropped.")
 			_, _ = fmt.Fprintln(ctx.App.Writer, "Running VACUUM...")
 
@@ -881,8 +1089,79 @@ type gate struct {
 	passed      bool
 }
 
-func (Params) checkCleanupGates(ctx *cli.Context, d *dao.Query) ([]gate, bool) {
-	var gates []gate
+type cleanupGateInput struct {
+	status                string
+	eligibility           consistency.EligibilityReport
+	eligibilityErr        error
+	rawVerificationRecord string
+	validationCtx         consistency.ValidationContext
+	validationCtxErr      error
+	flags                 search.FeatureFlags
+	confirmFlag           bool
+	allowFinalRetirement  bool
+}
+
+func (Params) checkCleanupGatesInTx(
+	ctx *cli.Context,
+	tx *gorm.DB,
+	d *dao.Query,
+	allowFinalRetirement bool,
+) ([]gate, bool) {
+	status, _ := getKV(ctx, d, kvKeyStatus)
+	rawRec, _ := getKV(ctx, d, kvKeyVerificationRecord)
+	eligibility, eligErr := consistency.CheckEligibility(ctx.Context, tx)
+
+	vctx, vctxErr := captureValidationContext(ctx.Context, tx)
+
+	return evaluateCleanupGates(cleanupGateInput{
+		status:                status,
+		eligibility:           eligibility,
+		eligibilityErr:        eligErr,
+		rawVerificationRecord: rawRec,
+		validationCtx:         vctx,
+		validationCtxErr:      vctxErr,
+		flags:                 search.FeatureFlagsValue(),
+		confirmFlag:           ctx.Bool("confirm"),
+		allowFinalRetirement:  allowFinalRetirement,
+	})
+}
+
+func captureValidationContext(
+	ctx context.Context,
+	tx *gorm.DB,
+) (consistency.ValidationContext, error) {
+	dbID, err := consistency.CaptureDatabaseIdentity(ctx, tx)
+	if err != nil {
+		return consistency.ValidationContext{}, err
+	}
+
+	schemaVer, err := consistency.CaptureSchemaVersion(ctx, tx)
+	if err != nil {
+		return consistency.ValidationContext{}, err
+	}
+
+	now, err := consistency.CaptureDBTime(ctx, tx)
+	if err != nil {
+		return consistency.ValidationContext{}, err
+	}
+
+	wm, err := consistency.CaptureCorpusWatermark(ctx, tx)
+	if err != nil {
+		return consistency.ValidationContext{}, err
+	}
+
+	return consistency.ValidationContext{
+		Now:           now,
+		Database:      dbID,
+		SchemaVersion: schemaVer,
+		Watermark:     wm,
+		MaxAge:        consistency.MaxVerificationAge,
+	}, nil
+}
+
+// evaluateCleanupGates is the single authoritative cleanup gate evaluator.
+func evaluateCleanupGates(in cleanupGateInput) ([]gate, bool) {
+	gates := make([]gate, 0, 6)
 
 	allPassed := true
 
@@ -894,57 +1173,66 @@ func (Params) checkCleanupGates(ctx *cli.Context, d *dao.Query) ([]gate, bool) {
 		gates = append(gates, gate{desc, true})
 	}
 
-	// Gate 1: migration completed
-	status, _ := getKV(ctx, d, kvKeyStatus)
-	if status == statusCompleted {
+	// Gate 1: migration completed.
+	if in.status == statusCompleted {
 		pass("Migration status is 'completed'")
 	} else {
-		fail(fmt.Sprintf("Migration status is '%s', expected 'completed'", status))
+		fail(fmt.Sprintf("Migration status is '%s', expected 'completed'", in.status))
 	}
 
-	// Gate 2: no unmigrated torrents
-	var unmigrated int64
-	if err := d.Torrent.UnderlyingDB().WithContext(ctx.Context).
-		Table("torrents").
-		Where("files_data IS NULL AND files_status != ?", "no_info").
-		Count(&unmigrated).Error; err != nil {
-		fail(fmt.Sprintf("Failed to check unmigrated count: %v", err))
-	} else if unmigrated > 0 {
-		fail(fmt.Sprintf("%d torrents still have no blob data", unmigrated))
+	// Gate 2: actual retained data and files_status eligibility.
+	if in.eligibilityErr != nil {
+		fail(fmt.Sprintf("Failed to check eligibility: %v", in.eligibilityErr))
+	} else if in.eligibility.Eligible() {
+		pass(in.eligibility.Description())
 	} else {
-		pass("All eligible torrents have blob data")
+		fail(in.eligibility.Description())
 	}
 
-	// Gate 3: verification passed recently
-	verifiedAt, _ := getKV(ctx, d, kvKeyVerifiedAt)
-	if verifiedAt == "" {
-		fail("No verification timestamp found (run 'blob-migration verify' first)")
-	} else {
-		t, parseErr := time.Parse(time.RFC3339, verifiedAt)
-
-		switch {
-		case parseErr != nil:
-			fail(fmt.Sprintf("Invalid verification timestamp: %s", verifiedAt))
-		case time.Since(t) > 24*time.Hour:
-			staleFor := time.Since(t).Truncate(time.Minute)
-			fail(fmt.Sprintf("Verification is stale (%s ago); re-run 'blob-migration verify'", staleFor))
-		default:
-			pass(fmt.Sprintf("Verification passed at %s", verifiedAt))
+	// Gate 3: current, complete, full-parity verification record bound to this
+	// database, schema, algorithm, and live corpus watermark.
+	switch {
+	case in.validationCtxErr != nil:
+		fail(fmt.Sprintf("Failed to capture live verification context: %v", in.validationCtxErr))
+	case strings.TrimSpace(in.rawVerificationRecord) == "":
+		fail("No full parity verification record found (run 'blob-migration verify --full' first)")
+	default:
+		rec, parseErr := consistency.ParseVerificationRecord(in.rawVerificationRecord)
+		if parseErr != nil {
+			fail(fmt.Sprintf("Invalid verification record: %v", parseErr))
+		} else if valErr := consistency.ValidateVerificationRecord(rec, in.validationCtx); valErr != nil {
+			fail(valErr.Error())
+		} else {
+			pass(fmt.Sprintf(
+				"Full parity verification record valid (completed=%s, checked=%d, valid_without_blob=%d, schema=%d, algo=%d)",
+				rec.CompletedAt.UTC().Format(time.RFC3339),
+				rec.TotalChecked,
+				rec.ValidWithoutBlob,
+				rec.SchemaVersion,
+				rec.AlgorithmVersion,
+			))
 		}
 	}
 
 	// Gate 4: runtime read path is DROP-compatible.
-	if desc, ok := cleanupRuntimeReadGate(); ok {
+	if desc, ok := cleanupRuntimeReadGateForFlags(in.flags); ok {
 		pass(desc)
 	} else {
 		fail(desc)
 	}
 
-	// Gate 5: --confirm flag
-	if ctx.Bool("confirm") {
+	// Gate 5: --confirm flag.
+	if in.confirmFlag {
 		pass("--confirm flag provided")
 	} else {
 		fail("--confirm flag required for destructive operation")
+	}
+
+	// Gate 6: final retirement prerequisite interlock.
+	if in.allowFinalRetirement {
+		pass("Final torrent_files retirement enabled")
+	} else {
+		fail("Final torrent_files retirement is disabled until all consumer and writer prerequisites are established")
 	}
 
 	return gates, allPassed

@@ -5,6 +5,7 @@ package blobmigrationcmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
@@ -98,8 +99,9 @@ func TestVerifyFullWritesVerifiedAtWithLegacyDuplicatePaths(t *testing.T) {
 	output, err := runVerifyCommand(t, db, "--full")
 	require.NoError(t, err, output)
 
-	assert.Contains(t, output, "Verification PASSED.")
+	assert.Contains(t, output, "Verification PASSED (full parity record saved).")
 	assert.NotEmpty(t, getCommandKV(t, db, kvKeyVerifiedAt))
+	assert.NotEmpty(t, getCommandKV(t, db, kvKeyVerificationRecord))
 }
 
 func TestVerifyFileIndexSetDoesNotWriteVerifiedAt(t *testing.T) {
@@ -112,8 +114,9 @@ func TestVerifyFileIndexSetDoesNotWriteVerifiedAt(t *testing.T) {
 	output, err := runVerifyCommand(t, db, "--full", "--file-index-set")
 	require.NoError(t, err, output)
 
-	assert.Contains(t, output, "Verification PASSED (read-only; timestamp not updated).")
+	assert.Contains(t, output, "Diagnostic verification PASSED")
 	assert.Equal(t, old, getCommandKV(t, db, kvKeyVerifiedAt))
+	assert.Empty(t, getCommandKV(t, db, kvKeyVerificationRecord))
 }
 
 func runVerifyCommand(t *testing.T, db *gorm.DB, args ...string) (string, error) {
@@ -176,7 +179,41 @@ func seedCommandMigratedTorrent(t *testing.T, db *gorm.DB, infoHash protocol.ID,
 
 	blob, err := blobmigration.SerializeFiles(files)
 	require.NoError(t, err)
-	require.NoError(t, db.Table("torrents").Where("info_hash = ?", infoHash).Update("files_data", blob).Error)
+
+	extsJSON, err := json.Marshal(blobmigration.ExtractUniqueExtensions(files))
+	require.NoError(t, err)
+
+	require.NoError(t, db.Exec(
+		"UPDATE torrents SET files_data = ?, file_extensions = ?::jsonb WHERE info_hash = ?",
+		blob, string(extsJSON), infoHash,
+	).Error)
+
+	summary := blobmigration.BuildFileSummary(infoHash, files, len(blob))
+	summary.CreatedAt = now
+	summary.UpdatedAt = now
+	require.NoError(t, db.Exec(
+		"INSERT INTO torrent_file_summary "+
+			"(info_hash, file_count, total_size, largest_file_size, extensions, "+
+			"has_video, has_subtitle, has_audio, compressed_bytes, created_at, updated_at) "+
+			"VALUES (?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?) "+
+			"ON CONFLICT (info_hash) DO UPDATE SET "+
+			"file_count = excluded.file_count, total_size = excluded.total_size, "+
+			"largest_file_size = excluded.largest_file_size, extensions = excluded.extensions, "+
+			"has_video = excluded.has_video, has_subtitle = excluded.has_subtitle, "+
+			"has_audio = excluded.has_audio, compressed_bytes = excluded.compressed_bytes, "+
+			"updated_at = excluded.updated_at",
+		infoHash,
+		summary.FileCount,
+		summary.TotalSize,
+		summary.LargestFileSize,
+		string(extsJSON),
+		summary.HasVideo,
+		summary.HasSubtitle,
+		summary.HasAudio,
+		len(blob),
+		now,
+		now,
+	).Error)
 }
 
 func getCommandKV(t *testing.T, db *gorm.DB, key string) string {

@@ -1024,6 +1024,15 @@ model reprocess_batch_receipt::bug_purge_deletes_receipt                step_pro
 model reprocess_batch_receipt::bug_recomputes_cutoff_on_replay          invariant State::at_most_one_job_per_request_id
 model reprocess_batch_receipt::bug_refuses_everything                   property State::fresh_request_eventually_enqueues
 
+model blob_cleanup_gate::cleanup_gate                                   ok
+model blob_cleanup_gate::valid_no_blob_progress                         ok in only 16 states
+model blob_cleanup_gate::bug_accepts_sampled                            invariant State::no_unsafe_drop
+model blob_cleanup_gate::bug_accepts_strict_e                           invariant State::no_unsafe_drop
+model blob_cleanup_gate::bug_ignores_intervening_save                   invariant State::no_unsafe_drop
+model blob_cleanup_gate::bug_skips_writer_fence                         invariant State::no_unsafe_drop
+model blob_cleanup_gate::bug_accepts_stale_or_future                    invariant State::no_unsafe_drop
+model blob_cleanup_gate::bug_rejects_valid_no_blob                      property State::valid_dataset_can_drop
+
 model search_route::one_search                                            ok
 model search_route::one_file_search                                       ok
 model search_route::two_searches                                          ok
@@ -1263,6 +1272,15 @@ chart one_question/bug_keeps_other_stages   invariant PermitBijection
 chart one_question/bug_keeps_on_stop        invariant CleanStop
 chart one_question/bug_refuses_all          invariant ValidRefusal
 chart one_question/bug_asks_gone            invariant OnlyPresentAsked
+
+chart blob_cleanup_gate/cleanup_gate                  ok
+chart blob_cleanup_gate/valid_no_blob_progress        ok in only 16 states
+chart blob_cleanup_gate/bug_accepts_sampled           invariant NoUnsafeDrop
+chart blob_cleanup_gate/bug_accepts_strict_e          invariant NoUnsafeDrop
+chart blob_cleanup_gate/bug_ignores_intervening_save  invariant NoUnsafeDrop
+chart blob_cleanup_gate/bug_skips_writer_fence        invariant NoUnsafeDrop
+chart blob_cleanup_gate/bug_accepts_stale_or_future   invariant NoUnsafeDrop
+chart blob_cleanup_gate/bug_rejects_valid_no_blob     liveness ValidDatasetCanDrop
 
 [drive-pg]
 

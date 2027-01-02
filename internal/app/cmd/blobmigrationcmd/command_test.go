@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration/consistency"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/stretchr/testify/assert"
@@ -11,61 +12,243 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-func TestCheckCleanupGates(t *testing.T) {
+func validCleanupGateInput(t *testing.T) (cleanupGateInput, consistency.VerificationRecord) {
+	t.Helper()
+
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	ts := now.Add(-10 * time.Minute)
+
+	vctx := consistency.ValidationContext{
+		Now: now,
+		Database: consistency.DatabaseIdentity{
+			DatabaseName:     "bitmagnet_test",
+			DatabaseOID:      "16384",
+			CurrentSchema:    "public",
+			SystemIdentifier: "7300000000000000001",
+		},
+		SchemaVersion: 48,
+		Watermark: consistency.CorpusWatermark{
+			TorrentsCount:           5,
+			TorrentsWithBlobCount:   2,
+			TorrentsMultiCount:      2,
+			TorrentsMaxUpdatedAt:    &ts,
+			TorrentsMaxCreatedAt:    &ts,
+			TorrentsBlobBytesSum:    512,
+			TorrentsXminMax:         100,
+			TorrentsXminXOR:         55,
+			TorrentFilesCount:       4,
+			TorrentFilesHashesCount: 2,
+			TorrentFilesMaxUpdated:  &ts,
+			TorrentFilesSizeSum:     "4000",
+			TorrentFilesXminMax:     101,
+			TorrentFilesXminXOR:     56,
+			SummaryCount:            2,
+			SummaryWithBytesCount:   2,
+			SummaryMaxUpdatedAt:     &ts,
+			SummaryBytesSum:         512,
+			SummaryTotalSizeSum:     "4000",
+			SummaryXminMax:          102,
+			SummaryXminXOR:          57,
+		},
+		MaxAge: consistency.MaxVerificationAge,
+	}
+
+	rec := consistency.VerificationRecord{
+		RecordVersion:    consistency.VerificationRecordVersion,
+		Mode:             consistency.VerificationModeFullParity,
+		AlgorithmVersion: consistency.VerificationAlgorithmVersion,
+		SchemaVersion:    vctx.SchemaVersion,
+		Database:         vctx.Database,
+		FullScan:         true,
+		SampleSize:       0,
+		RangesTotal:      4,
+		RangesCovered:    4,
+		RangeSpan:        consistency.FullRangeSpan,
+		StartedAt:        now.Add(-5 * time.Minute),
+		CompletedAt:      now.Add(-2 * time.Minute),
+		TotalChecked:     5,
+		Matches:          5,
+		ValidWithoutBlob: 3, // no_info + single + over_threshold
+		Watermark:        vctx.Watermark,
+	}
+
+	encoded, err := rec.Marshal()
+	require.NoError(t, err)
+
+	return cleanupGateInput{
+		status: statusCompleted,
+		eligibility: consistency.EligibilityReport{
+			TotalTorrents:    5,
+			ValidWithoutBlob: 3,
+		},
+		rawVerificationRecord: encoded,
+		validationCtx:         vctx,
+		flags:                 search.FeatureFlags{DropCompatibleReads: true},
+		confirmFlag:           true,
+		allowFinalRetirement:  true,
+	}, rec
+}
+
+func TestEvaluateCleanupGates(t *testing.T) {
 	t.Parallel()
+
+	t.Run("accepts valid nonempty dataset including valid single and over_threshold without blobs when retirement enabled", func(t *testing.T) {
+		t.Parallel()
+
+		in, _ := validCleanupGateInput(t)
+		gates, ok := evaluateCleanupGates(in)
+		assert.True(t, ok, "gates: %+v", gates)
+		assertGatePassed(t, gates, "Migration status is 'completed'")
+		assertGatePassed(t, gates, "3 valid without blob")
+		assertGatePassed(t, gates, "Full parity verification record valid")
+		assertGatePassed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is true")
+		assertGatePassed(t, gates, "--confirm flag provided")
+		assertGatePassed(t, gates, "Final torrent_files retirement enabled")
+	})
+
+	t.Run("keeps final retirement disabled by default even when all prerequisite gates pass", func(t *testing.T) {
+		t.Parallel()
+
+		in, _ := validCleanupGateInput(t)
+		in.allowFinalRetirement = false
+		gates, ok := evaluateCleanupGates(in)
+		assert.False(t, ok)
+		assertGatePassed(t, gates, "Migration status is 'completed'")
+		assertGatePassed(t, gates, "3 valid without blob")
+		assertGatePassed(t, gates, "Full parity verification record valid")
+		assertGatePassed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is true")
+		assertGatePassed(t, gates, "--confirm flag provided")
+		assertGateFailed(t, gates, "Final torrent_files retirement is disabled")
+	})
 
 	t.Run("refuses without completion", func(t *testing.T) {
 		t.Parallel()
 
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus: statusRunning,
-		}, true)
+		in, _ := validCleanupGateInput(t)
+		in.status = statusRunning
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
 		assertGateFailed(t, gates, "Migration status is 'running'")
 	})
 
-	t.Run("refuses without verification", func(t *testing.T) {
+	t.Run("refuses missing multi blob and row-only legacy anomaly", func(t *testing.T) {
 		t.Parallel()
 
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus: statusCompleted,
-		}, true)
+		in, _ := validCleanupGateInput(t)
+		in.eligibility.MissingRequiredMultiBlobs = 1
+		in.eligibility.RowOnlyLegacyTorrents = 2
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
-		assertGateFailed(t, gates, "No verification timestamp")
+		assertGateFailed(t, gates, "1 multi torrents missing blob")
+		assertGateFailed(t, gates, "2 torrents with retained legacy torrent_files rows missing blob")
 	})
 
-	t.Run("refuses with file index proof but no stock verification", func(t *testing.T) {
+	t.Run("refuses missing or stale summary", func(t *testing.T) {
 		t.Parallel()
 
-		recent := time.Now().Add(-1 * time.Hour).Format(time.RFC3339)
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus:                         statusCompleted,
-			"blob_migration:file_index_checked": recent,
-		}, true)
+		in, _ := validCleanupGateInput(t)
+		in.eligibility.MissingOrStaleSummaries = 1
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
-		assertGateFailed(t, gates, "No verification timestamp")
+		assertGateFailed(t, gates, "1 blobbed torrents missing or stale torrent_file_summary")
 	})
 
-	t.Run("refuses with stale verification", func(t *testing.T) {
+	t.Run("refuses when full parity record is missing (bare timestamp cannot authorize)", func(t *testing.T) {
 		t.Parallel()
 
-		stale := time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus:     statusCompleted,
-			kvKeyVerifiedAt: stale,
-		}, true)
+		in, _ := validCleanupGateInput(t)
+		in.rawVerificationRecord = ""
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
-		assertGateFailed(t, gates, "Verification is stale")
+		assertGateFailed(t, gates, "No full parity verification record found")
+	})
+
+	t.Run("refuses sampled, strict-e, invalidated, stale, future-dated, wrong-db, wrong-schema, wrong-algo, and post-verify save", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name    string
+			mutate  func(in *cleanupGateInput, rec *consistency.VerificationRecord)
+			wantMsg string
+		}{
+			{
+				name:    "sampled record",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { r.FullScan = false; r.SampleSize = 10 },
+				wantMsg: "incomplete",
+			},
+			{
+				name:    "strict-e diagnostic record",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { r.Mode = "strict_e" },
+				wantMsg: "cannot authorize cleanup",
+			},
+			{
+				name:    "invalidated record",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { *r = r.MarkInvalidated("mismatch") },
+				wantMsg: "invalidated",
+			},
+			{
+				name: "stale record",
+				mutate: func(in *cleanupGateInput, r *consistency.VerificationRecord) {
+					r.StartedAt = in.validationCtx.Now.Add(-26 * time.Hour)
+					r.CompletedAt = in.validationCtx.Now.Add(-25 * time.Hour)
+				},
+				wantMsg: "stale",
+			},
+			{
+				name: "future-dated record",
+				mutate: func(in *cleanupGateInput, r *consistency.VerificationRecord) {
+					r.CompletedAt = in.validationCtx.Now.Add(5 * time.Minute)
+				},
+				wantMsg: "future-dated",
+			},
+			{
+				name:    "different database identity",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { r.Database.DatabaseName = "other" },
+				wantMsg: "database identity mismatch",
+			},
+			{
+				name:    "different schema version",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { r.SchemaVersion = 47 },
+				wantMsg: "schema version mismatch",
+			},
+			{
+				name:    "different algorithm version",
+				mutate:  func(_ *cleanupGateInput, r *consistency.VerificationRecord) { r.AlgorithmVersion = 99 },
+				wantMsg: "algorithm version",
+			},
+			{
+				name: "intervening save after verify",
+				mutate: func(in *cleanupGateInput, _ *consistency.VerificationRecord) {
+					in.validationCtx.Watermark.TorrentsCount++
+					in.validationCtx.Watermark.TorrentsXminMax++
+				},
+				wantMsg: "corpus changed after verification snapshot",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				in, rec := validCleanupGateInput(t)
+				tc.mutate(&in, &rec)
+				encoded, err := rec.Marshal()
+				require.NoError(t, err)
+				in.rawVerificationRecord = encoded
+
+				gates, ok := evaluateCleanupGates(in)
+				assert.False(t, ok)
+				assertGateFailed(t, gates, tc.wantMsg)
+			})
+		}
 	})
 
 	t.Run("refuses without drop-compatible read mode", func(t *testing.T) {
 		t.Parallel()
 
-		recent := time.Now().Add(-1 * time.Hour).Format(time.RFC3339)
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus:     statusCompleted,
-			kvKeyVerifiedAt: recent,
-		}, true)
+		in, _ := validCleanupGateInput(t)
+		in.flags = search.FeatureFlags{}
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
 		assertGateFailed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is false")
 	})
@@ -73,27 +256,11 @@ func TestCheckCleanupGates(t *testing.T) {
 	t.Run("refuses without confirm flag", func(t *testing.T) {
 		t.Parallel()
 
-		recent := time.Now().Add(-1 * time.Hour).Format(time.RFC3339)
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus:     statusCompleted,
-			kvKeyVerifiedAt: recent,
-		}, false, true)
+		in, _ := validCleanupGateInput(t)
+		in.confirmFlag = false
+		gates, ok := evaluateCleanupGates(in)
 		assert.False(t, ok)
 		assertGateFailed(t, gates, "--confirm flag required")
-	})
-
-	t.Run("accepts recent stock verification with drop-compatible read mode", func(t *testing.T) {
-		t.Parallel()
-
-		recent := time.Now().Add(-1 * time.Hour).Format(time.RFC3339)
-		gates, ok := runGateCheck(t, map[string]string{
-			kvKeyStatus:     statusCompleted,
-			kvKeyVerifiedAt: recent,
-		}, true, true)
-		assert.True(t, ok)
-		assertGatePassed(t, gates, "Verification passed at")
-		assertGatePassed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is true")
-		assertGatePassed(t, gates, "--confirm flag provided")
 	})
 }
 
@@ -184,81 +351,14 @@ func TestGateDescriptions(t *testing.T) {
 	t.Run("all gates report meaningful descriptions", func(t *testing.T) {
 		t.Parallel()
 
-		gates, _ := runGateCheck(t, map[string]string{}, false)
-		require.GreaterOrEqual(t, len(gates), 4)
+		gates, ok := evaluateCleanupGates(cleanupGateInput{})
+		assert.False(t, ok)
+		require.Len(t, gates, 6)
 
 		for _, g := range gates {
 			assert.NotEmpty(t, g.description)
 		}
 	})
-}
-
-// runGateCheck simulates the cleanup gate checks using an in-memory key-value store.
-// It tests the pure logic of gate validation without requiring a database.
-func runGateCheck(t *testing.T, kvs map[string]string, confirmFlag bool, dropCompatible ...bool) ([]gate, bool) {
-	t.Helper()
-
-	var gates []gate
-
-	allPassed := true
-
-	fail := func(desc string) {
-		gates = append(gates, gate{desc, false})
-		allPassed = false
-	}
-	pass := func(desc string) {
-		gates = append(gates, gate{desc, true})
-	}
-
-	// Gate 1: migration completed
-	status := kvs[kvKeyStatus]
-	if status == statusCompleted {
-		pass("Migration status is 'completed'")
-	} else {
-		fail("Migration status is '" + status + "', expected 'completed'")
-	}
-
-	// Gate 2: unmigrated check (simulated pass since we can't query DB)
-	pass("All eligible torrents have blob data")
-
-	// Gate 3: verification passed recently
-	verifiedAt := kvs[kvKeyVerifiedAt]
-	if verifiedAt == "" {
-		fail("No verification timestamp found (run 'blob-migration verify' first)")
-	} else {
-		ts, parseErr := time.Parse(time.RFC3339, verifiedAt)
-
-		switch {
-		case parseErr != nil:
-			fail("Invalid verification timestamp: " + verifiedAt)
-		case time.Since(ts) > 24*time.Hour:
-			staleFor := time.Since(ts).Truncate(time.Minute).String()
-			fail("Verification is stale (" + staleFor + " ago); re-run 'blob-migration verify'")
-		default:
-			pass("Verification passed at " + verifiedAt)
-		}
-	}
-
-	// Gate 4: runtime read path is DROP-compatible.
-	flags := search.FeatureFlags{}
-	if len(dropCompatible) > 0 && dropCompatible[0] {
-		flags.DropCompatibleReads = true
-	}
-
-	if desc, ok := cleanupRuntimeReadGateForFlags(flags); ok {
-		pass(desc)
-	} else {
-		fail(desc)
-	}
-
-	// Gate 5: --confirm flag
-	if confirmFlag {
-		pass("--confirm flag provided")
-	} else {
-		fail("--confirm flag required for destructive operation")
-	}
-
-	return gates, allPassed
 }
 
 func assertGateFailed(t *testing.T, gates []gate, substring string) {

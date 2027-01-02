@@ -2,6 +2,7 @@ package consistency
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"sync"
@@ -31,8 +32,10 @@ type FieldMismatch struct {
 type Summary struct {
 	TotalChecked                int
 	Matches                     int
+	ValidWithoutBlob            int
 	Mismatches                  int
 	Errors                      int
+	EligibilityViolations       int
 	LegacyDuplicatePathTorrents int
 	LegacyDuplicatePathFiles    int
 	MismatchDetails             []CheckResult
@@ -1057,6 +1060,416 @@ func groupedFileIndexes(
 			boundLabel(lastHash, hasLastHash, "(none)"),
 			err,
 		)
+	}
+
+	return out, nil
+}
+
+type fullParityTorrentRow struct {
+	InfoHash          protocol.ID
+	FilesStatus       model.FilesStatus
+	FilesData         []byte
+	FileExtensionsRaw string
+}
+
+// CheckFullParity is the authoritative full-corpus parity verifier that backs
+// cleanup authorization. It covers the complete disjoint, gap-free info_hash
+// space (-inf, +inf] and verifies:
+//   - eligibility from actual retained data and files_status (legitimate
+//     no_info/single/over_threshold rows without legacy torrent_files do not
+//     block cleanup; every multi torrent and every retained legacy row requires
+//     a durable, decodable replacement blob),
+//   - bidirectional file parity (path, index, size) with only the legacy
+//     duplicate-path collapse exception,
+//   - raw stored blob `e` canonicalization, and
+//   - searchable projections (`torrents.file_extensions` JSONB and
+//     `torrent_file_summary`).
+//
+// Returns the aggregated Summary and the exact number of completed ranges.
+func CheckFullParity(
+	ctx context.Context,
+	q *dao.Query,
+	parallelism, chunkSize int,
+) (Summary, int, error) {
+	if parallelism < 1 {
+		parallelism = 1
+	}
+
+	if chunkSize < 1 {
+		chunkSize = 2000
+	}
+
+	ranges := verifyRanges(parallelism)
+
+	var (
+		mu            sync.Mutex
+		total         Summary
+		rangesCovered int
+		wg            sync.WaitGroup
+		firstErr      error
+	)
+
+	for rangeIndex, rg := range ranges {
+		wg.Add(1)
+
+		go func(rangeIndex int, rg verifyRange) {
+			defer wg.Done()
+
+			local, err := checkRangeFullParity(ctx, q, rangeIndex, rg, chunkSize)
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			total.TotalChecked += local.TotalChecked
+			total.Matches += local.Matches
+			total.ValidWithoutBlob += local.ValidWithoutBlob
+			total.Mismatches += local.Mismatches
+			total.Errors += local.Errors
+			total.EligibilityViolations += local.EligibilityViolations
+			total.LegacyDuplicatePathTorrents += local.LegacyDuplicatePathTorrents
+			total.LegacyDuplicatePathFiles += local.LegacyDuplicatePathFiles
+
+			for _, d := range local.MismatchDetails {
+				if len(total.MismatchDetails) < 100 {
+					total.MismatchDetails = append(total.MismatchDetails, d)
+				}
+			}
+
+			if err == nil {
+				rangesCovered++
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}(rangeIndex, rg)
+	}
+
+	wg.Wait()
+
+	return total, rangesCovered, firstErr
+}
+
+func checkRangeFullParity(
+	ctx context.Context,
+	q *dao.Query,
+	rangeIndex int,
+	rg verifyRange,
+	chunkSize int,
+) (Summary, error) {
+	var s Summary
+
+	db := q.Torrent.UnderlyingDB().WithContext(ctx)
+
+	cursor := rg.lower
+	hasCursor := rg.hasLower
+
+	for {
+		if ctx.Err() != nil {
+			return s, ctx.Err()
+		}
+
+		var rows []fullParityTorrentRow
+
+		tq := db.Table("torrents").
+			Select("info_hash, files_status, files_data, file_extensions::text AS file_extensions_raw").
+			Order("info_hash").
+			Limit(chunkSize)
+
+		if hasCursor {
+			tq = tq.Where("info_hash > ?", cursor)
+		}
+
+		if rg.hasUpper {
+			tq = tq.Where("info_hash <= ?", rg.upper)
+		}
+
+		if err := tq.Scan(&rows).Error; err != nil {
+			return s, fmt.Errorf(
+				"reading full-parity torrent chunk range_index=%d range=%s cursor=%s chunk_size=%d: %w",
+				rangeIndex,
+				rangeLabel(rg),
+				boundLabel(cursor, hasCursor, "-inf"),
+				chunkSize,
+				err,
+			)
+		}
+
+		if len(rows) == 0 {
+			break
+		}
+
+		maxHash := rows[len(rows)-1].InfoHash
+
+		filesByHash, err := groupedFileIndexes(ctx, q, cursor, hasCursor, maxHash, true)
+		if err != nil {
+			return s, fmt.Errorf(
+				"reading grouped torrent_files range_index=%d range=%s cursor=%s max_hash=%s checked=%d: %w",
+				rangeIndex,
+				rangeLabel(rg),
+				boundLabel(cursor, hasCursor, "-inf"),
+				maxHash.String(),
+				s.TotalChecked,
+				err,
+			)
+		}
+
+		summariesByHash, err := groupedFileSummaries(ctx, q, cursor, hasCursor, maxHash, true)
+		if err != nil {
+			return s, fmt.Errorf(
+				"reading grouped torrent_file_summary range_index=%d range=%s cursor=%s max_hash=%s checked=%d: %w",
+				rangeIndex,
+				rangeLabel(rg),
+				boundLabel(cursor, hasCursor, "-inf"),
+				maxHash.String(),
+				s.TotalChecked,
+				err,
+			)
+		}
+
+		compareFullParityChunk(&s, rows, filesByHash, summariesByHash)
+
+		cursor = maxHash
+		hasCursor = true
+
+		if len(rows) < chunkSize {
+			break
+		}
+	}
+
+	tailRows, err := groupedFileIndexes(ctx, q, cursor, hasCursor, rg.upper, rg.hasUpper)
+	if err != nil {
+		return s, fmt.Errorf(
+			"reading grouped torrent_files tail range_index=%d range=%s cursor=%s upper=%s checked=%d: %w",
+			rangeIndex,
+			rangeLabel(rg),
+			boundLabel(cursor, hasCursor, "-inf"),
+			boundLabel(rg.upper, rg.hasUpper, "+inf"),
+			s.TotalChecked,
+			err,
+		)
+	}
+
+	if len(tailRows) > 0 {
+		s.EligibilityViolations += len(tailRows)
+		addRowOnlyIndexMismatches(&s, tailRows)
+	}
+
+	return s, nil
+}
+
+func compareFullParityChunk(
+	s *Summary,
+	torrents []fullParityTorrentRow,
+	filesByHash map[protocol.ID][]model.TorrentFile,
+	summariesByHash map[protocol.ID]*model.TorrentFileSummary,
+) {
+	for _, t := range torrents {
+		s.TotalChecked++
+
+		legacyRows := filesByHash[t.InfoHash]
+		delete(filesByHash, t.InfoHash)
+
+		if len(t.FilesData) == 0 {
+			if !RequiresBlob(t.FilesStatus, len(legacyRows)) {
+				s.ValidWithoutBlob++
+				s.Matches++
+				continue
+			}
+
+			s.EligibilityViolations++
+			s.Mismatches++
+
+			if len(s.MismatchDetails) < 100 {
+				var res CheckResult
+				if len(legacyRows) > 0 {
+					res = CompareFileIndexSet(nil, legacyRows)
+				} else {
+					res = CheckResult{
+						Mismatches: []FieldMismatch{{
+							FileIndex: -1,
+							Field:     "missing_required_blob",
+							Expected:  fmt.Sprintf("non-empty files_data for files_status=%s", t.FilesStatus),
+							Got:       "NULL",
+						}},
+					}
+				}
+
+				res.InfoHash = t.InfoHash
+				s.MismatchDetails = append(s.MismatchDetails, res)
+			}
+
+			continue
+		}
+
+		blobFiles, derr := blobmigration.DeserializeFiles(t.FilesData)
+		if derr != nil {
+			s.Errors++
+			if len(s.MismatchDetails) < 100 {
+				s.MismatchDetails = append(s.MismatchDetails, CheckResult{
+					InfoHash: t.InfoHash,
+					RowFiles: len(legacyRows),
+					Mismatches: []FieldMismatch{{
+						FileIndex: -1,
+						Field:     "files_data",
+						Expected:  "valid blob",
+						Got:       derr.Error(),
+					}},
+				})
+			}
+
+			continue
+		}
+
+		res := CompareFileIndexSet(blobFiles, legacyRows)
+		res.InfoHash = t.InfoHash
+
+		if len(blobFiles) == 0 && t.FilesStatus == model.FilesStatusMulti {
+			s.EligibilityViolations++
+			res.Mismatches = append(res.Mismatches, FieldMismatch{
+				FileIndex: -1,
+				Field:     "empty_blob",
+				Expected:  "non-empty file list for files_status=multi",
+				Got:       "0",
+			})
+		}
+
+		if strictRes := compareStrictE(blobFiles); !strictRes.Match {
+			res.Mismatches = append(res.Mismatches, strictRes.Mismatches...)
+		}
+
+		actualExts, extsOK := parseExtensionsJSON(t.FileExtensionsRaw)
+		projMismatches := CompareSearchableProjections(
+			t.InfoHash,
+			blobFiles,
+			len(t.FilesData),
+			actualExts,
+			extsOK,
+			summariesByHash[t.InfoHash],
+		)
+		if len(projMismatches) > 0 {
+			res.Mismatches = append(res.Mismatches, projMismatches...)
+		}
+
+		res.Match = len(res.Mismatches) == 0
+		if res.Match {
+			s.Matches++
+		} else {
+			s.Mismatches++
+			if len(s.MismatchDetails) < 100 {
+				s.MismatchDetails = append(s.MismatchDetails, res)
+			}
+		}
+
+		addLegacyDuplicatePathCounts(s, res)
+	}
+
+	if len(filesByHash) > 0 {
+		s.EligibilityViolations += len(filesByHash)
+		addRowOnlyIndexMismatches(s, filesByHash)
+	}
+}
+
+func parseExtensionsJSON(raw string) ([]string, bool) {
+	if raw == "" {
+		return nil, false
+	}
+
+	var exts []string
+	if err := json.Unmarshal([]byte(raw), &exts); err != nil {
+		return nil, false
+	}
+
+	if exts == nil {
+		return nil, false
+	}
+
+	return exts, true
+}
+
+func groupedFileSummaries(
+	ctx context.Context,
+	q *dao.Query,
+	lower protocol.ID, hasLower bool,
+	upper protocol.ID, hasUpper bool,
+) (map[protocol.ID]*model.TorrentFileSummary, error) {
+	qq := q.Torrent.UnderlyingDB().WithContext(ctx).
+		Table(model.TableNameTorrentFileSummary).
+		Select(
+			`info_hash, file_count, total_size, largest_file_size, ` +
+				`extensions::text AS extensions_raw, has_video, has_subtitle, has_audio, compressed_bytes`,
+		).
+		Order("info_hash")
+
+	if hasLower {
+		qq = qq.Where("info_hash > ?", lower)
+	}
+
+	if hasUpper {
+		qq = qq.Where("info_hash <= ?", upper)
+	}
+
+	rows, err := qq.Rows()
+	if err != nil {
+		return nil, fmt.Errorf(
+			"opening torrent_file_summary rows lower=%s upper=%s: %w",
+			boundLabel(lower, hasLower, "-inf"),
+			boundLabel(upper, hasUpper, "+inf"),
+			err,
+		)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[protocol.ID]*model.TorrentFileSummary)
+
+	for rows.Next() {
+		var (
+			infoHash        protocol.ID
+			fileCount       int
+			totalSize       int64
+			largestFileSize int64
+			extsRaw         string
+			hasVideo        bool
+			hasSubtitle     bool
+			hasAudio        bool
+			compressedBytes *int
+		)
+
+		if err := rows.Scan(
+			&infoHash,
+			&fileCount,
+			&totalSize,
+			&largestFileSize,
+			&extsRaw,
+			&hasVideo,
+			&hasSubtitle,
+			&hasAudio,
+			&compressedBytes,
+		); err != nil {
+			return nil, fmt.Errorf("scanning torrent_file_summary row: %w", err)
+		}
+
+		exts, _ := parseExtensionsJSON(extsRaw)
+
+		var cb model.NullInt
+		if compressedBytes != nil {
+			cb = model.NewNullInt(*compressedBytes)
+		}
+
+		out[infoHash] = &model.TorrentFileSummary{
+			InfoHash:        infoHash,
+			FileCount:       fileCount,
+			TotalSize:       totalSize,
+			LargestFileSize: largestFileSize,
+			Extensions:      exts,
+			HasVideo:        hasVideo,
+			HasSubtitle:     hasSubtitle,
+			HasAudio:        hasAudio,
+			CompressedBytes: cb,
+		}
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating torrent_file_summary rows: %w", err)
 	}
 
 	return out, nil
