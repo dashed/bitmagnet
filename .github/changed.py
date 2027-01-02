@@ -258,7 +258,9 @@ SPEC = "docs/dev/rust-rewrite/spec"
 PROOFS = ".github/workflows/proofs.yml"
 # This script is not one of these: its controls say whether it decides well, and no proof does.
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
-              "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
+              "bitmagnet-lean/lakefile.toml", "bitmagnet-lean/lean-toolchain",
+              "bitmagnet-lean/slean-toolchain.json", "bitmagnet-lean/toolchain.py",
+              ".github/actions/lean/*", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
 # Their planted bugs also need these.
 ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py",
                    f"{SPEC}/evidence.py", LOCK]
@@ -503,6 +505,10 @@ PROOF_PATHS = [
     ([f"{CRATES}/bitmagnet-queue/src/worker.rs"], [], False, ["harnesses bitmagnet-bloom"]),
     ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], [], True, []),
     (["bitmagnet-proofs/Theorems.lean"], [], True, []),
+    (["bitmagnet-lean/slean-toolchain.json"], [], True, []),
+    (["bitmagnet-lean/lean-toolchain"], [], True, []),
+    (["bitmagnet-lean/toolchain.py"], [], True, []),
+    ([".github/actions/lean/action.yml"], [], True, []),
     (["bitmagnet-lean/README.md"], [], False, []),
 ]
 # Changed files, and the proofs that have to refuse their planted bugs again. "all" is each of them.
@@ -520,6 +526,10 @@ REFUSED_AGAIN = [
     ([f"{SPEC}/evidence.py"], "all"),
     ([LOCK], "all"),
     (["bitmagnet-proofs/tools.sh"], "all"),
+    (["bitmagnet-lean/slean-toolchain.json"], "all"),
+    (["bitmagnet-lean/lean-toolchain"], "all"),
+    (["bitmagnet-lean/toolchain.py"], "all"),
+    ([".github/actions/lean/action.yml"], "all"),
     ([PROOFS], "all"),
 ]
 # What each language of CodeQL is written in, and every such file has to make it run.
@@ -603,6 +613,8 @@ STARTS_RUST = [
     (["bitmagnet-rs/.semguard/rules/dht-loop.dl", f"{CRATES}/bitmagnet-dht/src/lib.rs"], True),
     (["bitmagnet-rs/Cargo.lock"], True),
     (["bitmagnet-rs/README.md"], True),
+    (["bitmagnet-lean/slean-toolchain.json"], True),
+    ([".github/actions/lean/action.yml"], True),
     ([f"{SPEC}/assurance.toml"], True),
     (["internal/importer/importer.go"], True),
     (["webui/src/app/app.component.ts"], False),

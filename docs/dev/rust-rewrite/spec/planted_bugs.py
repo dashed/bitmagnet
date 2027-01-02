@@ -70,7 +70,10 @@ BUGS_ON_A_MACHINE, MACHINES = 6, 6
 # Programs that tests start, such as the other side of a comparison. No bug is planted in them, so they are
 # built once, in the repository, as `$OUT`. The first word of a name says what planted-bugs.yml installs for
 # that: `go` or `lean`.
-LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
+LAKE = (
+    'python3 -B bitmagnet-lean/toolchain.py check --project bitmagnet-lean && '
+    'cd bitmagnet-lean && "${{LAKE:-lake}}" build --wfail {0} && cp .lake/build/bin/{0} "$OUT"'
+)
 HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',

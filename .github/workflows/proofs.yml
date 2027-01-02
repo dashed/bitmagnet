@@ -56,33 +56,24 @@ jobs:
     name: Proofs about translated Rust code
     runs-on: ubuntu-latest
     timeout-minutes: 77 # the longest took 38.3
-    env:
-      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
-      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
     steps:
       - uses: actions/checkout@v4
-      # The same archive and key as in the job `lean` of rust.yml, so it is kept once. The other
-      # downloads are not kept: they come from GitHub and from Mathlib as fast as from the cache.
-      - name: Keep the download of Lean
+      - id: slean
+        uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
+      # Isolated by compiler (slean), release tag, platform, archive checksum, and dependency pins.
+      # Changing the slean or Aeneas pin invalidates this cache key and triggers a clean rebuild.
+      - name: Keep the slean build of Aeneas
         uses: actions/cache@v4
         with:
-          path: ~/lean-download
-          key: lean-${{ env.LEAN_SHA256 }}
-      - name: Install Lean
-        run: |
-          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
-          cd ~/lean-download
-          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
-            --output "$LEAN_ARCHIVE" \
-            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
-          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
-          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+          path: bitmagnet-proofs/.tools/slean-aeneas-build
+          key: slean-aeneas-${{ steps.slean.outputs.tag }}-${{ steps.slean.outputs.platform }}-${{ steps.slean.outputs.sha256 }}-${{ hashFiles('bitmagnet-proofs/lakefile.toml', 'bitmagnet-proofs/lake-manifest.json', 'bitmagnet-proofs/lean-toolchain', 'bitmagnet-proofs/tools.sh') }}
       - name: Install Charon and Aeneas
         run: bitmagnet-proofs/tools.sh translator
       - name: Translate again, and compare with what is committed
         run: bitmagnet-proofs/translate.sh --check
-      - name: Fetch the compiled libraries
+      - name: Prepare Mathlib and the slean build of Aeneas
         run: bitmagnet-proofs/tools.sh libraries
       - name: Build the proofs, and check which there are and what they rest on
         run: docs/dev/rust-rewrite/spec/campaigns.py proofs

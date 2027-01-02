@@ -202,7 +202,7 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, e
 - **Missing:** Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table.
 - **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
 - **Way to L5:** Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the Rust code each break a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the Rust code each break a proof.
 - **Depends on:** [#219](https://github.com/dashed/bitmagnet/issues/219), [#38](https://github.com/dashed/bitmagnet/issues/38), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### dht-table
@@ -245,7 +245,7 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 - **Missing:** Nothing for the answers and the IDs. A proof that each query ends, once, and with the timeout only if no answer came: that is up to the lock, the channels and the clock of the registry around the crate. They are driven in one thread, and one test lets an answer and the end of a query meet on two.
 - **Architecture:** Done: a crate of its own without dependencies, which has no lock, no channel and no clock in it.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification has each query by itself, and the theorems say that one slot for each ID is enough. Spock for the protocol, driven on the real registry.
-- **Done when:** An answer from another address, a second answer and an answer after the end are each shown to be ignored, and planted bugs for all three are refused. Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Done when:** An answer from another address, a second answer and an answer after the end are each shown to be ignored, and planted bugs for all three are refused. The pinned slean toolchain accepts the proofs in CI, and planted bugs in the crate each break one.
 - **Depends on:** [#220](https://github.com/dashed/bitmagnet/issues/220), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### dht-addresses
@@ -491,7 +491,7 @@ Whatever budget and stages it is given, the split stays within the budget, each 
 - **Missing:** Outside of the proof: what the crawler gives it, see the row about the crawler's stages. Faster means by the numbers that it is given, so nothing here is a rate of a real crawler.
 - **Architecture:** Done: the split is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
 - **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225), [#235](https://github.com/dashed/bitmagnet/issues/235)
 
 ### stage-places
@@ -569,7 +569,7 @@ A hash rests only after a lookup that did not get its torrent, never for longer 
 - **Missing:** Nothing for level 5. Outside of the proof: that the mark comes from the hash, which bucket a hash has, and that each end of a lookup is told, see the next row. Nothing here says that rests bring more torrents.
 - **Architecture:** Done: the rule and what is remembered are a crate of its own without a clock, input or output, and without dependencies.
 - **Way to L5:** Aeneas on that crate.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof and a test.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof and a test.
 - **Depends on:** [#121](https://github.com/dashed/bitmagnet/issues/121)
 
 ### hash-rests-in-the-crawler
@@ -610,7 +610,7 @@ The books of a stage count each hash and each result once, and what each of its 
 - **Missing:** Inside `stage/books.rs`, whoever changes it has to keep the two together.
 - **Architecture:** None.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### stage-loop
@@ -633,7 +633,7 @@ The loop of a stage ends once nobody can send any more or its time is up, if eve
 - **Missing:** A proof about the loop itself. It is asynchronous, and `assumes` says what the theorems take for granted about it.
 - **Architecture:** Done: the ledger says what comes next, without tokio and without a clock. The loop has a `match` on that, and only `stage.rs` and `stage/books.rs` can name the answer.
 - **Way to L5:** Aeneas translates the ledger into Lean. The theorems are about every order in which the loop, the tasks and whoever sends can go on.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, each planted bug in the Rust code breaks a proof, and each assumption about the loop has something that watches over it.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, each planted bug in the Rust code breaks a proof, and each assumption about the loop has something that watches over it.
 - **Depends on:** stage-books, [#226](https://github.com/dashed/bitmagnet/issues/226), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### crawler-stop
@@ -891,7 +891,7 @@ Of the finds of a batch, those are saved whose metadata is right and whose torre
 - **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. The lookup proof covers one reply. The worker supplies positions and passes on names only after the last row. Binary search, database answers, retries and retaining earlier pages are outside the proof. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
 - **Architecture:** Done: a crate of its own without dependencies.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-save
 
 ### metadata-exchange
@@ -913,7 +913,7 @@ Metadata from a peer is put together completely and in order, or not at all, and
 - **Missing:** Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is part of `metadata-rules`.
 - **Architecture:** The crate is new.
 - **Way to L5:** Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228)
 
 ### metadata-rules
@@ -936,7 +936,7 @@ A torrent is handed to the save exactly if its metadata has the hash that was as
 - **Missing:** Outside of the proof: reading the facts out of the metadata, which is in `admission.rs`, and the loop in `request_meta_info.rs` that asks the peers and passes on the reason that the rules give. In the theorems about a lookup that loop is written by hand in Lean. Both are only driven. The histories have no busy addresses. That the limiter's refusal means busy is held by its tests.
 - **Architecture:** The crate is new, and the checks that were in the parser, the planner and the writer are gone.
 - **Way to L5:** Aeneas translates the rules into Lean. Spock drives the real stage, requester and parser with metadata that has each defect, and Ephyra goes to the limits, one step to either side.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the rules breaks a proof. A crawler that refuses everything fails the driver, the histories and the proofs.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the rules breaks a proof. A crawler that refuses everything fails the driver, the histories and the proofs.
 - **Depends on:** crawler-metadata, metadata-exchange, [#229](https://github.com/dashed/bitmagnet/issues/229)
 
 ### torrent-two-names
@@ -1189,7 +1189,7 @@ A batch plans each torrent that it selects exactly once, and ends.
 - **Missing:** Outside of the proof: the JSON of a job, the job for the next chunk, and the loop of the handler with the database in it. The comparison and the driver of the real worker cover them.
 - **Architecture:** Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs.
 - **Way to L5:** Aeneas on that crate. Then a theorem that it does what the definition does, page after page.
-- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
 - **Depends on:** dht-routing-tree
 
 ### batch-jobs
@@ -1928,7 +1928,7 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 - **Missing:** Outside of the proof: the loop that reads the pieces and hands over their bytes. A test starts the real command for that.
 - **Architecture:** None: it is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
-- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, and planted bugs in the crate each break one.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ### import-books
@@ -1948,7 +1948,7 @@ The books of an import count each line as what has become of it, and whoever goe
 - **Missing:** Outside of the proof: that the importer tells the books what is so. The model `import_saves` and its driver are about that.
 - **Architecture:** None: the books are a crate without dependencies, with the lines.
 - **Way to L5:** Aeneas on that crate.
-- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Done when:** The pinned slean toolchain accepts the proofs in CI, and planted bugs in the crate each break one.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ### import-record
