@@ -105,6 +105,83 @@
       "blob_e": "avi",
       "expected_extension": "avi",
       "note": "U+0130 lower-cases to a single i in Go and in PostgreSQL (en_US.utf8), without a combining dot"
+    },
+    {
+      "name": "empty_path_stale_e",
+      "path": "",
+      "blob_e": "mkv",
+      "expected_extension": "",
+      "note": "empty path has no extension even when stale blob_e is populated"
+    },
+    {
+      "name": "uppercase_stale_e",
+      "path": "Movies/Clip.MP4",
+      "blob_e": "AVI",
+      "expected_extension": "mp4",
+      "note": "uppercase path extension lowercases and overrides stale uppercase blob_e"
+    },
+    {
+      "name": "dotfile_root_stale_e",
+      "path": ".gitignore",
+      "blob_e": "txt",
+      "expected_extension": "",
+      "note": "dotfile without extension must ignore stale blob_e"
+    },
+    {
+      "name": "dotfile_with_extension_stale_e",
+      "path": ".hidden.mkv",
+      "blob_e": "avi",
+      "expected_extension": "mkv",
+      "note": "dotfile carrying an actual extension derives from path, ignoring stale blob_e"
+    },
+    {
+      "name": "double_dot_before_ext_stale_e",
+      "path": "weird..mkv",
+      "blob_e": "mkv",
+      "expected_extension": "",
+      "note": "a dot preceded by another dot is not an extension separator even when blob_e claims mkv"
+    },
+    {
+      "name": "cjk_stale_e",
+      "path": "音楽/曲.FLAC",
+      "blob_e": "mp3",
+      "expected_extension": "flac",
+      "note": "CJK path with uppercase extension ignores stale blob_e"
+    },
+    {
+      "name": "kelvin_sign_stale_e",
+      "path": "x.K",
+      "blob_e": "avi",
+      "expected_extension": "k",
+      "note": "U+212A Kelvin sign lower-cases to ASCII k and overrides stale blob_e"
+    },
+    {
+      "name": "dotted_capital_i_stale_e",
+      "path": "a.avİ",
+      "blob_e": "mp4",
+      "expected_extension": "avi",
+      "note": "U+0130 dotted capital I lower-cases to i and overrides stale blob_e"
+    },
+    {
+      "name": "unsupported_punctuation_ext_stale_e",
+      "path": "src/main.c++",
+      "blob_e": "cpp",
+      "expected_extension": "",
+      "note": "non-[a-z0-9] suffix is unsupported and must ignore stale blob_e"
+    },
+    {
+      "name": "unsupported_non_ascii_ext_stale_e",
+      "path": "doc/report.файл",
+      "blob_e": "txt",
+      "expected_extension": "",
+      "note": "non-ASCII extension suffix is unsupported and must ignore stale blob_e"
+    },
+    {
+      "name": "long_alnum_ext_stale_e",
+      "path": "archive/file.customextension2026",
+      "blob_e": "zip",
+      "expected_extension": "customextension2026",
+      "note": "arbitrary-length ASCII alphanumeric extension derives from path, ignoring stale blob_e"
     }
   ]
 }

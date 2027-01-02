@@ -2155,6 +2155,7 @@ test job_parity::controls::broken_workers_are_rejected_for_what_they_do         
 test job_parity::controls::reprocess_page_jobs                                        ok
 
 test files_pg::all_searches_know_how_many_files_there_are                             ok
+test stale_extension_pg::sql_and_jsonb_extension_filters_agree_under_recorded_locale  ok
 test feed_parity::files::tests::only_a_saved_number_may_differ_from_go                ok
 
 test bitmagnet_torznab::xml::writer::tests::a_parser_reads_back_every_character       ok
@@ -2167,6 +2168,7 @@ test save_pg::imports::a_waiting_job_covers_both_writers_through_a_restart  ok
 test extfix.test::TestBackfillExtensionsSyncsSummaryCompressedBytes                   ok
 test extfix.test::TestBackfillExtensionsAsksForEveryChangedBlob                       ok
 test extfix.test::TestBackfillExtensionsRejectsAStaleRead                             ok
+test extfix.test::TestBackfillExtensionsRepairsStaleProjectionsAndBumpsUpdatedAt      ok
 test queue.test::TestBlobMigrationAsksForEveryChangedBlob                             ok
 test queue.test::TestBlobMigrationLiveRepairLifecycle                                 ok
 test queue.test::TestBlobMigrationNegativeControls                                    ok

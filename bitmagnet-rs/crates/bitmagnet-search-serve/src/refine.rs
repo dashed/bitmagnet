@@ -8,8 +8,7 @@
 use std::collections::HashSet;
 
 use bitmagnet_model::{
-    deserialize_files_bounded, file_extension_from_path, BlobError, BlobFile, DecodedFiles,
-    FilesStatus, Torrent,
+    deserialize_files_bounded, BlobError, BlobFile, DecodedFiles, FilesStatus, Torrent,
 };
 
 use crate::filters::Filters;
@@ -116,18 +115,16 @@ impl RefinePredicate {
     }
 }
 
-/// Returns a file's lower-cased extension.
+/// Returns a file's canonical lower-cased extension derived from its path.
 ///
 /// This ports Go's `fileExtension` in
-/// `internal/search/pathsearch/refine.go`. Crawl-path blobs can have an empty
-/// stored extension, so deriving it from the real path is required to mirror
-/// the PostgreSQL generated-column semantics.
+/// `internal/search/pathsearch/refine.go`. Historical blobs can carry an empty
+/// or stale stored extension (`e`), so consumers always derive the effective
+/// extension from the real path via [`BlobFile::effective_extension`] to agree
+/// with the file browser, PostgreSQL generated columns, and the shared fixture
+/// contract.
 pub(crate) fn file_extension(file: &BlobFile) -> String {
-    if file.extension.is_empty() {
-        file_extension_from_path(&file.path).unwrap_or_default()
-    } else {
-        file.extension.to_lowercase()
-    }
+    file.effective_extension().unwrap_or_default()
 }
 
 /// Reports whether one file satisfies the exact-refine predicate.
@@ -471,10 +468,13 @@ mod tests {
     }
 
     #[test]
-    fn file_extension_prefers_blob_value_and_falls_back_to_path() {
-        assert_eq!(file_extension(&file("movie.avi", "MKV", 0)), "mkv");
+    fn file_extension_derives_from_path_ignoring_stale_blob_extension() {
+        let stale = file("clip.mp4", "avi", 100);
+        assert_eq!(file_extension(&stale), "mp4");
+        assert!(match_file(&stale, &predicate("clip", &["mp4"], 0, 0)));
+        assert!(!match_file(&stale, &predicate("clip", &["avi"], 0, 0)));
         assert_eq!(file_extension(&file("Movie.2024.MKV", "", 0)), "mkv");
-        assert_eq!(file_extension(&file("README", "", 0)), "");
+        assert_eq!(file_extension(&file("README", "mkv", 0)), "");
     }
 
     #[test]

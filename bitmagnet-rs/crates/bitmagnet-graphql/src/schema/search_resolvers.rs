@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
-use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType, UnixMicros};
+use bitmagnet_model::{ContentType as ModelContentType, UnixMicros};
 use bitmagnet_service::files::{FileOrder, FileOrderBy, FilePage, FileQuery, Filters};
 use bitmagnet_service::present::{
     by_label, bytes_hex, episodes_label, file_extensions, magnet_uri, rfc3339_micros,
@@ -695,11 +695,7 @@ fn map_torrent(item: &mut SearchResultItem, include_files: bool) -> Result<Torre
         std::mem::take(&mut item.refine_files)
             .into_iter()
             .map(|file| {
-                let extension = if file.extension.is_empty() {
-                    file_extension_from_path(&file.path)
-                } else {
-                    Some(file.extension.to_lowercase())
-                };
+                let extension = file.effective_extension();
                 TorrentFile {
                     info_hash: Hash20(file_info_hash.clone()),
                     index: i64::from(file.index),
@@ -1572,6 +1568,31 @@ mod tests {
         assert_eq!(files[0].extension.as_deref(), Some("mkv"));
         assert_eq!(files[0].size, 5_000_000_000);
         assert_eq!(mapped.languages.unwrap()[0].name, "English");
+    }
+
+    #[test]
+    fn refined_files_ignore_stale_blob_extension() {
+        let mut item = sample_item();
+        item.refine_files = vec![
+            bitmagnet_model::BlobFile {
+                index: 0,
+                path: "clip.mp4".into(),
+                extension: "avi".into(),
+                size: 1_024,
+            },
+            bitmagnet_model::BlobFile {
+                index: 1,
+                path: ".gitignore".into(),
+                extension: "txt".into(),
+                size: 16,
+            },
+        ];
+        let files = map_search_item(item, true).unwrap().torrent.files.unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].extension.as_deref(), Some("mp4"));
+        assert!(files[0].file_type == Some(FileType::Video));
+        assert_eq!(files[1].extension, None);
+        assert!(files[1].file_type.is_none());
     }
 
     /// Go does the same: `gqlmodel.TorrentContent` has the content's own seeders, and

@@ -9,6 +9,9 @@ cargo = "-p bitmagnet-service --lib"
 [programs.serve]
 cargo = "-p bitmagnet-search-serve --lib"
 
+[programs.serve_stale]
+cargo = "-p bitmagnet-search-serve --test stale_blob_extension_agreement"
+
 [programs.query]
 cargo = "-p bitmagnet-search-query --lib"
 
@@ -212,6 +215,28 @@ edits = [
 ]
 caught_by = [
   { program = "serve", test = "composer::tests::zero_candidates_are_authoritative_only_while_health_gate_is_healthy", message = "right: Declined(IndexBehind)" },
+]
+
+[[bugs]]
+name = "a stale blob extension overrides the file path"
+file = "crates/bitmagnet-search-serve/src/refine.rs"
+edits = [
+  { old = "    file.effective_extension().unwrap_or_default()", new = "    if file.extension.is_empty() {\n        file.effective_extension().unwrap_or_default()\n    } else {\n        file.extension.to_lowercase()\n    }" },
+]
+caught_by = [
+  { program = "serve", test = "refine::tests::file_extension_derives_from_path_ignoring_stale_blob_extension", message = "left: \"avi\"" },
+  { program = "serve_stale", test = "clip_mp4_with_stale_avi_agrees_with_control_and_single_file_across_composer", message = "InfoHash(0101010101010101010101010101010101010101)" },
+  { program = "serve_stale", test = "ephyra_randomized_stale_blob_agreement_through_composer", property = "stale_blob_extension_agreement", message = "row extension disagrees with spec" },
+]
+
+[[bugs]]
+name = "GraphQL refined files prefer a stale blob extension"
+file = "crates/bitmagnet-graphql/src/schema/search_resolvers.rs"
+edits = [
+  { old = "                let extension = file.effective_extension();", new = "                let extension = if file.extension.is_empty() {\n                    file.effective_extension()\n                } else {\n                    Some(file.extension.to_lowercase())\n                };" },
+]
+caught_by = [
+  { program = "graphql", test = "schema::search_resolvers::tests::refined_files_ignore_stale_blob_extension", message = "left: Some(\"avi\")" },
 ]
 
 [[bugs]]

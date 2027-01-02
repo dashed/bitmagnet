@@ -58,12 +58,29 @@ func TestBackfillExtensionsSyncsSummaryCompressedBytes(t *testing.T) {
 		"SELECT octet_length(files_data) FROM torrents WHERE info_hash = ?", infoHash,
 	).Scan(&newLen).Error)
 
-	var summaryBytes *int64
+	var fileExtsJSON string
 	require.NoError(t, db.Raw(
-		"SELECT compressed_bytes FROM torrent_file_summary WHERE info_hash = ?", infoHash,
-	).Scan(&summaryBytes).Error)
-	require.NotNil(t, summaryBytes)
-	require.Equal(t, newLen, *summaryBytes, "summary compressed_bytes must track the rewritten blob length")
+		"SELECT file_extensions::text FROM torrents WHERE info_hash = ?", infoHash,
+	).Scan(&fileExtsJSON).Error)
+	require.JSONEq(t, `["mkv","mp3"]`, fileExtsJSON, "torrents.file_extensions must be refreshed")
+
+	var summary struct {
+		CompressedBytes *int64
+		Extensions      string
+		HasVideo        bool
+		HasAudio        bool
+		HasSubtitle     bool
+	}
+	require.NoError(t, db.Raw(
+		"SELECT compressed_bytes, extensions::text AS extensions, has_video, has_audio, has_subtitle "+
+			"FROM torrent_file_summary WHERE info_hash = ?", infoHash,
+	).Scan(&summary).Error)
+	require.NotNil(t, summary.CompressedBytes)
+	require.Equal(t, newLen, *summary.CompressedBytes, "summary compressed_bytes must track the rewritten blob length")
+	require.JSONEq(t, `["mkv","mp3"]`, summary.Extensions)
+	require.True(t, summary.HasVideo)
+	require.True(t, summary.HasAudio)
+	require.False(t, summary.HasSubtitle)
 }
 
 // A canonical torrent in the middle must not displace a changed torrent from the last job.
@@ -75,11 +92,12 @@ func TestBackfillExtensionsAsksForEveryChangedBlob(t *testing.T) {
 	legacy := encodeLegacy(t, []legacyFile{{Path: "a.mkv", Size: 1}})
 	canonical := encodeLegacy(t, []legacyFile{{Path: "a.mkv", Extension: "mkv", Size: 1}})
 
-	// Insert in reverse key order. One of the 102 needs no change.
+	// Insert in reverse key order. One of the 102 needs no change (canonical blob AND canonical file_extensions).
 	require.NoError(t, db.Exec(`INSERT INTO torrents
-  (info_hash,name,size,private,files_status,created_at,updated_at,files_data)
+  (info_hash,name,size,private,files_status,created_at,updated_at,files_data,file_extensions)
   SELECT decode('51'||lpad(to_hex(n),2,'0')||repeat('00',18),'hex'),'t',1,false,'multi',now(),now(),
-         CASE WHEN n=51 THEN ?::bytea ELSE ?::bytea END
+         CASE WHEN n=51 THEN ?::bytea ELSE ?::bytea END,
+         '["mkv"]'::jsonb
   FROM generate_series(102,1,-1) AS n`, canonical, legacy).Error)
 
 	// Refuse the next insert after the first job. Even that job must roll back.
@@ -175,4 +193,112 @@ func TestBackfillExtensionsRejectsAStaleRead(t *testing.T) {
 	var jobs int64
 	require.NoError(t, peer.Raw("SELECT count(*) FROM queue_jobs").Scan(&jobs).Error)
 	require.Zero(t, jobs)
+}
+
+// TestBackfillExtensionsRepairsStaleProjectionsAndBumpsUpdatedAt reproduces #798
+// end-to-end on PostgreSQL (recording the active database locale): a historical
+// blob with clip.mp4 + stale e="avi" and stale JSONB/summary projections is
+// repaired atomically, JSONB membership agrees on mp4 (included) vs avi
+// (excluded), updated_at advances when file_extensions changes so downstream
+// index followers re-index, and a second pass is an idempotent no-op.
+func TestBackfillExtensionsRepairsStaleProjectionsAndBumpsUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	db := databasetest.Open(t, databasetest.New(t, "extfix_stale_proj"))
+	q := dao.Use(db)
+
+	var locale struct {
+		DatCollate string `gorm:"column:datcollate"`
+		DatCtype   string `gorm:"column:datctype"`
+	}
+	require.NoError(t, db.Raw(
+		"SELECT datcollate, datctype FROM pg_database WHERE datname = current_database()",
+	).Scan(&locale).Error)
+	t.Logf("PostgreSQL locale: datctype=%q datcollate=%q", locale.DatCtype, locale.DatCollate)
+
+	staleBlob := encodeLegacy(t, []legacyFile{{Index: 0, Path: "clip.mp4", Extension: "avi", Size: 2048}})
+	controlBlob := encodeLegacy(t, []legacyFile{{Index: 0, Path: "clip.mp4", Extension: "mp4", Size: 2048}})
+	oldTime := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	staleID := protocol.ID{0x79, 0x80}
+	jsonbOnlyID := protocol.ID{0x79, 0x81}
+	controlID := protocol.ID{0x79, 0x82}
+
+	// Historical stale blob + stale JSONB + stale summary.
+	require.NoError(t, db.Exec(
+		`INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at, files_data, file_extensions)
+		 VALUES (?, 'stale', 2048, false, 'multi', ?, ?, ?, '["avi"]'::jsonb)`,
+		staleID, oldTime, oldTime, staleBlob,
+	).Error)
+	require.NoError(t, db.Exec(
+		`INSERT INTO torrent_file_summary (info_hash, file_count, total_size, largest_file_size, extensions, has_video, has_audio, has_subtitle, compressed_bytes, created_at, updated_at)
+		 VALUES (?, 1, 2048, 2048, '["avi"]'::jsonb, false, true, false, ?, ?, ?)`,
+		staleID, len(staleBlob), oldTime, oldTime,
+	).Error)
+
+	// Canonical blob but stale JSONB file_extensions.
+	require.NoError(t, db.Exec(
+		`INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at, files_data, file_extensions)
+		 VALUES (?, 'jsonb-only', 2048, false, 'multi', ?, ?, ?, '["avi"]'::jsonb)`,
+		jsonbOnlyID, oldTime, oldTime, controlBlob,
+	).Error)
+
+	// Current-data control: already canonical across blob, JSONB, and summary.
+	require.NoError(t, db.Exec(
+		`INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at, files_data, file_extensions)
+		 VALUES (?, 'control', 2048, false, 'multi', ?, ?, ?, '["mp4"]'::jsonb)`,
+		controlID, oldTime, oldTime, controlBlob,
+	).Error)
+	require.NoError(t, db.Exec(
+		`INSERT INTO torrent_file_summary (info_hash, file_count, total_size, largest_file_size, extensions, has_video, has_audio, has_subtitle, compressed_bytes, created_at, updated_at)
+		 VALUES (?, 1, 2048, 2048, '["mp4"]'::jsonb, true, false, false, ?, ?, ?)`,
+		controlID, len(controlBlob), oldTime, oldTime,
+	).Error)
+
+	rep, err := BackfillExtensions(ctx, q, 1, 10, 0, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, Report{Scanned: 3, Fixed: 2, Skipped: 1}, rep)
+
+	// JSONB membership must now include all three under mp4 and zero under avi.
+	var mp4Count, aviCount int64
+	require.NoError(t, db.Raw(`SELECT count(*) FROM torrents WHERE file_extensions @> '["mp4"]'::jsonb`).Scan(&mp4Count).Error)
+	require.NoError(t, db.Raw(`SELECT count(*) FROM torrents WHERE file_extensions @> '["avi"]'::jsonb`).Scan(&aviCount).Error)
+	require.Equal(t, int64(3), mp4Count)
+	require.Equal(t, int64(0), aviCount)
+
+	// updated_at must have advanced for the two rows whose file_extensions changed,
+	// and remained untouched for the canonical control row.
+	var staleUpdated, jsonbUpdated, controlUpdated time.Time
+	require.NoError(t, db.Raw("SELECT updated_at FROM torrents WHERE info_hash = ?", staleID).Scan(&staleUpdated).Error)
+	require.NoError(t, db.Raw("SELECT updated_at FROM torrents WHERE info_hash = ?", jsonbOnlyID).Scan(&jsonbUpdated).Error)
+	require.NoError(t, db.Raw("SELECT updated_at FROM torrents WHERE info_hash = ?", controlID).Scan(&controlUpdated).Error)
+	require.True(t, staleUpdated.After(oldTime), "stale row updated_at must advance for index followers")
+	require.True(t, jsonbUpdated.After(oldTime), "jsonb-only stale row updated_at must advance for index followers")
+	require.True(t, controlUpdated.Equal(oldTime), "canonical control row must not be touched")
+
+	// Summary compressed_bytes and flags must match the repaired blob.
+	var newLen int64
+	require.NoError(t, db.Raw("SELECT octet_length(files_data) FROM torrents WHERE info_hash = ?", staleID).Scan(&newLen).Error)
+	var summary struct {
+		Extensions      string
+		HasVideo        bool
+		HasAudio        bool
+		CompressedBytes int64
+	}
+	require.NoError(t, db.Raw(
+		"SELECT extensions::text AS extensions, has_video, has_audio, compressed_bytes FROM torrent_file_summary WHERE info_hash = ?",
+		staleID,
+	).Scan(&summary).Error)
+	require.JSONEq(t, `["mp4"]`, summary.Extensions)
+	require.True(t, summary.HasVideo)
+	require.False(t, summary.HasAudio)
+	require.Equal(t, newLen, summary.CompressedBytes)
+
+	// Second pass is completely idempotent (0 writes, 0 new jobs).
+	require.NoError(t, db.Exec("TRUNCATE queue_jobs").Error)
+	rep2, err := BackfillExtensions(ctx, q, 1, 10, 0, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, Report{Scanned: 3, Fixed: 0, Skipped: 3}, rep2)
+	var jobsAfter int64
+	require.NoError(t, db.Raw("SELECT count(*) FROM queue_jobs").Scan(&jobsAfter).Error)
+	require.Zero(t, jobsAfter)
 }

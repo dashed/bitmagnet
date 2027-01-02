@@ -35,7 +35,9 @@ tracing = { workspace = true }
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 anyhow = { workspace = true }
+rmp-serde = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

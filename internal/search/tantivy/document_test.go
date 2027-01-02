@@ -234,21 +234,23 @@ func TestBuildDocumentSingleFileNoExtension(t *testing.T) {
 	assert.Empty(t, doc.GetFilePaths())
 }
 
-// TestBuildDocumentMultiFileExtensionsUnchanged is a no-regression guard: a
-// multi-file torrent still sources file_extensions from the stored per-file
-// Extension values (byte-parity with the Rust blob backfill), NOT the name.
-func TestBuildDocumentMultiFileExtensionsUnchanged(t *testing.T) {
+// TestBuildDocumentMultiFileExtensionsIgnoresStaleStoredExtension verifies that
+// multi-file extensions derive from file paths rather than trusting empty or
+// stale stored per-file Extension values.
+func TestBuildDocumentMultiFileExtensionsIgnoresStaleStoredExtension(t *testing.T) {
 	t.Parallel()
 
-	doc := BuildDocument(classifiedTC())
+	tc := classifiedTC()
+	tc.Torrent.Files = []model.TorrentFile{
+		torrentFile(0, "clip.mp4", "avi", 100),
+		torrentFile(1, "Season 1/Episode 1.MKV", "", 200),
+		torrentFile(2, ".gitignore", "txt", 10),
+	}
 
-	assert.Equal(t, []string{"mkv", "srt"}, doc.GetFileExtensions(),
-		"multi-file extensions come from the stored per-file Extension, unchanged")
-	assert.Equal(t, []string{
-		"The.Matrix.1999.1080p.mkv",
-		"The.Matrix.1999.1080p.srt",
-		"readme",
-	}, doc.GetFilePaths(), "file_paths are unchanged for multi-file torrents")
+	doc := BuildDocument(tc)
+
+	assert.Equal(t, []string{"mkv", "mp4"}, doc.GetFileExtensions(),
+		"multi-file extensions must derive from file paths, ignoring empty or stale stored Extension")
 }
 
 // TestDocIDEqualsInferID locks the cross-system invariant: the DocID derived

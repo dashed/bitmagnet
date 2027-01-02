@@ -90,13 +90,12 @@ pub(super) async fn write(pool: &PgPool, request: &str) -> Result<()> {
 }
 
 async fn write_torrent(pool: &PgPool, id: InfoHash, name: &str, paths: &[String]) -> Result<()> {
-    let extension = |path: &str| path.rsplit('.').next().unwrap_or_default().to_owned();
     let files: Vec<BlobFile> = (0..)
         .zip(paths)
         .map(|(index, path)| BlobFile {
             index,
             path: path.clone(),
-            extension: extension(path),
+            extension: bitmagnet_model::file_extension_from_path(path).unwrap_or_default(),
             size: 1,
         })
         .collect();

@@ -23,7 +23,11 @@ tower = "0.5"
 tracing = { workspace = true }
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+rmp-serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+zstd = { workspace = true }
 
 [lints]
 workspace = true

@@ -24,6 +24,8 @@ use std::io::Read;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
+use crate::enums::file_extension_from_path;
+
 /// ZSTD compression level mirroring klauspost's `SpeedDefault`. Decompression
 /// ignores the level; this only affects bytes produced by [`serialize_files`].
 const ZSTD_LEVEL: i32 = 3;
@@ -51,6 +53,16 @@ pub struct BlobFile {
 }
 
 impl BlobFile {
+    /// Returns the canonical path-derived extension, ignoring any stored `e`.
+    ///
+    /// Historical blobs may carry an empty or stale stored `extension` field;
+    /// every consumer must use this path-based derivation rather than trusting
+    /// `self.extension`.
+    #[must_use]
+    pub fn effective_extension(&self) -> Option<String> {
+        file_extension_from_path(&self.path)
+    }
+
     /// Returns the variable-length string bytes owned by this decoded file.
     ///
     /// The fixed `BlobFile`/`Vec` allocation is independently bounded by the
@@ -60,6 +72,18 @@ impl BlobFile {
     pub fn owned_string_bytes(&self) -> usize {
         self.path.len().saturating_add(self.extension.len())
     }
+}
+
+#[derive(Serialize)]
+struct CanonicalBlobFile<'a> {
+    #[serde(rename = "i")]
+    index: u32,
+    #[serde(rename = "p")]
+    path: &'a str,
+    #[serde(rename = "e")]
+    extension: String,
+    #[serde(rename = "s")]
+    size: u64,
 }
 
 /// One bounded file-blob decode and its allocation-relevant byte counts.
@@ -75,11 +99,24 @@ pub struct DecodedFiles {
 
 /// Serialises files to the compressed blob format (MessagePack → ZSTD),
 /// wire-compatible with Go's `blobmigration.SerializeFiles`.
+///
+/// Always canonicalises the stored `e` field from each file's `path` via
+/// [`BlobFile::effective_extension`], matching Go's `SerializeFiles` so no
+/// caller can persist an empty or stale extension into a newly written blob.
 pub fn serialize_files(files: &[BlobFile]) -> Result<Vec<u8>, BlobError> {
     // `to_vec_named` emits each struct as a MessagePack *map* keyed by the
     // renamed fields, matching vmihailenco/msgpack's struct encoding. The
     // default `to_vec` would emit positional arrays, which Go would not decode.
-    let raw = rmp_serde::to_vec_named(files)?;
+    let canonical: Vec<CanonicalBlobFile<'_>> = files
+        .iter()
+        .map(|file| CanonicalBlobFile {
+            index: file.index,
+            path: &file.path,
+            extension: file.effective_extension().unwrap_or_default(),
+            size: file.size,
+        })
+        .collect();
+    let raw = rmp_serde::to_vec_named(&canonical)?;
     Ok(zstd::encode_all(raw.as_slice(), ZSTD_LEVEL)?)
 }
 
@@ -326,6 +363,46 @@ mod tests {
         let files = sample();
         let blob = serialize_files(&files).unwrap();
         assert_eq!(deserialize_files(&blob).unwrap(), files);
+    }
+
+    #[test]
+    fn serialize_files_canonicalizes_stale_and_empty_extensions() {
+        let input = vec![
+            BlobFile {
+                index: 0,
+                path: "clip.mp4".to_owned(),
+                extension: "avi".to_owned(),
+                size: 100,
+            },
+            BlobFile {
+                index: 1,
+                path: "Season 1/Episode 1.MKV".to_owned(),
+                extension: String::new(),
+                size: 200,
+            },
+            BlobFile {
+                index: 2,
+                path: ".gitignore".to_owned(),
+                extension: "txt".to_owned(),
+                size: 10,
+            },
+            BlobFile {
+                index: 3,
+                path: "x.\u{212a}".to_owned(),
+                extension: "avi".to_owned(),
+                size: 11,
+            },
+            BlobFile {
+                index: 4,
+                path: "a.av\u{0130}".to_owned(),
+                extension: "mp4".to_owned(),
+                size: 12,
+            },
+        ];
+        let blob = serialize_files(&input).unwrap();
+        let decoded = deserialize_files(&blob).unwrap();
+        let got: Vec<&str> = decoded.iter().map(|f| f.extension.as_str()).collect();
+        assert_eq!(got, vec!["mp4", "mkv", "", "k", "avi"]);
     }
 
     #[test]

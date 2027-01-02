@@ -1,10 +1,17 @@
 package pathsearch
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/klauspost/compress/zstd"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func tf(path, ext string, size uint) model.TorrentFile {
@@ -68,6 +75,132 @@ func TestMatchFile_ExtensionDerivedFromPathWhenBlobEmpty(t *testing.T) {
 
 	if matchFile(tf("movie.2021.avi", "", 0), p) {
 		t.Fatal("expected path-derived avi to be excluded")
+	}
+}
+
+// #798: a stale non-empty stored Extension (e.g. clip.mp4 carrying stored avi)
+// must NEVER override the path-derived extension.
+func TestMatchFile_StaleStoredExtensionIgnoredInFavorOfPath(t *testing.T) {
+	stale := tf("clip.mp4", "avi", 100)
+
+	if got := fileExtension(stale); got != "mp4" {
+		t.Fatalf("fileExtension(clip.mp4 with stale avi) = %q, want %q", got, "mp4")
+	}
+
+	if !matchFile(stale, refinePredicate{substr: "clip", extensions: extSet("mp4")}) {
+		t.Fatal("clip.mp4 with stale stored avi must be INCLUDED under mp4")
+	}
+
+	if matchFile(stale, refinePredicate{substr: "clip", extensions: extSet("avi")}) {
+		t.Fatal("clip.mp4 with stale stored avi must be EXCLUDED under avi")
+	}
+}
+
+func encodeLegacyPathsearchBlob(t *testing.T, path, rawExt string, size uint) []byte {
+	t.Helper()
+
+	type legacyFile struct {
+		Index     int    `msgpack:"i"`
+		Path      string `msgpack:"p"`
+		Extension string `msgpack:"e"`
+		Size      uint   `msgpack:"s"`
+	}
+
+	raw, err := msgpack.Marshal([]legacyFile{{Index: 0, Path: path, Extension: rawExt, Size: size}})
+	if err != nil {
+		t.Fatalf("marshal legacy blob: %v", err)
+	}
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	defer func() { _ = enc.Close() }()
+
+	return enc.EncodeAll(raw, nil)
+}
+
+// #798: drive EVERY shared fixture case through a REAL encoded historical blob
+// (preserving stale blob_e on the wire) into filesForRefine, torrentRefine, and
+// torrentTokenMatch, plus a current-data control blob.
+func TestTorrentRefine_SharedFixtureCorpusWithRealHistoricalBlobs(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+
+	fixturePath := filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "testdata", "file-extension-fixtures.json")
+	data, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixtures: %v", err)
+	}
+
+	var fx struct {
+		Cases []struct {
+			Name              string `json:"name"`
+			Path              string `json:"path"`
+			BlobE             string `json:"blob_e"`
+			ExpectedExtension string `json:"expected_extension"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &fx); err != nil {
+		t.Fatalf("unmarshal fixtures: %v", err)
+	}
+
+	for _, c := range fx.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			staleBlob := encodeLegacyPathsearchBlob(t, c.Path, c.BlobE, 1024)
+			controlBlob, err := blobmigration.SerializeFiles([]model.TorrentFile{
+				{Index: 0, Path: c.Path, Size: 1024},
+			})
+			if err != nil {
+				t.Fatalf("SerializeFiles: %v", err)
+			}
+
+			staleTorrent := model.Torrent{FilesStatus: model.FilesStatusMulti, Name: c.Path, FilesData: staleBlob}
+			controlTorrent := model.Torrent{FilesStatus: model.FilesStatusMulti, Name: c.Path, FilesData: controlBlob}
+			singleTorrent := model.Torrent{FilesStatus: model.FilesStatusSingle, Name: c.Path, Size: 1024}
+
+			staleFiles, ok := filesForRefine(staleTorrent)
+			if !ok || len(staleFiles) != 1 {
+				t.Fatalf("filesForRefine(stale) failed: ok=%v len=%d", ok, len(staleFiles))
+			}
+
+			if got := fileExtension(staleFiles[0]); got != c.ExpectedExtension {
+				t.Fatalf("fileExtension(stale) = %q, want %q", got, c.ExpectedExtension)
+			}
+
+			// Verify inclusion under expected extension and exclusion under wrong/stale extension.
+			if c.ExpectedExtension != "" {
+				wantPred := refinePredicate{extensions: extSet(c.ExpectedExtension)}
+				for label, tor := range map[string]model.Torrent{
+					"stale_blob":   staleTorrent,
+					"control_blob": controlTorrent,
+					"single_file":  singleTorrent,
+				} {
+					matched, ok := torrentRefine(tor, wantPred)
+					if !ok || !matched {
+						t.Fatalf("%s: expected inclusion under %q, got matched=%v ok=%v", label, c.ExpectedExtension, matched, ok)
+					}
+				}
+			}
+
+			wrongExt := "zzwrong"
+			if c.BlobE != "" && c.BlobE != c.ExpectedExtension {
+				wrongExt = c.BlobE
+			}
+			wrongPred := Filters{Extensions: []string{wrongExt}}.predicate()
+			for label, tor := range map[string]model.Torrent{
+				"stale_blob":   staleTorrent,
+				"control_blob": controlTorrent,
+				"single_file":  singleTorrent,
+			} {
+				matched, ok := torrentRefine(tor, wrongPred)
+				if !ok || matched {
+					t.Fatalf("%s: expected exclusion under %q, got matched=%v ok=%v", label, wrongExt, matched, ok)
+				}
+			}
+		})
 	}
 }
 
