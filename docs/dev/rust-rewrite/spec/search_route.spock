@@ -54,6 +54,7 @@ type Bug =
     | HidesTheFallback
     | HidesLostFacets
     | FileIndexFailureIsEmpty
+    | RoutesUnsupportedToIndex
 
 type Kind =
     | TorrentSearch
@@ -462,7 +463,11 @@ impl State {
         let started = if BUG == AlwaysRefuses {
             search.to(Answered(Unavailable))
         } else if fit == OnlyTheOther {
-            search.asks_the_other(None)
+            if BUG == RoutesUnsupportedToIndex {
+                search.asks_index()
+            } else {
+                search.asks_the_other(None)
+            }
         } else if BUG == AlwaysFallsBack {
             search.asks_the_other(Some(IndexUnavailable))
         } else {
@@ -899,6 +904,14 @@ impl State {
         }
     }
 
+    // A query whose ordering/contract only PostgreSQL supports (such as exact relevance) must
+    // never be routed to the path index.
+    fn unsupported_query_never_asks_index(self) -> Bool {
+        all r: Request {
+            self.searches[r].fit == OnlyTheOther ==> self.searches[r].index_calls == 0
+        }
+    }
+
     fn a_search_ends_in_time(self) -> Bool {
         all r: Request {
             self.is_open(r) ==> self.searches[r].age < BUDGET
@@ -1024,6 +1037,7 @@ model two_searches {
     next = State::next;
     invariants = [
         State::each_backend_searches_once,
+        State::unsupported_query_never_asks_index,
         State::a_search_ends_in_time,
         State::few_read_rows,
         State::an_error_is_never_empty,
@@ -1266,6 +1280,14 @@ model bug_hides_lost_facets {
     const BUG = HidesLostFacets;
     invariants = [State::what_is_missing_is_said];
     expect = invariant(State::what_is_missing_is_said);
+}
+
+model bug_routes_unsupported_to_index {
+    ..one_search;
+    const BUG = RoutesUnsupportedToIndex;
+    invariants = [State::unsupported_query_never_asks_index];
+    step_properties = [];
+    expect = invariant(State::unsupported_query_never_asks_index);
 }
 
 // The real search against the model, with PostgreSQL: drive-search.sh. Spock picks what happens,

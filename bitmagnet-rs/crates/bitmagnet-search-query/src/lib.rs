@@ -59,6 +59,7 @@
 mod aggregations;
 mod criteria;
 mod decode;
+mod early_stop;
 mod facets;
 mod files;
 mod natural;
@@ -74,6 +75,10 @@ pub use aggregations::{AggregationGroup, AggregationItem, Aggregations, FacetLog
 pub use criteria::{
     ContentCollectionRef, ContentRef, Criteria, Episodes, TorrentContentAttribute, Video3D,
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
+};
+pub use early_stop::{
+    exact_top_k_scan, full_scan_reference, torznab_newest_reference, ExactPage, ExactTopKOutcome,
+    PageWindow, RankedHit, UnseenBound,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
 pub use files::{number_of_files, numbers_of_files};

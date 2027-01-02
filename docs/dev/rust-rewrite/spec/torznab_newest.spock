@@ -334,6 +334,15 @@ impl State {
         && self.answers.len() == PAGES
         ==> {self.listed(place) for place in self.places()} == self.matching()
     }
+
+    // Exact relevance (without a newest-N cutoff) would list the globally highest-ranked matching
+    // torrent first on page 0, regardless of publication date.
+    fn exact_relevance_winner_is_first(self) -> Bool {
+        0 in self.answers.keys() && self.matching() != {}
+        ==> self.page(0).len() > 0 && all other in self.matching() {
+            other == self.page(0)[0] || self.is_better(self.page(0)[0], other)
+        }
+    }
 }
 
 // Four torrents that match, or fewer, and two that count. A page has one, so the client can ask for
@@ -387,6 +396,23 @@ model bug_cuts_before_the_filter {
     ..newest;
     const DESIGN = CutsBeforeTheFilter;
     expect = invariant(State::a_page_is_full);
+}
+
+// Even when fewer than RANKED torrents match the filter, cutting before the filter lets newer
+// non-matching torrents evict matching films.
+model bug_cuts_before_the_filter_omits_matching_films {
+    ..newest;
+    const DESIGN = CutsBeforeTheFilter;
+    invariants = [State::few_are_all_listed];
+    expect = invariant(State::few_are_all_listed);
+}
+
+// Bounded Torznab newest-N is deliberately NOT exact relevance: a higher-scoring older hit outside
+// the newest RANKED matching torrents is left out.
+model known_limit_newest_cutoff_drops_older_higher_rank {
+    ..newest;
+    invariants = [State::exact_relevance_winner_is_first];
+    expect = invariant(State::exact_relevance_winner_is_first);
 }
 
 model bug_any_at_the_border {
