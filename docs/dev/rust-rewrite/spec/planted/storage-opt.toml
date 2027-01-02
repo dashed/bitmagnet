@@ -13,6 +13,9 @@ cargo = "-p bitmagnet-storage-opt --test minimax_and_controls"
 [programs.optimizer]
 cargo = "-p bitmagnet-storage-opt --test cegis_pareto_opt"
 
+[programs.repro]
+cargo = "-p bitmagnet-storage-opt --test ci_reproducibility"
+
 [[bugs]]
 name = "combines extension from one file with size from another"
 file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
@@ -195,4 +198,70 @@ edits = [
 ]
 caught_by = [
   { program = "optimizer", test = "all_three_policies_agree_across_exhaustive_branch_and_bound_and_z3", message = "must be rejected BEFORE cost evaluation" },
+]
+
+[[bugs]]
+name = "ignores uncounted sidecar mismatch in report comparator"
+file = "crates/bitmagnet-storage-opt/src/repro.rs"
+edits = [
+  { old = '''        if cand.reported_total_disk_bytes < authoritative.lo
+            || cand.reported_total_disk_bytes != authoritative.hi
+        {
+            violations.push(IntegrityViolation::UncountedSidecarOrDiskBypass {''', new = '''        if false && (cand.reported_total_disk_bytes < authoritative.lo
+            || cand.reported_total_disk_bytes != authoritative.hi)
+        {
+            violations.push(IntegrityViolation::UncountedSidecarOrDiskBypass {''' },
+]
+caught_by = [
+  { program = "repro", test = "five_mandatory_809_negative_controls_are_rejected_for_intended_reasons", message = "expected Rejected for uncounted sidecar" },
+]
+
+[[bugs]]
+name = "accepts stale expired report instead of InsufficientEvidence"
+file = "crates/bitmagnet-storage-opt/src/repro.rs"
+edits = [
+  { old = '''    if let Some(age) = env.report_age_days {
+        if age > policy.max_report_age_days {
+            insufficient.push(InsufficientEvidenceReason::StaleReportExpired {''', new = '''    if let Some(age) = env.report_age_days {
+        if false && age > policy.max_report_age_days {
+            insufficient.push(InsufficientEvidenceReason::StaleReportExpired {''' },
+]
+caught_by = [
+  { program = "repro", test = "five_mandatory_809_negative_controls_are_rejected_for_intended_reasons", message = "assertion failed: reasons.iter().any(|r| matches!(r, InsufficientEvidenceReason::StaleReportExpired { .. }))" },
+]
+
+[[bugs]]
+name = "allows omitting required workload classes in comparison report"
+file = "crates/bitmagnet-storage-opt/src/repro.rs"
+edits = [
+  { old = '''        if !missing.is_empty() {
+            violations.push(IntegrityViolation::OmittedWorkload {''', new = '''        if false && !missing.is_empty() {
+            violations.push(IntegrityViolation::OmittedWorkload {''' },
+]
+caught_by = [
+  { program = "repro", test = "five_mandatory_809_negative_controls_are_rejected_for_intended_reasons", message = "expected Rejected when omitting" },
+]
+
+[[bugs]]
+name = "accepts silently skipped checker with zero selected cases"
+file = "crates/bitmagnet-storage-opt/src/repro.rs"
+edits = [
+  { old = '''    if c.selected_cases == 0 {
+        violations.push(IntegrityViolation::SilentlySkippedChecker {''', new = '''    if false && c.selected_cases == 0 {
+        violations.push(IntegrityViolation::SilentlySkippedChecker {''' },
+]
+caught_by = [
+  { program = "repro", test = "five_mandatory_809_negative_controls_are_rejected_for_intended_reasons", message = "every skipped-checker defect must be reported" },
+]
+
+[[bugs]]
+name = "admits invalid fast design when latency and disk look good"
+file = "crates/bitmagnet-storage-opt/src/repro.rs"
+edits = [
+  { old = '''        if !cand.verification.is_admitted_sound() {
+            violations.push(IntegrityViolation::CorrectnessFailure {''', new = '''        if false && !cand.verification.is_admitted_sound() {
+            violations.push(IntegrityViolation::CorrectnessFailure {''' },
+]
+caught_by = [
+  { program = "repro", test = "five_mandatory_809_negative_controls_are_rejected_for_intended_reasons", message = "expected Rejected for invalid fast design" },
 ]

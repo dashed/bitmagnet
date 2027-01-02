@@ -4,6 +4,7 @@
   changed.py images NAME...    of these images, a JSON list of the ones to build
   changed.py jobs WORKFLOW     the same for the jobs of checks.yml, or the languages of codeql.yml
   changed.py proofs            for proofs.yml: which of its proofs have nothing new to say
+  changed.py storage-opt       for rust.yml: whether storage-opt files are affected ("true" or "false")
   changed.py controls          whether this script itself gives the right answers
 
 A pull request is checked out as a merge, so its changes are those against the merge's first
@@ -267,6 +268,44 @@ ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SP
 ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
 ABOUT_HARNESSES = [MANIFEST]
 ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
+# Files that affect the fast storage-opt proofs, oracle, bounded enumeration, and planted controls (#809).
+ABOUT_STORAGE_OPT = [
+    "bitmagnet-rs/crates/bitmagnet-storage-opt/*",
+    "bitmagnet-rs/crates/bitmagnet-storage-bench/*",
+    "bitmagnet-lean/Bitmagnet/StorageOpt/*",
+    "bitmagnet-lean/Conformance/FileFilter.lean",
+    "bitmagnet-lean/Theorems.lean",
+    "bitmagnet-lean/lakefile.toml",
+    "bitmagnet-lean/lean-toolchain",
+    "bitmagnet-lean/slean-toolchain.json",
+    "bitmagnet-lean/toolchain.py",
+    ".github/actions/lean/*",
+    f"{SPEC}/planted/storage-opt.toml",
+    f"{SPEC}/campaigns.py",
+    f"{SPEC}/campaigns.txt",
+    f"{SPEC}/planted_bugs.py",
+    f"{SPEC}/controls.py",
+    MANIFEST,
+    LOCK,
+    WORKFLOW,
+    ".github/changed.py",
+]
+
+
+def storage_opt_affected(files):
+    """Whether `files` touch storage-opt crates, Lean StorageOpt specs, pinned slean, or planted controls."""
+    return any(
+        not file.endswith(".md") and any(fnmatchcase(file, pattern) for pattern in ABOUT_STORAGE_OPT)
+        for file in files
+    )
+
+
+def storage_opt_to_run():
+    """Returns 'true' when storage-opt affected checks (including planted controls) should run."""
+    if not (changed := changes()):
+        return "true"
+    _, files = changed
+    return "true" if storage_opt_affected(files) else "false"
 
 
 def translated():
@@ -504,6 +543,7 @@ PROOF_PATHS = [
     ([f"{CRATES}/bitmagnet-queue/src/backoff.rs"], [], False, ["bitmagnet-queue"]),
     ([f"{CRATES}/bitmagnet-queue/src/worker.rs"], [], False, ["harnesses bitmagnet-bloom"]),
     ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], [], True, []),
+    ([f"{CRATES}/bitmagnet-storage-opt/src/file_filter.rs"], [], False, ["bitmagnet-storage-opt"]),
     (["bitmagnet-proofs/Theorems.lean"], [], True, []),
     (["bitmagnet-lean/slean-toolchain.json"], [], True, []),
     (["bitmagnet-lean/lean-toolchain"], [], True, []),
@@ -614,11 +654,34 @@ STARTS_RUST = [
     (["bitmagnet-rs/Cargo.lock"], True),
     (["bitmagnet-rs/README.md"], True),
     (["bitmagnet-lean/slean-toolchain.json"], True),
+    (["bitmagnet-lean/Bitmagnet/StorageOpt/ParetoMinimax.lean"], True),
+    ([f"{CRATES}/bitmagnet-storage-opt/src/repro.rs"], True),
+    ([f"{CRATES}/bitmagnet-storage-bench/src/summary_bench.rs"], True),
+    ([f"{SPEC}/planted/storage-opt.toml"], True),
     ([".github/actions/lean/action.yml"], True),
     ([f"{SPEC}/assurance.toml"], True),
     (["internal/importer/importer.go"], True),
     (["webui/src/app/app.component.ts"], False),
 ]
+
+STORAGE_OPT_PATHS = [
+    ([f"{CRATES}/bitmagnet-storage-opt/src/repro.rs"], True),
+    ([f"{CRATES}/bitmagnet-storage-bench/src/summary_bench.rs"], True),
+    (["bitmagnet-lean/Bitmagnet/StorageOpt/FileFilter.lean"], True),
+    (["bitmagnet-lean/Bitmagnet/StorageOpt/ParetoMinimax.lean"], True),
+    (["bitmagnet-lean/slean-toolchain.json"], True),
+    ([f"{SPEC}/planted/storage-opt.toml"], True),
+    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], False),
+    (["docs/dev/storage-opt-ci-809.md"], False),
+    (["webui/src/app/app.component.ts"], False),
+]
+
+
+def control_storage_opt():
+    """What is wrong with ABOUT_STORAGE_OPT."""
+    for files, expected in STORAGE_OPT_PATHS:
+        if storage_opt_affected(files) != expected:
+            yield f"{files}: storage_opt_affected expected {expected}, found {not expected}"
 
 
 def control_starts():
@@ -648,7 +711,7 @@ def control_new_image():
 
 def controls():
     wrong = 0
-    for why in (*control_paths(), *control_proofs(), *control_starts(), *control_new_image()):
+    for why in (*control_paths(), *control_proofs(), *control_starts(), *control_storage_opt(), *control_new_image()):
         wrong += 1
         print(why)
     for file, change, expected in CONTROLS:
@@ -665,7 +728,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST) + 2} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST) + len(STORAGE_OPT_PATHS) + 2} controls, {wrong} wrong")
     return wrong
 
 
@@ -677,6 +740,8 @@ if __name__ == "__main__":
             print(json.dumps(images_to_build(images)))
         case ["proofs"]:
             print("\n".join(proofs_to_run()))
+        case ["storage-opt"]:
+            print(storage_opt_to_run())
         case ["jobs", workflow] if workflow in JOBS:
             print(json.dumps(jobs_to_run(workflow)))
         case _:

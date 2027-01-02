@@ -1,0 +1,15 @@
+% Authoritative storage-opt disk accounting, CEGIS soundness gate, and disposable-DB safety guards.
+%
+% Total persistent disk (including sidecars) is owned by `DiskBreakdown::total_persistent_bytes`,
+% CEGIS soundness admission is owned by `run_cegis` and `VerificationStatus`, and disposable-database
+% benchmark execution is gated by `DisposableGuardConfig` in `bitmagnet-storage-bench`.
+door("bitmagnet_storage_opt::design::DiskBreakdown", "crates/bitmagnet-storage-opt/src/optimizer.rs").
+door("bitmagnet_storage_opt::design::DiskBreakdown", "crates/bitmagnet-storage-opt/src/repro.rs").
+door("bitmagnet_storage_opt::cegis::run_cegis", "crates/bitmagnet-storage-opt/src/manifest.rs").
+door("bitmagnet_storage_opt::cegis::VerificationStatus", "crates/bitmagnet-storage-opt/src/manifest.rs").
+door("bitmagnet_storage_opt::cegis::VerificationStatus", "crates/bitmagnet-storage-opt/src/repro.rs").
+door("bitmagnet_storage_bench::safety::DisposableGuardConfig", "crates/bitmagnet-storage-bench/src/cli.rs").
+door("bitmagnet_storage_bench::safety::DisposableGuardConfig", "crates/bitmagnet-storage-bench/src/benchmark.rs").
+door("bitmagnet_storage_bench::benchmark::run_benchmark", "crates/bitmagnet-storage-bench/src/cli.rs").
+door("bitmagnet_storage_bench::pg_summary_compare::run_pg_candidate_comparison", "crates/bitmagnet-storage-bench/src/cli.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

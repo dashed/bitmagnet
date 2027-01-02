@@ -757,6 +757,7 @@ jobs:
       - test-search-pg
       - docker-filesearch
       - lean
+      - storage-opt
       - crawler-network
       - crawler-silence
     strategy:
@@ -2605,6 +2606,100 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+
+  # Fast affected-checks lane for storage proofs, reference oracle, bounded
+  # enumeration, planted controls, and deterministic #802 Pareto fixtures (#809).
+  # Uses the shared pinned slean toolchain (#810) and Z3 with zero live-DB writes.
+  storage-opt:
+    name: storage-opt proofs, controls, and Pareto checks
+    if: (!inputs.jobs || contains(inputs.jobs, ',storage-opt,'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20 # not measured
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          shared-key: drive-pg
+          save-if: false
+      - id: slean
+        uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
+      - name: Install pinned Z3 for independent SMT-LIB2 Pareto cross-check
+        working-directory: ${{ github.workspace }}
+        env:
+          Z3: z3-4.8.12-x64-glibc-2.31
+          Z3_SHA256: 648e8a7afb57445440ad711b733bd675e3888da2767c14ae5122582c924d8d52
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$Z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-4.8.12/$Z3.zip"
+          echo "$Z3_SHA256  $Z3.zip" | sha256sum --check
+          unzip -q "$Z3.zip" "$Z3/bin/z3"
+          echo "$RUNNER_TEMP/$Z3/bin" >> "$GITHUB_PATH"
+      - name: Check whether storage-opt files are affected
+        id: affected
+        working-directory: ${{ github.workspace }}
+        run: |
+          affected="$(python3 -B .github/changed.py storage-opt)"
+          echo "run=$affected" | tee -a "$GITHUB_OUTPUT"
+      - name: Verify pinned slean compiler version and StorageOpt theorem & axiom inventory
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 -B bitmagnet-lean/toolchain.py check --project bitmagnet-lean
+          cd bitmagnet-lean
+          "$LAKE" build --wfail \
+            Bitmagnet.StorageOpt.FileFilter \
+            Bitmagnet.StorageOpt.ParetoMinimax \
+            Bitmagnet.StorageOpt.ExactTopK \
+            Bitmagnet.StorageOpt.TextProjection \
+            file-filter-oracle
+          "$LAKE" env lean --run Theorems.lean \
+            Bitmagnet.StorageOpt.FileFilter \
+            Bitmagnet.StorageOpt.ParetoMinimax \
+            Bitmagnet.StorageOpt.ExactTopK \
+            Bitmagnet.StorageOpt.TextProjection > "$RUNNER_TEMP/storage-opt-theorems.jsonl"
+          python3 -B - "$RUNNER_TEMP/storage-opt-theorems.jsonl" <<'PY'
+          import json, sys
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          theorems = [r for r in rows if r.get("theorem")]
+          assert len(theorems) >= 27, f"expected >= 27 StorageOpt theorems, got {len(theorems)}"
+          for r in rows:
+              bad = set(r["axioms"]) - allowed
+              assert not bad, f"{r['name']} rests on disallowed axioms: {sorted(bad)}"
+              assert not r.get("replaced"), f"{r['name']} has replaced code"
+          print(f"Verified {len(theorems)} StorageOpt theorems under pinned slean with standard axioms only.")
+          PY
+      - name: Run reference oracle, bounded minimax, CEGIS/Z3 Pareto, and 5 negative controls
+        env:
+          BITMAGNET_LEAN_FILE_FILTER_ORACLE: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/file-filter-oracle
+        run: |
+          cargo test --locked -p bitmagnet-storage-opt --test lean_file_filter -- --ignored --nocapture
+          cargo test --locked -p bitmagnet-storage-opt --test minimax_and_controls --test cegis_pareto_opt --test ci_reproducibility --no-fail-fast
+          cargo run --locked -p bitmagnet-storage-opt -- ci-check --with-z3 --json
+      - name: Run deterministic #802 summary benchmark fixtures and smoke report
+        run: |
+          cargo test --locked -p bitmagnet-storage-bench --test summary_benchmark_ephyra --no-fail-fast
+          cargo run --locked -p bitmagnet-storage-bench -- summary-bench \
+            --seed 802 --corpus-torrents 64 --replicates 3 --recrawl-updates 16 \
+            --out "$RUNNER_TEMP/summary-bench-smoke.json"
+      - name: Run planted negative controls (storage-opt.toml) when affected
+        if: ${{ steps.affected.outputs.run == 'true' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/helpers"
+          cp bitmagnet-lean/.lake/build/bin/file-filter-oracle "$RUNNER_TEMP/helpers/lean-file-filter-oracle"
+          chmod +x "$RUNNER_TEMP/helpers/lean-file-filter-oracle"
+          HELPERS="$RUNNER_TEMP/helpers" python3 -B docs/dev/rust-rewrite/spec/planted_bugs.py run storage-opt
 
   crawler-network:
     name: whole crawlers on a made-up DHT

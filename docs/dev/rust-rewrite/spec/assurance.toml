@@ -3245,6 +3245,7 @@ needs = ["[#272](https://github.com/dashed/bitmagnet/issues/272)"]
 
 [[guarantee]]
 id = "storage-opt-file-filter"
+rules = ["storage-opt-accounting"]
 part = "Storage optimization"
 promise = "Same-file `(extension, [min_size, max_size])` existence summaries never emit a false definitive answer, never fall back unnecessarily on an admitted finite partition, never decide definitively on incomplete or stale evidence, and restore the exact full-list outcome on fallback"
 owner = ["bitmagnet-rs/crates/bitmagnet-storage-opt/src/file_filter.rs"]

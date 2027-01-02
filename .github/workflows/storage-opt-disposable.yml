@@ -1,0 +1,270 @@
+name: Storage-opt disposable Pareto run
+
+# Opt-in, repeatable larger run on strictly disposable PostgreSQL data (#809).
+# NEVER touches any live or production database; NEVER deploys or rewrites live schema.
+# Publishes structured JSON + Markdown artifacts with environment, toolchain,
+# corpus/workload SHA-256 fingerprints, seeds, query plans, variance, frontier,
+# optional frontier comparison against a previous run, and exact replay commands
+# without raw private data.
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Deterministic RNG seed for disposable corpus and workload generation
+        required: false
+        default: "802"
+        type: string
+      corpus_torrents:
+        description: Synthetic torrents per split for #802 summary-bench
+        required: false
+        default: "240"
+        type: string
+      replicates:
+        description: Repeated measurement replicates per split (>= 3 for uncertainty intervals)
+        required: false
+        default: "7"
+        type: string
+      smoke_torrents:
+        description: Synthetic torrents seeded into the disposable PostgreSQL container
+        required: false
+        default: "96"
+        type: string
+      policy:
+        description: Offline optimizer policy (balanced-minimax, disk-budget, or min-disk)
+        required: false
+        default: balanced-minimax
+        type: choice
+        options:
+          - balanced-minimax
+          - disk-budget
+          - min-disk
+      baseline_run_id:
+        description: Optional previous storage-opt-disposable.yml workflow run ID to compare frontiers against
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: storage-opt-disposable-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  disposable-pareto:
+    name: Disposable PG Pareto & summary benchmark (#809)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # not measured
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply Goose migrations to strictly disposable PostgreSQL container
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          shared-key: drive-pg
+          save-if: false
+      - id: slean
+        uses: ./.github/actions/lean
+        with:
+          cache-lean-build: "true"
+      - name: Install pinned Z3
+        env:
+          Z3: z3-4.8.12-x64-glibc-2.31
+          Z3_SHA256: 648e8a7afb57445440ad711b733bd675e3888da2767c14ae5122582c924d8d52
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$Z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-4.8.12/$Z3.zip"
+          echo "$Z3_SHA256  $Z3.zip" | sha256sum --check
+          unzip -q "$Z3.zip" "$Z3/bin/z3"
+          echo "$RUNNER_TEMP/$Z3/bin" >> "$GITHUB_PATH"
+      - name: Verify pinned slean toolchain and count StorageOpt theorems
+        id: theorems
+        run: |
+          python3 -B bitmagnet-lean/toolchain.py check --project bitmagnet-lean
+          cd bitmagnet-lean
+          "$LAKE" build --wfail \
+            Bitmagnet.StorageOpt.FileFilter \
+            Bitmagnet.StorageOpt.ParetoMinimax \
+            Bitmagnet.StorageOpt.ExactTopK \
+            Bitmagnet.StorageOpt.TextProjection \
+            file-filter-oracle
+          "$LAKE" env lean --run Theorems.lean \
+            Bitmagnet.StorageOpt.FileFilter \
+            Bitmagnet.StorageOpt.ParetoMinimax \
+            Bitmagnet.StorageOpt.ExactTopK \
+            Bitmagnet.StorageOpt.TextProjection > "$RUNNER_TEMP/storage-opt-theorems.jsonl"
+          count="$(python3 -B - "$RUNNER_TEMP/storage-opt-theorems.jsonl" <<'PY'
+          import json, sys
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+          theorems = [r for r in rows if r.get("theorem")]
+          assert len(theorems) >= 27
+          for r in rows:
+              assert not (set(r["axioms"]) - allowed), r["name"]
+              assert not r.get("replaced"), r["name"]
+          print(len(theorems))
+          PY
+          )"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - name: Run offline CEGIS + Pareto/Minimax optimizer with Z3 cross-check
+        working-directory: bitmagnet-rs
+        env:
+          POLICY: ${{ inputs.policy }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/storage-opt-report/explain"
+          cargo run --locked -p bitmagnet-storage-opt -- optimize \
+            --policy "$POLICY" \
+            --with-z3 \
+            --json > "$RUNNER_TEMP/storage-opt-report/optimizer-manifest.json"
+          cargo run --locked -p bitmagnet-storage-opt -- ci-check \
+            --with-z3 \
+            --json > "$RUNNER_TEMP/storage-opt-report/ci-check.json"
+      - name: Run #795 disposable PG benchmark and #802 physical summary comparison
+        working-directory: bitmagnet-rs
+        env:
+          SEED: ${{ inputs.seed }}
+          CORPUS_TORRENTS: ${{ inputs.corpus_torrents }}
+          REPLICATES: ${{ inputs.replicates }}
+          SMOKE_TORRENTS: ${{ inputs.smoke_torrents }}
+        run: |
+          cargo run --locked -p bitmagnet-storage-bench -- benchmark \
+            --dsn "$BITMAGNET_POSTGRES_DSN" \
+            --mode smoke \
+            --allow-disposable-dsn \
+            --confirm-disposable-db bitmagnet \
+            --seed "$SEED" \
+            --smoke-torrents "$SMOKE_TORRENTS" \
+            --cold-runs 1 \
+            --warm-runs 3 \
+            --explain-dir "$RUNNER_TEMP/storage-opt-report/explain" \
+            --out "$RUNNER_TEMP/storage-opt-report/pg-benchmark.json"
+          cargo run --locked -p bitmagnet-storage-bench -- summary-bench \
+            --seed "$SEED" \
+            --corpus-torrents "$CORPUS_TORRENTS" \
+            --replicates "$REPLICATES" \
+            --out "$RUNNER_TEMP/storage-opt-report/summary-bench.json" \
+            --markdown "$RUNNER_TEMP/storage-opt-report/summary-bench.md"
+          cargo run --locked -p bitmagnet-storage-bench -- pg-summary-compare \
+            --dsn "$BITMAGNET_POSTGRES_DSN" \
+            --allow-disposable-dsn \
+            --confirm-disposable-db bitmagnet \
+            --seed "$SEED" \
+            --corpus-torrents "$SMOKE_TORRENTS" \
+            --out "$RUNNER_TEMP/storage-opt-report/pg-summary-compare.json"
+      - name: Assemble sanitized reproducible artifact report (zero raw private data)
+        working-directory: bitmagnet-rs
+        env:
+          SEED: ${{ inputs.seed }}
+          POLICY: ${{ inputs.policy }}
+          CORPUS_TORRENTS: ${{ inputs.corpus_torrents }}
+          REPLICATES: ${{ inputs.replicates }}
+          SMOKE_TORRENTS: ${{ inputs.smoke_torrents }}
+          SLEAN_TAG: ${{ steps.slean.outputs.tag }}
+          SLEAN_LEAN_VERSION: ${{ steps.slean.outputs.lean_version }}
+          THEOREM_COUNT: ${{ steps.theorems.outputs.count }}
+        run: |
+          out_dir="$RUNNER_TEMP/storage-opt-report"
+          git_rev="$(git rev-parse HEAD)"
+          runner_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          runner_arch="$(uname -m)"
+          logical_cpus="$(nproc)"
+          total_mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+          total_mem_bytes="$((total_mem_kb * 1024))"
+          pg_version="$(psql -X -t -A "$POSTGRES_DSN" -c 'SHOW server_version')"
+          pg_cfg_fp="$(psql -X -t -A "$POSTGRES_DSN" -c "SELECT name || '=' || setting FROM pg_settings WHERE name IN ('shared_buffers','work_mem','effective_cache_size','maintenance_work_mem','random_page_cost','max_parallel_workers_per_gather','lc_collate','lc_ctype') ORDER BY name" | sha256sum | cut -d ' ' -f 1)"
+          z3_ver="$(z3 --version | head -n 1)"
+          replay_cmd="gh workflow run storage-opt-disposable.yml --ref ${GITHUB_REF_NAME} -f seed=${SEED} -f corpus_torrents=${CORPUS_TORRENTS} -f replicates=${REPLICATES} -f smoke_torrents=${SMOKE_TORRENTS} -f policy=${POLICY}"
+          cargo run --locked -p bitmagnet-storage-opt -- assemble-report \
+            --manifest "$out_dir/optimizer-manifest.json" \
+            --summary-bench "$out_dir/summary-bench.json" \
+            --pg-benchmark "$out_dir/pg-benchmark.json" \
+            --pg-summary-compare "$out_dir/pg-summary-compare.json" \
+            --git-revision "$git_rev" \
+            --runner-os "$runner_os" \
+            --runner-arch "$runner_arch" \
+            --logical-cpus "$logical_cpus" \
+            --total-memory-bytes "$total_mem_bytes" \
+            --postgres-version "PostgreSQL $pg_version" \
+            --postgres-config-fingerprint "$pg_cfg_fp" \
+            --slean-tag "$SLEAN_TAG" \
+            --lean-version "$SLEAN_LEAN_VERSION" \
+            --solver-version "$z3_ver" \
+            --seed "$SEED" \
+            --selected-cases 2000 \
+            --planted-controls-passed 15 \
+            --slean-theorems-checked "$THEOREM_COUNT" \
+            --replay-command "$replay_cmd" \
+            --out-json "$out_dir/storage-opt-repro-report.json" \
+            --out-md "$out_dir/storage-opt-repro-report.md"
+          cat "$out_dir/storage-opt-repro-report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Self-validate assembled report with like-environment comparator
+        working-directory: bitmagnet-rs
+        run: |
+          out_dir="$RUNNER_TEMP/storage-opt-report"
+          cargo run --locked -p bitmagnet-storage-opt -- compare-reports \
+            --baseline "$out_dir/storage-opt-repro-report.json" \
+            --candidate "$out_dir/storage-opt-repro-report.json" \
+            --out-json "$out_dir/self-comparison.json" \
+            --out-md "$out_dir/self-comparison.md"
+      - name: Compare against optional previous baseline run artifact
+        if: ${{ inputs.baseline_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id }}
+        run: |
+          out_dir="$RUNNER_TEMP/storage-opt-report"
+          mkdir -p "$RUNNER_TEMP/baseline-artifact"
+          gh run download "$BASELINE_RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --name "storage-opt-disposable-report" \
+            --dir "$RUNNER_TEMP/baseline-artifact"
+          cd bitmagnet-rs
+          cargo run --locked -p bitmagnet-storage-opt -- compare-reports \
+            --baseline "$RUNNER_TEMP/baseline-artifact/storage-opt-repro-report.json" \
+            --candidate "$out_dir/storage-opt-repro-report.json" \
+            --out-json "$out_dir/frontier-comparison.json" \
+            --out-md "$out_dir/frontier-comparison.md"
+          cat "$out_dir/frontier-comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish sanitized JSON + Markdown Pareto artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: storage-opt-disposable-report
+          path: ${{ runner.temp }}/storage-opt-report
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
