@@ -1,5 +1,7 @@
 //! What the tests with a live PostgreSQL share.
 
+pub(crate) mod stock_pg;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

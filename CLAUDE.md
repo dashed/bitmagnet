@@ -15,6 +15,25 @@ none in the original project. [FORK_WORKFLOW.md](FORK_WORKFLOW.md) has the steps
 - Migrations: `task migrate` / Create: `task create-migration name=migration_name`
 - Docker Dev: `docker-compose -f docker-compose.dev.yml up -d --build` (builds and starts containers)
 
+## Local PostgreSQL 16 for Tests (No Container Required)
+
+CI runs every Go, Rust, and migration test on stock `postgres:16-alpine`. For local integration tests and schema checks without Docker or root, use a **stock PostgreSQL 16** distribution that includes the `btree_gin` and `pg_trgm` contrib extensions:
+
+- **Nix (`nix develop`, recommended without a container)**: `flake.nix` includes stock upstream `postgresql_16` with `btree_gin` and `pg_trgm` built in. Start an unprivileged disposable cluster in a temporary directory:
+
+  ```bash
+  PGDATA="$(mktemp -d)"
+  initdb -D "$PGDATA" -U postgres --auth=trust
+  pg_ctl -D "$PGDATA" -o "-k $PGDATA -h 127.0.0.1 -p 5433" -l "$PGDATA/postgres.log" start
+  createdb -h 127.0.0.1 -p 5433 -U postgres bitmagnet_test
+  export POSTGRES_DSN="postgres://postgres@127.0.0.1:5433/bitmagnet_test?sslmode=disable"
+  ```
+
+- **OS packages without root/containers**: PGDG/distro `postgresql-16` on Debian/Ubuntu (`/usr/lib/postgresql/16/bin/{initdb,pg_ctl}` with contrib included) or Homebrew `postgresql@16` on macOS both provide stock PostgreSQL 16 with `btree_gin` and `pg_trgm`.
+- **Container option**: `docker compose -f docker-compose.test.yml up -d --wait` starts `postgres:16-alpine` on port `5433`.
+- **Avoid third-party embedded binaries**: Prefer official upstream PostgreSQL 16 (Nix `postgresql_16`, PGDG/Homebrew, or `postgres:16-alpine`) over third-party packages such as `@embedded-postgres/linux-x64`. `databasetest` verifies `btree_gin`/`pg_trgm` availability, rejects unknown non-stock `attoptions`, and logs server provenance.
+- **PostgreSQL 16.16 `pg_attver` & schema comparisons**: Empirical CI runs on official `postgres:16-alpine` (PostgreSQL `16.16`) show that upstream PostgreSQL `16.16` itself attaches volatile per-database `pg_attver=<num>` entries to `pg_attribute.attoptions` and `ALTER COLUMN ... SET (pg_attver=...)` to `pg_dump --schema-only`. Whenever reporting local schema diffs or query plans, record the server identity (`SHOW server_version;` and `SELECT version();`) and normalize/strip `pg_attver=<num>` (e.g. via `databasetest.NormalizeSchemaDump` or filtering `pg_attver=%` from `attoptions`) before comparing schemas across databases or minor versions.
+
 ## Development Workflow
 
 1. **Making UI Changes**:

@@ -26,6 +26,10 @@ async fn connect_ping_and_stream() {
     let cfg = DbConfig::from_env().expect("config from env");
     let pool = connect(&cfg).await.expect("connect");
     ping(&pool).await.expect("ping");
+    let provenance = support::stock_pg::verify_stock_server(&pool)
+        .await
+        .expect("stock PostgreSQL server");
+    tracing::info!(%provenance, "verified live test PostgreSQL server");
 
     let page = stream_torrents_with_files(&pool, None, 5)
         .await

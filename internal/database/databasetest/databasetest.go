@@ -72,6 +72,10 @@ func NewAt(t *testing.T, prefix string, version int64) string {
 	require.NoError(t, goose.SetDialect("postgres"))
 	require.NoError(t, goose.UpToContext(context.Background(), db, ".", version))
 
+	provenance, err := CheckServer(context.Background(), db)
+	require.NoError(t, err)
+	t.Logf("databasetest: %s", provenance)
+
 	return dsn.String()
 }
 
