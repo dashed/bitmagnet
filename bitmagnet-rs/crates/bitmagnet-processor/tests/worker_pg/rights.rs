@@ -6,10 +6,85 @@ use sqlx::Connection as _;
 
 use super::commit_proxy::{CommitProxy, Fate};
 use super::lost_replies::{seed_job, Driven};
-use super::rights_of::{needless_rights, rights_elsewhere};
+use super::rights_of::{assert_exact_grants, needless_rights, rights_elsewhere};
 use super::roles::Roles;
 use super::start::{start, PATIENCE};
 use super::*;
+
+/// Expected effective grants for `testdata/roles/process_torrent.sql` on a freshly migrated
+/// database, in the canonical `GRANT`/`REVOKE` form returned by `testdata/roles/rights.sql`.
+const EXPECTED_PROCESS_TORRENT_GRANTS: &[&str] = &[
+    "SELECT ON goose_db_version",
+    "SELECT ON queue_jobs",
+    "INSERT ON queue_jobs",
+    "UPDATE (status) ON queue_jobs",
+    "UPDATE (retries) ON queue_jobs",
+    "UPDATE (ran_at) ON queue_jobs",
+    "UPDATE (error) ON queue_jobs",
+    "UPDATE (run_after) ON queue_jobs",
+    "EXECUTE ON FUNCTION queue_job_start(text,uuid)",
+    "EXECUTE ON FUNCTION queue_job_start_undone(text,uuid)",
+    "EXECUTE ON FUNCTION queue_job_start_settled(text)",
+    "EXECUTE ON FUNCTION queue_job_lost_claim(text)",
+    "EXECUTE ON FUNCTION queue_job_pause(text,bigint)",
+    "SELECT ON torrents",
+    "DELETE ON torrents",
+    "UPDATE (updated_at) ON torrents",
+    "SELECT ON torrent_hints",
+    "UPDATE (updated_at) ON torrent_hints",
+    "SELECT ON torrents_torrent_sources",
+    "UPDATE (updated_at) ON torrents_torrent_sources",
+    "SELECT (info_hash) ON deleted_torrents",
+    "INSERT (info_hash) ON deleted_torrents",
+    "INSERT (deleted_at) ON deleted_torrents",
+    "UPDATE (deleted_at) ON deleted_torrents",
+    "SELECT ON torrent_contents",
+    "INSERT ON torrent_contents",
+    "DELETE ON torrent_contents",
+    "UPDATE (content_type) ON torrent_contents",
+    "UPDATE (content_source) ON torrent_contents",
+    "UPDATE (content_id) ON torrent_contents",
+    "UPDATE (languages) ON torrent_contents",
+    "UPDATE (episodes) ON torrent_contents",
+    "UPDATE (video_resolution) ON torrent_contents",
+    "UPDATE (video_source) ON torrent_contents",
+    "UPDATE (video_codec) ON torrent_contents",
+    "UPDATE (video_3d) ON torrent_contents",
+    "UPDATE (video_modifier) ON torrent_contents",
+    "UPDATE (release_group) ON torrent_contents",
+    "UPDATE (updated_at) ON torrent_contents",
+    "UPDATE (tsv) ON torrent_contents",
+    "UPDATE (seeders) ON torrent_contents",
+    "UPDATE (leechers) ON torrent_contents",
+    "UPDATE (size) ON torrent_contents",
+    "UPDATE (files_count) ON torrent_contents",
+    "SELECT ON content",
+    "INSERT ON content",
+    "UPDATE (title) ON content",
+    "UPDATE (release_date) ON content",
+    "UPDATE (release_year) ON content",
+    "UPDATE (adult) ON content",
+    "UPDATE (original_language) ON content",
+    "UPDATE (original_title) ON content",
+    "UPDATE (overview) ON content",
+    "UPDATE (runtime) ON content",
+    "UPDATE (popularity) ON content",
+    "UPDATE (vote_average) ON content",
+    "UPDATE (vote_count) ON content",
+    "UPDATE (updated_at) ON content",
+    "UPDATE (tsv) ON content",
+    "SELECT ON content_attributes",
+    "INSERT ON content_attributes",
+    "SELECT ON content_collections",
+    "INSERT ON content_collections",
+    "SELECT ON content_collections_content",
+    "INSERT ON content_collections_content",
+    "SELECT (key) ON bloom_filters",
+    "SELECT (oid) ON bloom_filters",
+    "INSERT ON bloom_filters",
+    "UPDATE (oid) ON bloom_filters",
+    "UPDATE (updated_at) ON bloom_filters",
+];
 
 /// What the worker calls, where PostgreSQL needs the caller's rights for more than the statement
 /// itself. Include the calls for a pause and a stop, which the jobs below need not reach.
@@ -60,7 +135,9 @@ async fn statements_at_the_start(worker: &str) -> BTreeSet<String> {
 
 /// All that a worker asks PostgreSQL for a job that saves, deletes, fails and is split, and for one
 /// whose film is in the database already. `row` is what the table of filters holds before.
-async fn statements_of_the_jobs(worker: &str, row: &str) -> BTreeSet<String> {
+/// Also returns whether the stale `audiobook` row in `torrent_contents` was deleted and whether
+/// `bloom_filters.oid` became populated on PostgreSQL under the worker's role.
+async fn statements_of_the_jobs(worker: &str, row: &str) -> (BTreeSet<String>, bool, bool) {
     let pool = connect().await;
     seed_job(&pool).await;
     enqueue(
@@ -77,8 +154,23 @@ async fn statements_of_the_jobs(worker: &str, row: &str) -> BTreeSet<String> {
     driven.run_all(&pool).await;
     let statements = driven.proxy.statements();
     driven.kill().await;
+    let stale_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.torrent_contents \
+         WHERE info_hash = decode($1, 'hex') AND content_type = 'audiobook'",
+    )
+    .bind(HASH_FOUND)
+    .fetch_one(&pool)
+    .await
+    .expect("read stale torrent_contents");
+    let bloom_populated: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM public.bloom_filters \
+         WHERE key = 'blocked_torrents' AND oid IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read bloom_filters oid");
     pool.close().await;
-    statements
+    (statements, stale_left == 0, bloom_populated)
 }
 
 /// PostgreSQL checks the rights of a statement before it runs it, and so does `EXPLAIN`.
@@ -127,8 +219,12 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
     // The worker makes the filter, with its row or for a row that has none.
     let empty_row = "INSERT INTO bloom_filters (key, created_at, updated_at) \
                      VALUES ('blocked_torrents', now(), now())";
+    let mut write_witnesses = Vec::new();
     for row in ["", empty_row] {
-        statements.extend(statements_of_the_jobs(&worker, row).await);
+        let (job_statements, stale_deleted, bloom_populated) =
+            statements_of_the_jobs(&worker, row).await;
+        statements.extend(job_statements);
+        write_witnesses.push((row.is_empty(), stale_deleted, bloom_populated));
     }
     // Without a table there is nothing to have a right on.
     statements.retain(|sql| {
@@ -155,6 +251,46 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
         async |connection: &mut sqlx::PgConnection| asks(connection, &role, &statements).await;
     let (rights, needless) = needless_rights(&mut transaction, &roles_of, &without).await;
     assert_eq!(needless, Vec::<String>::new(), "of {rights}");
+
+    // Confirm real write-path coverage for DELETE on torrent_contents and both INSERT and UPDATE
+    // on bloom_filters under the restricted process_torrent worker role.
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.contains("DELETE FROM torrent_contents")),
+        "worker run must exercise DELETE FROM torrent_contents"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.contains("INSERT INTO public.bloom_filters")),
+        "worker run without filter row must exercise INSERT INTO public.bloom_filters"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.contains("UPDATE public.bloom_filters")),
+        "worker run with NULL-oid filter row must exercise UPDATE public.bloom_filters"
+    );
+    for (was_empty, stale_deleted, bloom_populated) in write_witnesses {
+        assert!(
+            stale_deleted,
+            "real worker must delete stale torrent_contents row (empty_filter={was_empty})"
+        );
+        assert!(
+            bloom_populated,
+            "real worker must populate bloom_filters.oid (empty_filter={was_empty})"
+        );
+    }
+
+    // Compare expected privileges from testdata/roles/process_torrent.sql against effective
+    // PostgreSQL grants on the freshly migrated database.
+    let expected: Vec<(&str, &str)> = EXPECTED_PROCESS_TORRENT_GRANTS
+        .iter()
+        .map(|&grant| (grant, role.as_str()))
+        .collect();
+    assert_exact_grants(&mut transaction, &roles_of, &expected).await;
+
     // A filter belongs to whoever made it, here the worker, twice.
     let elsewhere = rights_elsewhere(&mut transaction, &roles_of).await;
     let [schema, first, second] = &elsewhere[..] else {

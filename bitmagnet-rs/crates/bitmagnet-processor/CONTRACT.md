@@ -18,32 +18,46 @@ and ends with a list of all that are. The drivers of `docs/dev/rust-rewrite/spec
 with a role that has exactly them, from the same file, so a statement that needs one more fails there. Whoever deploys the worker can take the list from here or from that
 file.
 
-| Table | Rights | For |
+| Object | Rights | Path / why retained |
 | --- | --- | --- |
-| `goose_db_version` | `SELECT` | the check at the start |
-| `queue_jobs` | `SELECT`, `INSERT`, `UPDATE (status, retries, ran_at, error, run_after)` | jobs, and those of a job that is split |
-| `torrents` | `SELECT`, `DELETE`, `UPDATE (updated_at)` | reading and deleting; `UPDATE` only for the row lock |
-| `torrent_hints` | `SELECT`, `UPDATE (updated_at)` | the same |
-| `deleted_torrents` | `SELECT (info_hash)`, `INSERT (info_hash, deleted_at)`, `UPDATE (deleted_at)` | the trigger that records a deletion runs with the worker's rights |
-| `torrents_torrent_sources` | `SELECT`, `UPDATE (updated_at)` | seeders, leechers and the date; `UPDATE` only for the row lock of a deletion |
-| `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
-| `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
-| `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
-| `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
+| `public` (schema) | `USAGE` | resolve tables and functions in `public` |
+| `goose_db_version` | `SELECT` | startup schema-head check (`read_goose_applied_head`) |
+| `queue_jobs` | `SELECT`, `INSERT`, `UPDATE (status, retries, ran_at, error, run_after)` | claim (`FOR UPDATE SKIP LOCKED`), settlement (`processed` / `retry` / `failed`), and split child enqueue via `ensure_process_torrent_jobs` (`due_now => false`). Lacks `DELETE`, `TRUNCATE`, and `UPDATE (queue, payload, fingerprint, max_retries, priority)`, so PostgreSQL refuses job deletion and `due_now` retry resets (`42501`). |
+| `queue_job_start(text, uuid)`, `queue_job_start_undone(text, uuid)`, `queue_job_start_settled(text)`, `queue_job_lost_claim(text)`, `queue_job_pause(text, bigint)` | `EXECUTE` | migration-46 `SECURITY DEFINER` lost-claim notes scoped strictly to `queue = 'process_torrent'`; the role has no direct privileges on `queue_job_starts` or internal `queue_job_*_for` helpers |
+| `torrents` | `SELECT`, `DELETE`, `UPDATE (updated_at)` | loader hydration, versioned row locks (`FOR NO KEY UPDATE` / `FOR UPDATE`, for which PostgreSQL requires `UPDATE` on at least one column), and whole-torrent deletions (`ON DELETE CASCADE`) |
+| `torrent_hints` | `SELECT`, `UPDATE (updated_at)` | loader hydration and deletion/version lock (`UPDATE` on one column for `FOR UPDATE`) |
+| `deleted_torrents` | `SELECT (info_hash)`, `INSERT (info_hash, deleted_at)`, `UPDATE (deleted_at)` | `record_torrent_deletion()` trigger on `torrents` runs with the deleting role's rights |
+| `torrents_torrent_sources` | `SELECT`, `UPDATE (updated_at)` | seeders/leechers/publication projection and deletion lock (`UPDATE` on one column for `FOR UPDATE`) |
+| `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | classification upserts (`upsert_torrent_contents`) and stale-classification cleanup (`DELETE FROM torrent_contents WHERE id = ANY($1) AND info_hash = ANY($2)` in `persist.rs` when reclassification changes a torrent's generated `torrent_contents.id`, e.g. `audiobook` -> `movie:tmdb:...`) |
+| `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | local search and attached-content upserts |
+| `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | hydrated content associations and additive upserts |
+| `bloom_filters` | `SELECT (key, oid)`; plus `INSERT`, `UPDATE (oid, updated_at)` while no large-object filter exists yet | blocking deleted hashes (`bitmagnet-blocking`): `INSERT` creates the row on an empty table, and `UPDATE (oid, updated_at)` populates `oid` when a pre-existing `bloom_filters` row has `oid IS NULL` (migration 20 compatibility). Once a non-null `oid` exists, the worker never writes `bloom_filters` and `check_rights` accepts roles without `INSERT`/`UPDATE` on `bloom_filters` as long as they hold `SELECT, UPDATE ON LARGE OBJECT <oid>`. |
 
-It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too, and
-the check at the start covers them. Once there is a filter, the worker writes no row of `bloom_filters`,
-and may lack `INSERT` and `UPDATE` there.
-The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
+The `process_torrent` worker's Prometheus metrics are in-process counters and require no additional
+database privileges. The built-in classifier adds no tags (`torrent_tags` requires no grant); a
+custom workflow that does would need `INSERT` on `torrent_tags`.
 
-Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
-does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+Three test gates hold this contract on a freshly migrated PostgreSQL database:
+- `worker_pg::rights::the_worker_needs_all_its_rights_and_no_more` exercises the real worker (including
+  stale `torrent_contents` deletion and both empty-table `INSERT` and `NULL`-oid `UPDATE` on
+  `bloom_filters`), compares expected privileges with effective PostgreSQL grants, revokes each grant
+  one by one, and verifies that extra grants fail.
+- `worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter` verifies startup
+  refusal when large-object or function grants are missing, and compatibility when `INSERT`/`UPDATE`
+  on `bloom_filters` are revoked after the large object exists.
+- `queue_pg::rights::a_worker_is_refused_what_is_not_its_own` verifies unauthorized operations fail
+  with SQLSTATE `42501` or capability error `P0002`.
 
-To see whether a deployment still has these rights, and no others, compare what this query says there
-with what it says of a new database with all migrations and the role from the file. It only reads.
+### Detecting grant drift in deployment (read-only)
+
+To detect missing or extra grants in a live deployment without performing any `GRANT` or `REVOKE`,
+run these read-only catalog queries against the deployment database and diff the output against a
+freshly migrated test database initialized with `testdata/roles/process_torrent.sql` (and
+`testdata/roles/process_torrent_batch.sql` for function ownership). Replace `'WORKER'` with the
+deployed role name:
 
 ```sql
+-- 1. Effective table, column, and function ACLs (same catalog logic as testdata/roles/rights.sql).
 SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
        acl.privilege_type
 FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
@@ -54,10 +68,32 @@ LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
 LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
 LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
 WHERE acl.grantee = 'WORKER'::regrole
+  AND (o.class <> 'pg_proc'::regclass OR acl.grantee <> p.proowner)
 ORDER BY 1, 2 NULLS FIRST, 3;
+
+-- 2. Role attributes, memberships, and non-table grants (should show only schema public and any
+--    owned bloom_filters large object; must return zero rows for superuser/membership flags).
+SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls, rolinherit
+FROM pg_roles WHERE rolname = 'WORKER';
+
+SELECT m.roleid::regrole AS member_of
+FROM pg_auth_members AS m
+WHERE m.member = 'WORKER'::regrole
+ORDER BY 1;
+
+-- 3. Large-object access on the active blocked_torrents filter (read-only metadata check; does not
+--    open or modify the large object).
+SELECT bf.key, bf.oid, pg_get_userbyid(lo.lomowner) AS lo_owner,
+       has_largeobject_privilege('WORKER', bf.oid, 'SELECT') AS can_select,
+       has_largeobject_privilege('WORKER', bf.oid, 'UPDATE') AS can_update
+FROM public.bloom_filters AS bf
+LEFT JOIN pg_largeobject_metadata AS lo ON lo.oid = bf.oid
+WHERE bf.key = 'blocked_torrents';
 ```
 
-It leaves out what the role may do as a member of another role, and what everybody may do.
+See `bitmagnet-queue/CONTRACT.md` for the companion drift audit covering `process_torrent_batch.sql`,
+ordinary producers, authorized `due_now` callers, `PUBLIC` revocations, and `SECURITY DEFINER`
+`search_path` checks.
 
 ## Milestone 1: write-set materialization
 

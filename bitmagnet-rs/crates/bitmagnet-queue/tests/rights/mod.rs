@@ -1,6 +1,51 @@
 //! Whether roles have the rights in the database that a program needs, and no others.
 
+use std::collections::BTreeSet;
+
 use sqlx::{AssertSqlSafe, PgConnection};
+
+/// Effective grants on tables, columns and functions for `roles`, in the canonical
+/// `GRANT`/`REVOKE` form returned by `testdata/roles/rights.sql`.
+pub(crate) async fn effective_grants(
+    connection: &mut PgConnection,
+    roles: &[&str],
+) -> Vec<(String, String)> {
+    sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
+        .bind(roles)
+        .bind(None::<&str>)
+        .fetch_all(connection)
+        .await
+        .unwrap()
+}
+
+/// Asserts that `roles` hold the exact effective grants in `expected` (no missing grants
+/// and no extra disallowed grants) on the freshly migrated database.
+pub(crate) async fn assert_exact_grants(
+    connection: &mut PgConnection,
+    roles: &[&str],
+    expected: &[(&str, &str)],
+) {
+    let actual: BTreeSet<(String, String)> = effective_grants(connection, roles)
+        .await
+        .into_iter()
+        .collect();
+    let expected: BTreeSet<(String, String)> = expected
+        .iter()
+        .map(|(grant, role)| ((*grant).to_owned(), (*role).to_owned()))
+        .collect();
+    let missing: Vec<String> = expected
+        .difference(&actual)
+        .map(|(grant, role)| format!("{grant} TO {role}"))
+        .collect();
+    let extra: Vec<String> = actual
+        .difference(&expected)
+        .map(|(grant, role)| format!("{grant} TO {role}"))
+        .collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "effective grants mismatch for {roles:?}: missing={missing:?}, extra={extra:?}"
+    );
+}
 
 /// Takes the rights of `roles` on tables, columns and functions away, one at a time, and lets the
 /// program do its work without it. Returns how many there are, and those that nobody misses.
@@ -12,13 +57,7 @@ pub(crate) async fn needless_rights(
     roles: &[&str],
     mut work: impl AsyncFnMut(&mut PgConnection) -> Result<(), sqlx::Error>,
 ) -> (usize, Vec<String>) {
-    let rights: Vec<(String, String)> =
-        sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
-            .bind(roles)
-            .bind(None::<&str>)
-            .fetch_all(&mut *connection)
-            .await
-            .unwrap();
+    let rights = effective_grants(&mut *connection, roles).await;
     let mut needless = Vec::new();
     for (right, role) in &rights {
         let right = format!("{right} FROM {role}");

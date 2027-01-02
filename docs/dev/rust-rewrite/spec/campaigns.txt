@@ -2098,6 +2098,7 @@ test queue_pg::lost_claims::the_cleanup_removes_the_notes_of_jobs_that_are_gone 
 test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
 test queue_pg::lost_claims::a_custom_queue_uses_the_rights_of_its_caller  ok
 test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
+test queue_pg::rights::real_producer_and_due_now_roles_enforce_queue_boundaries  ok
 test queue_pg::rights::the_batch_settlement_boundary_enforces_legal_retry_transitions  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::a_saved_sighting_outlives_the_stages  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::only_an_answered_commit_releases_the_scrape  ok
