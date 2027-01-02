@@ -197,7 +197,8 @@ impl<'a> Prepared<'a> {
         &self.jobs
     }
 
-    pub(crate) fn inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
+    /// Inserts for `torrents` and the dependent tables guarded by the `Torrents` lock.
+    pub(crate) fn torrent_inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
         let (many, few) = (
             PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
             PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
@@ -214,8 +215,22 @@ impl<'a> Prepared<'a> {
                 many,
                 build_summaries_query,
             ))
-            .chain(inserts(SOURCES, &self.torrents, many, build_sources_query))
             .chain(inserts(PIECES, &self.pieces, few, build_pieces_query))
+    }
+
+    /// Inserts for `torrents_torrent_sources`, guarded by the `Sources` lock.
+    pub(crate) fn source_inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
+        inserts(
+            SOURCES,
+            &self.torrents,
+            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
+            build_sources_query,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
+        self.torrent_inserts().chain(self.source_inserts())
     }
 }
 
@@ -1108,7 +1123,7 @@ mod tests {
         let batch = [valid_blob_only];
         let prepared = Prepared::of_in_mode(&batch, FileListWriteMode::BlobOnly).unwrap();
         let tables: Vec<_> = prepared.inserts().map(|insert| insert.table).collect();
-        assert_eq!(tables, [TORRENTS, SUMMARIES, SOURCES, PIECES]);
+        assert_eq!(tables, [TORRENTS, SUMMARIES, PIECES, SOURCES]);
     }
 
     #[test]
@@ -1248,10 +1263,11 @@ mod tests {
         let mut expected: Vec<_> = many
             .map(|(first, rows, binds)| (TORRENTS, first, rows, binds))
             .into();
-        for (table, binds) in [(FILES, 4), (SUMMARIES, 9), (SOURCES, 2)] {
+        for (table, binds) in [(FILES, 4), (SUMMARIES, 9)] {
             expected.extend([(table, 0, 100, binds), (table, 100, 1, binds)]);
         }
         expected.extend((0..11).map(|n| (PIECES, 10 * n, if n < 10 { 10 } else { 1 }, 3)));
+        expected.extend([(SOURCES, 0, 100, 2), (SOURCES, 100, 1, 2)]);
         let mut inserts = prepared.inserts();
         for (table, first, rows, binds) in expected {
             let insert = inserts.next().expect("one more statement");

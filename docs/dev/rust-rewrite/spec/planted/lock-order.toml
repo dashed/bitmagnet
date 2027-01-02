@@ -4,6 +4,12 @@
 [programs.order]
 cargo = "-p bitmagnet-lock-order --lib"
 
+[programs.queue]
+cargo = "-p bitmagnet-queue --lib"
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
 [programs.write]
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
@@ -67,6 +73,52 @@ edits = [
 ]
 caught_by = [
   { program = "write", refused = "type annotations needed" },
+]
+
+[[bugs]]
+name = "a resting claim waits for a claim again"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "            let with_jobs = claim\n                .step(place::Jobs, async move |mut tx, ()| {", new = "            let claim = match claim.step(place::Claim, async |_, ()| Ok::<_, QueuePgError>(())).await { Ok(c) => c, Err(e) => return ClaimEnd::Failed(e) };\n            let with_jobs = claim\n                .step(place::Jobs, async move |mut tx, ()| {" },
+]
+caught_by = [
+  { program = "queue", refused = "a transaction that has got to `bitmagnet_db::place::Claim` can't wait for `bitmagnet_db::place::Claim` any more" },
+]
+
+[[bugs]]
+name = "the crawler writes sources before torrents"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+            let write = write
+                .without_a_job(Torrents, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.torrent_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents"))?;
+            let write = write
+                .without_a_job(Sources, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.source_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents_torrent_sources"))?;
+""", new = """
+            let write = write
+                .without_a_job(Sources, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.source_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents_torrent_sources"))?;
+            let write = write
+                .without_a_job(Torrents, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.torrent_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents"))?;
+""" },
+]
+caught_by = [
+  { program = "crawler", refused = "a transaction that has got to `Sources` can't wait for `bitmagnet_db::place::Torrents` any more" },
 ]
 
 [[bugs]]

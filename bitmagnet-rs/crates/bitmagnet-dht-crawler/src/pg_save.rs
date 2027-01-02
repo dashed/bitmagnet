@@ -215,7 +215,8 @@ mod transaction {
     use std::time::Duration;
 
     use bitmagnet_blocking::{blocked_until_the_end, BlockError};
-    use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave};
+    use bitmagnet_db::place::{Filter, Jobs, Place, Sources, Torrents};
+    use bitmagnet_db::{BoundedError, CanSave, Commit, CommitError, OpenTransaction, Write};
     use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{ensure_jobs_statement, QueueJob};
     use sqlx::postgres::PgRow;
@@ -236,16 +237,77 @@ mod transaction {
 
     #[must_use]
     pub(super) struct NeedsJobs<'a> {
-        transaction: BoundedTransaction,
+        write: Write<Filter>,
         jobs: &'a [QueueJob],
         work_until: Instant,
         limits: PgSaveLimits,
     }
 
     #[must_use]
-    pub(super) struct Ready<T> {
-        transaction: BoundedTransaction<T>,
+    pub(super) struct Ready<At: Place, T> {
+        write: Write<At, T>,
         within: Duration,
+    }
+
+    enum InsertStepError {
+        Save(PgSaveError),
+        TimedOut(BoundedError),
+    }
+
+    impl From<BoundedError> for InsertStepError {
+        fn from(error: BoundedError) -> Self {
+            Self::TimedOut(error)
+        }
+    }
+
+    impl InsertStepError {
+        fn into_save_error(self, table: &'static str) -> PgSaveError {
+            match self {
+                Self::Save(error) => error,
+                Self::TimedOut(source) => PgSaveError::Insert {
+                    table,
+                    rows: 0..0,
+                    source,
+                },
+            }
+        }
+    }
+
+    enum FilterStepError {
+        Blocked(BTreeSet<InfoHash>),
+        Save(PgSaveError),
+    }
+
+    impl From<BoundedError> for FilterStepError {
+        fn from(error: BoundedError) -> Self {
+            Self::Save(PgSaveError::Filter(error.into()))
+        }
+    }
+
+    impl From<BlockError> for FilterStepError {
+        fn from(error: BlockError) -> Self {
+            Self::Save(PgSaveError::Filter(error))
+        }
+    }
+
+    async fn run_inserts(
+        tx: &mut OpenTransaction<'_>,
+        inserts: impl IntoIterator<Item = Insert>,
+        work_until: Instant,
+        work: Duration,
+    ) -> Result<(), InsertStepError> {
+        for mut insert in inserts {
+            in_time(work_until, work).map_err(InsertStepError::Save)?;
+            let query = insert.query.build().persistent(false);
+            tx.execute(query).await.map_err(|source| {
+                InsertStepError::Save(PgSaveError::Insert {
+                    table: insert.table,
+                    rows: insert.rows,
+                    source,
+                })
+            })?;
+        }
+        Ok(())
     }
 
     /// Saves batches, each try in a transaction of its own.
@@ -275,22 +337,22 @@ mod transaction {
         /// The transaction, and until when its statements may take.
         ///
         /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
-        async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
+        async fn begin(&self) -> Result<(Write, Instant), PgSaveError> {
             let PgSaveLimits { work, lock, answer } = self.limits;
             // One `answer` is for the connection, and one for the last statement.
             let begun_until = Instant::now() + answer;
             let until = begun_until + work + answer;
             let begun = async {
-                BoundedTransaction::begin(&self.pool, until)
+                Write::begin(&self.pool, until)
                     .await?
                     .with_limits(work, lock)
                     .await
             };
             let begun = timeout_at(begun_until, begun).await;
-            let transaction = begun
+            let write = begun
                 .unwrap_or(Err(BoundedError::TimedOut))
                 .map_err(PgSaveError::Begin)?;
-            Ok((transaction, (Instant::now() + work).min(until - answer)))
+            Ok((write, (Instant::now() + work).min(until - answer)))
         }
 
         /// Write every row, then check all the names while holding the locks.
@@ -298,43 +360,43 @@ mod transaction {
             &self,
             batch: &'a Prepared<'_>,
         ) -> Result<Attempt<'a>, PgSaveError> {
-            let inserts = batch.inserts();
             let names = batch.names();
             let jobs = batch.jobs();
             // PostgreSQL has a limit for each statement, and none for all of them.
-            let (mut transaction, work_until) = self.begin().await?;
+            let (write, work_until) = self.begin().await?;
             let work = self.limits.work;
-            for mut insert in inserts {
-                in_time(work_until, work)?;
-                let query = insert.query.build().persistent(false);
-                transaction =
-                    transaction
-                        .execute(query)
-                        .await
-                        .map_err(|source| PgSaveError::Insert {
-                            table: insert.table,
-                            rows: insert.rows,
-                            source,
-                        })?;
-            }
-            in_time(work_until, work)?;
-            // Ask after writing the torrents and before touching jobs. See the lock order in
-            // `lock_order.spock` and the deletion race in `blocked_while_saving.spock`.
-            let answered = transaction
-                .work::<_, BlockError>(move |transaction| {
-                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+            let write = write
+                .without_a_job(Torrents, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.torrent_inserts(), work_until, work).await
                 })
-                .await?;
-            let none = |blocked: BTreeSet<_>| match blocked.is_empty() {
-                true => Ok(()),
-                false => Err(blocked),
-            };
-            let transaction = match answered.check(none).await {
-                Ok(transaction) => transaction,
-                Err(blocked) => return Ok(Attempt::Blocked(blocked)),
+                .await
+                .map_err(|error| error.into_save_error("torrents"))?;
+            let write = write
+                .without_a_job(Sources, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.source_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents_torrent_sources"))?;
+            in_time(work_until, work)?;
+            // Ask after writing the torrents and sources and before touching jobs. See the lock
+            // order in `lock_order.spock` and the deletion race in `blocked_while_saving.spock`.
+            let checked = write
+                .step(Filter, async move |tx, ()| {
+                    let blocked = blocked_until_the_end(tx, &names).await?;
+                    if blocked.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(FilterStepError::Blocked(blocked))
+                    }
+                })
+                .await;
+            let write = match checked {
+                Ok(write) => write,
+                Err(FilterStepError::Blocked(blocked)) => return Ok(Attempt::Blocked(blocked)),
+                Err(FilterStepError::Save(error)) => return Err(error),
             };
             Ok(Attempt::NeedsJobs(NeedsJobs {
-                transaction,
+                write,
                 jobs,
                 work_until,
                 limits: self.limits,
@@ -345,15 +407,17 @@ mod transaction {
         pub(super) async fn scrape(
             &self,
             scrape: &Scrape,
-        ) -> Result<Ready<Vec<PgRow>>, PgSaveError> {
+        ) -> Result<Ready<Sources, Vec<PgRow>>, PgSaveError> {
             let Insert {
                 table,
                 rows,
                 mut query,
             } = scrape.insert();
-            let (transaction, _) = self.begin().await?;
-            let transaction = transaction
-                .fetch_all(query.build().persistent(false))
+            let (write, _) = self.begin().await?;
+            let write = write
+                .without_a_job(Sources, async move |mut tx, ()| {
+                    tx.fetch_all(query.build().persistent(false)).await
+                })
                 .await
                 .map_err(|source| PgSaveError::Insert {
                     table,
@@ -361,7 +425,7 @@ mod transaction {
                     source,
                 })?;
             Ok(Ready {
-                transaction,
+                write,
                 within: self.limits.answer,
             })
         }
@@ -375,31 +439,40 @@ mod transaction {
     }
 
     impl NeedsJobs<'_> {
-        pub(super) async fn enqueue(self) -> Result<Ready<()>, PgSaveError> {
+        pub(super) async fn enqueue(self) -> Result<Ready<Jobs, ()>, PgSaveError> {
             let Self {
-                transaction,
+                write,
                 jobs,
                 work_until,
                 limits,
             } = self;
             in_time(work_until, limits.work)?;
             let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-            let transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+            let write = write
+                .step(Jobs, async move |mut tx, ()| tx.execute(jobs).await)
+                .await
+                .map_err(PgSaveError::Jobs)?;
             Ok(Ready {
-                transaction,
+                write,
                 within: limits.answer,
             })
         }
     }
 
-    impl<T> Ready<T> {
+    impl<At: Place, T> Ready<At, T> {
         pub(super) async fn commit(self) -> Result<T, PgSaveError> {
-            let Self {
-                transaction,
-                within,
-            } = self;
-            let committed = transaction.within(within).commit().await;
-            committed.map_err(|source| PgSaveError::Commit { within, source })
+            let Self { write, within } = self;
+            match write.within(within).commit().await {
+                Commit::Done(value) => Ok(value),
+                Commit::RolledBack(error) => Err(PgSaveError::Commit {
+                    within,
+                    source: CommitError::RolledBack(error),
+                }),
+                Commit::Unknown(error) => Err(PgSaveError::Commit {
+                    within,
+                    source: CommitError::Unknown(error),
+                }),
+            }
         }
     }
 }

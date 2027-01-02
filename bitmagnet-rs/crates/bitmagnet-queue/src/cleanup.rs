@@ -7,7 +7,8 @@
 
 use std::time::{Duration, SystemTime};
 
-use bitmagnet_db::{BoundedError, BoundedTransaction, CommitError};
+use bitmagnet_db::place::Jobs;
+use bitmagnet_db::{BoundedError, Commit, CommitError, Write};
 use prometheus::{Gauge, IntCounter, IntCounterVec, Opts, Registry};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row as _};
@@ -180,14 +181,20 @@ impl BatchError {
 
 /// The function chooses the jobs, as the worker's role may not `DELETE`.
 async fn delete_batch(pool: &PgPool, until: Instant) -> Result<Batch, BatchError> {
-    let rows = BoundedTransaction::begin(pool, until)
+    let write = Write::begin(pool, until)
         .await?
-        .fetch_all(sqlx::query(
-            "SELECT deleted, more, oldest_overdue_seconds FROM public.queue_delete_overdue_jobs()",
-        ))
-        .await?
-        .commit()
+        .step(Jobs, async |mut tx, ()| {
+            tx.fetch_all(sqlx::query(
+                "SELECT deleted, more, oldest_overdue_seconds FROM public.queue_delete_overdue_jobs()",
+            ))
+            .await
+        })
         .await?;
+    let rows = match write.commit().await {
+        Commit::Done(rows) => rows,
+        Commit::RolledBack(error) => return Err(CommitError::RolledBack(error).into()),
+        Commit::Unknown(error) => return Err(CommitError::Unknown(error).into()),
+    };
     read_batch(&rows).map_err(BatchError::Unreadable)
 }
 

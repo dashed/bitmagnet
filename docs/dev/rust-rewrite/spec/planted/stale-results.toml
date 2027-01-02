@@ -135,26 +135,28 @@ name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-                if !children.is_empty() {
-                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
-                }
-                // A pause keeps how often there was one.
-                if !matches!(settlement, Settlement::Pause { .. }) {
-                    tx.execute(forget(self.settle.notes, id)).await?;
-                }
-                tx.execute(statement).await?;
+                    if !children.is_empty() {
+                        tx.execute(ensure_jobs_beside_claim(children, &fingerprint)?).await?;
+                    }
 """, new = """
-                // A pause keeps how often there was one.
-                if !matches!(settlement, Settlement::Pause { .. }) {
-                    tx.execute(forget(self.settle.notes, id)).await?;
-                }
-                tx.execute(statement).await?;
-                for sql in ["COMMIT", "BEGIN"] {
-                    sqlx::query(sql).execute(&mut *tx).await?;
-                }
-                if !children.is_empty() {
-                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
-                }
+                    let _ = children;
+""" },
+  { old = """
+                        tx.execute(statement).await?;
+                        Ok((settlement, (error, instead)))
+""", new = """
+                        tx.execute(statement).await?;
+                        for sql in ["COMMIT", "BEGIN"] {
+                            sqlx::query(sql).execute(&mut *tx).await?;
+                        }
+                        let children = match &instead {
+                            Instead::Split(jobs) => jobs.as_slice(),
+                            Instead::Batch { .. } | Instead::Nothing => &[],
+                        };
+                        if !children.is_empty() {
+                            tx.execute(ensure_jobs_beside_claim(children, &fingerprint)?).await?;
+                        }
+                        Ok((settlement, (error, instead)))
 """ },
 ]
 caught_by = [
@@ -166,13 +168,13 @@ name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-                if !children.is_empty() {
-                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
-                }
+                    if !children.is_empty() {
+                        tx.execute(ensure_jobs_beside_claim(children, &fingerprint)?).await?;
+                    }
 """, new = """
-                for child in children {
-                    crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
-                }
+                    for child in children {
+                        crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
+                    }
 """ },
 ]
 caught_by = [
