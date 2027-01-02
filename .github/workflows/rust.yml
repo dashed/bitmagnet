@@ -315,7 +315,7 @@ jobs:
     name: live-PG search queries (against Go's fixtures, with index backfills)
     if: (!inputs.jobs || contains(inputs.jobs, ',test-search-pg,'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 4.7
+    timeout-minutes: 20 # the longest took 10.0
     services:
       postgres:
         image: postgres:16-alpine
@@ -395,6 +395,9 @@ jobs:
       - name: Refine search results from PostgreSQL
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
+      - name: Inventory storage and run deterministic smoke benchmark against disposable PostgreSQL (#795)
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-storage-bench --test storage_bench_pg -- --ignored --test-threads=1
       - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

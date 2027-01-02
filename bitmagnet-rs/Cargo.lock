@@ -1617,6 +1617,34 @@ name = "bitmagnet-stage-places"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-storage-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitmagnet-blocking",
+ "bitmagnet-db",
+ "bitmagnet-dht",
+ "bitmagnet-dht-crawler",
+ "bitmagnet-fts",
+ "bitmagnet-model",
+ "bitmagnet-processor",
+ "chrono",
+ "clap",
+ "fastrand",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "bitmagnet-tape"
 version = "0.1.0"
 dependencies = [
