@@ -2866,6 +2866,23 @@ theorem Bitmagnet.StorageOpt.FileFilter.triState_no_sound                       
 theorem Bitmagnet.StorageOpt.FileFilter.triState_no_unnecessary_fallback                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.StorageOpt.FileFilter.triState_yes_sound                                  Classical.choice, Quot.sound, propext
 
+theorem Bitmagnet.StorageOpt.TextProjection.addField_cross_field_gap                        Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.addField_preserves_existing                     no axioms
+theorem Bitmagnet.StorageOpt.TextProjection.addField_within_field_adjacent                  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.addTextBounded_budget_bounds                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.addTextBounded_nonpositive_budget_noop          propext
+theorem Bitmagnet.StorageOpt.TextProjection.addTextBounded_prefix_cutoff                    Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.addTextBounded_preserves_existing               no axioms
+theorem Bitmagnet.StorageOpt.TextProjection.addTextsBounded_budget_bounds                   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.addTextsBounded_preserves_existing              no axioms
+theorem Bitmagnet.StorageOpt.TextProjection.appendTokensBounded_all_weight                  propext
+theorem Bitmagnet.StorageOpt.TextProjection.appendTokens_all_weight                         propext
+theorem Bitmagnet.StorageOpt.TextProjection.budget_reorder_or_drop_diverges                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.projectRow_preserves_base                       no axioms
+theorem Bitmagnet.StorageOpt.TextProjection.projectRow_preserves_high_priority              no axioms
+theorem Bitmagnet.StorageOpt.TextProjection.strip_positions_breaks_phrase_and_rank_cd       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.TextProjection.ts_rank_not_order_equivalent_to_ts_rank_cd      Classical.choice, Quot.sound, propext
+
 # The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests, seed 20261224
     reached a chunk is over its size; a full page is taken
