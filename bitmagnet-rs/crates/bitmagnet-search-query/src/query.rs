@@ -53,7 +53,7 @@ impl HydrateOptions {
     /// True when heavyweight `torrents.files_data` blobs are deferred and NOT
     /// projected in the hydration query (ordinary search pages).
     #[must_use]
-    pub const fn is_deferred(self) -> bool {
+    pub(crate) const fn is_deferred(self) -> bool {
         !self.files_data
     }
 }
