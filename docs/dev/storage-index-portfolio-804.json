@@ -21,8 +21,24 @@
       "migration": "migrations/00001_init.sql",
       "migration_line": 20,
       "blocks_hot_on_scrape": false,
-      "roles": ["dht_crawler", "api_import", "api_changes", "process_torrent", "api_read", "go_legacy"],
-      "workload_roles": ["primary_key", "on_conflict_target", "fk_target", "first_save", "import", "batch_lookup", "deletion", "recovery_keyset_cursor"],
+      "roles": [
+        "dht_crawler",
+        "api_import",
+        "api_changes",
+        "process_torrent",
+        "api_read",
+        "go_legacy"
+      ],
+      "workload_roles": [
+        "primary_key",
+        "on_conflict_target",
+        "fk_target",
+        "first_save",
+        "import",
+        "batch_lookup",
+        "deletion",
+        "recovery_keyset_cursor"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
         "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs",
@@ -208,8 +224,23 @@
       "migration": "migrations/00001_init.sql",
       "migration_line": 57,
       "blocks_hot_on_scrape": false,
-      "roles": ["dht_crawler", "api_import", "api_changes", "process_torrent", "api_read", "go_legacy"],
-      "workload_roles": ["primary_key", "on_conflict_target", "first_save", "rescrape", "import", "batch_lookup", "fk_cascade_torrent_sources"],
+      "roles": [
+        "dht_crawler",
+        "api_import",
+        "api_changes",
+        "process_torrent",
+        "api_read",
+        "go_legacy"
+      ],
+      "workload_roles": [
+        "primary_key",
+        "on_conflict_target",
+        "first_save",
+        "rescrape",
+        "import",
+        "batch_lookup",
+        "fk_cascade_torrent_sources"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
         "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs",
@@ -231,8 +262,19 @@
       "migration": "migrations/00001_init.sql",
       "migration_line": 59,
       "blocks_hot_on_scrape": false,
-      "roles": ["dht_crawler", "api_changes", "process_torrent", "api_read", "go_legacy"],
-      "workload_roles": ["fk_cascade", "batch_lookup", "deletion", "search_filter"],
+      "roles": [
+        "dht_crawler",
+        "api_changes",
+        "process_torrent",
+        "api_read",
+        "go_legacy"
+      ],
+      "workload_roles": [
+        "fk_cascade",
+        "batch_lookup",
+        "deletion",
+        "search_filter"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs",
         "bitmagnet-rs/crates/bitmagnet-processor/src/writer_load.rs",
@@ -320,9 +362,7 @@
       "blocks_hot_on_scrape": true,
       "roles": ["dht_crawler", "api_import", "go_legacy"],
       "workload_roles": ["metrics"],
-      "callers": [
-        "internal/metrics/torrentmetrics/client.go"
-      ],
+      "callers": ["internal/metrics/torrentmetrics/client.go"],
       "notes": "SUBTLE HOT-UPDATE BLOCKER: used only by Go torrentMetrics dashboard (WHERE updated_at >= ...), NOT by triage or search followers. Because rescrapes update old heap rows in-place, physical correlation breaks so BRIN is UNSOUND. Dropping it (with metrics-rollup trade-off) or splitting volatile scrape state unlocks 100% HOT updates on scrape."
     },
     {
@@ -337,7 +377,12 @@
       "migration_line": 190,
       "blocks_hot_on_scrape": false,
       "roles": ["process_torrent", "api_read", "go_legacy"],
-      "workload_roles": ["primary_key", "on_conflict_target", "batch_lookup", "ordered_lookup"],
+      "workload_roles": [
+        "primary_key",
+        "on_conflict_target",
+        "batch_lookup",
+        "ordered_lookup"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs",
         "bitmagnet-rs/crates/bitmagnet-search-query/src/query.rs",
@@ -358,7 +403,13 @@
       "migration_line": 214,
       "blocks_hot_on_scrape": false,
       "roles": ["process_torrent", "api_changes", "api_read", "go_legacy"],
-      "workload_roles": ["unique_constraint", "fk_cascade", "batch_lookup", "deletion", "ordered_lookup"],
+      "workload_roles": [
+        "unique_constraint",
+        "fk_cascade",
+        "batch_lookup",
+        "deletion",
+        "ordered_lookup"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-processor/src/load.rs",
         "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs",
@@ -416,9 +467,7 @@
       "blocks_hot_on_scrape": false,
       "roles": ["api_read", "go_legacy"],
       "workload_roles": ["rare_admin"],
-      "callers": [
-        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"
-      ],
+      "callers": ["bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"],
       "notes": "CanonicalIdentifier queries (content_source, content_id) via composite index; ContentCollection only checks content_id IS NOT NULL. Partial WHERE content_id IS NOT NULL or drop candidate in P2."
     },
     {
@@ -529,9 +578,7 @@
       "blocks_hot_on_scrape": false,
       "roles": ["api_read", "go_legacy"],
       "workload_roles": ["search_filter"],
-      "callers": [
-        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"
-      ],
+      "callers": ["bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"],
       "notes": "Overwhelmingly NULL (>99% of rows). Partial index WHERE video_3d IS NOT NULL serves Video3DIn at <1% of current size."
     },
     {
@@ -770,7 +817,12 @@
       "migration_line": 8,
       "blocks_hot_on_scrape": false,
       "roles": ["dht_crawler", "api_read", "go_legacy"],
-      "workload_roles": ["primary_key", "on_conflict_target", "fk_cascade", "batch_lookup"],
+      "workload_roles": [
+        "primary_key",
+        "on_conflict_target",
+        "fk_cascade",
+        "batch_lookup"
+      ],
       "callers": [
         "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
         "bitmagnet-rs/crates/bitmagnet-search-query/src/files.rs",
@@ -1008,7 +1060,9 @@
       "drop_indexes": [],
       "add_indexes": [],
       "expected_hot_updates_on_scrape": false,
-      "expected_regressions": ["None (retains 7 unused/duplicate indexes and blocks HOT updates on torrents_torrent_sources)."]
+      "expected_regressions": [
+        "None (retains 7 unused/duplicate indexes and blocks HOT updates on torrents_torrent_sources)."
+      ]
     },
     {
       "id": "P1_conservative_safe_drops",
@@ -1233,7 +1287,11 @@
       "description": "Drops torrents_torrent_sources_pkey without replacement",
       "drop_indexes": ["torrents_torrent_sources_pkey"],
       "add_indexes": [],
-      "expected_rejected_obligations": ["pk_sources", "on_conflict_sources_scrape", "on_conflict_sources_import"]
+      "expected_rejected_obligations": [
+        "pk_sources",
+        "on_conflict_sources_scrape",
+        "on_conflict_sources_import"
+      ]
     },
     {
       "id": "invalid_drop_sources_info_hash_under_source_first_pk",
@@ -1271,7 +1329,9 @@
       "description": "Drops torrent_contents_seeders_coalesce_idx while keeping raw torrent_contents_seeders_idx",
       "drop_indexes": ["torrent_contents_seeders_coalesce_idx"],
       "add_indexes": [],
-      "expected_rejected_obligations": ["ordered_lookup_torrent_contents_seeders_coalesce"]
+      "expected_rejected_obligations": [
+        "ordered_lookup_torrent_contents_seeders_coalesce"
+      ]
     },
     {
       "id": "invalid_brin_on_mutable_source_updated_at",
@@ -1288,7 +1348,9 @@
           "predicate": null
         }
       ],
-      "expected_rejected_obligations": ["brin_correlation_no_mutable_updated_at"]
+      "expected_rejected_obligations": [
+        "brin_correlation_no_mutable_updated_at"
+      ]
     },
     {
       "id": "invalid_drop_jsonb_extensions_gin",
@@ -1300,9 +1362,14 @@
     {
       "id": "invalid_drop_torrent_contents_unique_constraint",
       "description": "Drops torrent_contents unique identity constraint (also sole leading info_hash index)",
-      "drop_indexes": ["torrent_contents_info_hash_content_type_content_source_conten_key"],
+      "drop_indexes": [
+        "torrent_contents_info_hash_content_type_content_source_conten_key"
+      ],
       "add_indexes": [],
-      "expected_rejected_obligations": ["unique_torrent_contents_identity", "fk_cascade_torrent_contents_info_hash"]
+      "expected_rejected_obligations": [
+        "unique_torrent_contents_identity",
+        "fk_cascade_torrent_contents_info_hash"
+      ]
     }
   ]
 }
