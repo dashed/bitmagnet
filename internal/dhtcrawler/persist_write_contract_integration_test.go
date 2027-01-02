@@ -307,8 +307,8 @@ func TestPersistBlobDurabilityDualWriteAndBlobOnly(t *testing.T) {
 		makeItem(replaceHash, "must-not-overwrite", "video.mkv"),
 		makeItem(siblingHash, "healthy-sibling", "audio.flac"),
 	}))
-	assert.Equal(t, 1.0, testutil.ToFloat64(blobOnly.torrentsDropped.WithLabelValues("blob_encoding_failed")))
-	assert.Equal(t, 1.0, testutil.ToFloat64(blobOnly.persistedTotal.WithLabelValues("Torrent")))
+	assert.InDelta(t, 1.0, testutil.ToFloat64(blobOnly.torrentsDropped.WithLabelValues("blob_encoding_failed")), 1e-9)
+	assert.InDelta(t, 1.0, testutil.ToFloat64(blobOnly.persistedTotal.WithLabelValues("Torrent")), 1e-9)
 
 	var untouched model.Torrent
 	require.NoError(t, db.Where("info_hash = ?", replaceHash[:]).First(&untouched).Error)

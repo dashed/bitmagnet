@@ -339,7 +339,7 @@ type recordingConnPool struct {
 	rowsMock   sqlmock.Sqlmock
 }
 
-func (p *recordingConnPool) PrepareContext(context.Context, string) (*sql.Stmt, error) {
+func (*recordingConnPool) PrepareContext(context.Context, string) (*sql.Stmt, error) {
 	return nil, errors.New("unexpected PrepareContext")
 }
 
@@ -486,8 +486,8 @@ func TestPersistTorrentBatchBlobOnlyRefusesFailedAndPreservesSiblingWithoutTorre
 	assert.True(t, sawSources, "expected torrents_torrent_sources insert for healthy sibling")
 	assert.True(t, sawJobs, "expected same-tx ensure_process_torrent_jobs call")
 
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.persistedTotal.WithLabelValues("Torrent")))
-	assert.Equal(t, 1.0, testutil.ToFloat64(c.torrentsDropped.WithLabelValues("blob_encoding_failed")))
+	assert.InDelta(t, 1.0, testutil.ToFloat64(c.persistedTotal.WithLabelValues("Torrent")), 1e-9)
+	assert.InDelta(t, 1.0, testutil.ToFloat64(c.torrentsDropped.WithLabelValues("blob_encoding_failed")), 1e-9)
 
 	select {
 	case scraped := <-scrapedCh:
