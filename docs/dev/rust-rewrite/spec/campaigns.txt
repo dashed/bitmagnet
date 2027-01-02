@@ -1070,6 +1070,14 @@ model torrent_files_retirement::bug_skips_peak_overlap_check            invarian
 model torrent_files_retirement::bug_rollback_past_boundary              invariant State::no_rollback_past_boundary
 model torrent_files_retirement::bug_never_retires                       property State::reaches_retired
 
+model internal_key_migration::migration_lifecycle                       ok
+model internal_key_migration::migration_progress                        ok in only 84 states
+model internal_key_migration::bug_reuses_surrogate_after_delete         invariant State::no_surrogate_reuse
+model internal_key_migration::bug_hash_only_key_collapse                invariant State::no_hash_only_collapse
+model internal_key_migration::bug_stale_mapping_served_to_reader        invariant State::no_stale_mapping_served
+model internal_key_migration::bug_sequence_wrap_collision               invariant State::no_sequence_wrap
+model internal_key_migration::bug_mixed_binary_bypass                   invariant State::no_mixed_binary_mismatch
+
 model search_route::one_search                                            ok
 model search_route::one_file_search                                       ok
 model search_route::two_searches                                          ok
@@ -1346,6 +1354,14 @@ chart torrent_files_retirement/bug_skips_final_validation      invariant NoUnsaf
 chart torrent_files_retirement/bug_skips_peak_overlap_check    invariant NoUnsafeRetirement
 chart torrent_files_retirement/bug_rollback_past_boundary      invariant NoRollbackPastBoundary
 chart torrent_files_retirement/bug_never_retires               liveness ReachesRetired
+
+chart internal_key_migration/migration_lifecycle               ok
+chart internal_key_migration/migration_progress                ok
+chart internal_key_migration/bug_reuses_surrogate_after_delete invariant NoSurrogateReuse
+chart internal_key_migration/bug_hash_only_key_collapse        invariant NoHashOnlyCollapse
+chart internal_key_migration/bug_stale_mapping_served_to_reader invariant NoStaleMappingServed
+chart internal_key_migration/bug_sequence_wrap_collision       invariant NoSequenceWrap
+chart internal_key_migration/bug_mixed_binary_bypass           invariant NoMixedBinaryMismatch
 
 [drive-pg]
 
@@ -2914,6 +2930,23 @@ theorem Bitmagnet.StorageOpt.FileFilter.triState_fallback_exact                 
 theorem Bitmagnet.StorageOpt.FileFilter.triState_no_sound                                   Classical.choice, Quot.sound, propext
 theorem Bitmagnet.StorageOpt.FileFilter.triState_no_unnecessary_fallback                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.StorageOpt.FileFilter.triState_yes_sound                                  Classical.choice, Quot.sound, propext
+
+theorem Bitmagnet.StorageOpt.InternalKeys.compactKey_injective                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.compactKey_preserves_conflict                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.compactKey_preserves_multi_classification         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.compactKey_preserves_public_id                    Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.compactKey_round_trip                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.compact_preserves_public_keyset_order             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.deleteHash_preserves_valid                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.delete_recreate_fresh_surrogate_id                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.encodeHex_injective                               Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.hash_only_collapses_distinct_content_rows         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.i32_sequence_exhausts_under_churn                 Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.insertOrGet_preserves_valid                       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.publicContentId_injective                         Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.storeValid_empty                                  no axioms
+theorem Bitmagnet.StorageOpt.InternalKeys.storeValid_round_trip                             Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.InternalKeys.surrogate_order_breaks_public_tie_break           Classical.choice, Quot.sound, propext
 
 theorem Bitmagnet.StorageOpt.ParetoMinimax.branch_and_bound_pareto_pruning_sound            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.StorageOpt.ParetoMinimax.branch_and_bound_pruning_sound                   Classical.choice, Quot.sound, propext

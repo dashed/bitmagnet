@@ -1,0 +1,565 @@
+// Bounded internal-key migration statechart (#808).
+//
+// Models a reversible online migration from natural keys (`BYTEA info_hash` +
+// composite `torrent_contents.id`) to an internal monotonic surrogate mapping,
+// reusing `#801` compatibility-generation fencing and `#42`-style online evolution.
+//
+// Covers:
+//   - Interrupted & resumed backfill
+//   - Stale mappings after delete/recreate
+//   - Mixed old/new binaries & DB compatibility-generation fencing
+//   - Concurrent delete/recreate & multiple classifications per torrent
+//   - Sequence exhaustion / wraparound bounds (`i32` vs monotonic guard)
+//   - Dual reads comparing natural vs internal views
+//   - Clean rollback before any destructive cutover
+//
+// Writers of modeled state:
+//   stage            : advance_to_backfill, advance_to_dual_read, advance_to_internal_active, rollback
+//   db_gen           : advance_to_dual_read (Gen 2 fence), rollback (returns to Gen 1)
+//   natural_torrents : insert_torrent, delete_torrent, mixed_binary_write
+//   natural_contents : add_classification, delete_torrent
+//   live_map         : insert_torrent, backfill_step, delete_torrent
+//   internal_contents: add_classification, backfill_step, delete_torrent
+//   retired_ids      : delete_torrent
+//   next_id          : insert_torrent, backfill_step
+
+type Hash =
+    | H1
+    | H2
+
+type ClassTag =
+    | C1
+    | C2
+
+type Stage =
+    | NaturalOnly
+    | DualWriteBackfill
+    | DualReadVerify
+    | InternalActive
+    | RolledBack
+
+const MAX_SEQ: Nat;
+const MAX_OPS: Nat;
+
+// Fault injection knobs (all false in baseline & liveness models).
+const BUG_REUSE_SURROGATE: Bool;
+const BUG_HASH_ONLY_KEY: Bool;
+const BUG_SERVE_STALE_MAPPING: Bool;
+const BUG_SEQ_WRAP: Bool;
+const BUG_MIXED_BINARY_UNFENCED: Bool;
+
+struct State {
+    stage: Stage,
+    // DB compatibility generation (1 = natural/backfill, 2 = fenced dual-read/internal).
+    db_gen: 1..=2,
+    ops: 0..=MAX_OPS,
+    // Authoritative natural state.
+    natural_torrents: Set<Hash>,
+    natural_contents: Set<(Hash, ClassTag)>,
+    // Internal surrogate mapping state: live hash -> surrogate ID (1..=MAX_SEQ).
+    live_map: Map<Hash, Nat>,
+    // Internal content rows keyed by (surrogate_id, content_key_tag) — or buggy (surrogate_id, C1) when hash-only!
+    internal_contents: Set<(Nat, ClassTag)>,
+    // Monotonic allocator and retired surrogate IDs.
+    next_id: Nat,
+    retired_ids: Set<Nat>,
+    seq_exhausted: Bool,
+    // Backfill interruption & dual-read verification state.
+    backfill_paused: Bool,
+    dual_read_verified: Bool,
+    // Reader cache holding a previously observed (surrogate_id, hash) pair that may become stale.
+    reader_cache: Option<(Nat, Hash)>,
+    // Violation latches for exact shortest-path detection.
+    #reused_surrogate: Bool,
+    #hash_only_collapsed: Bool,
+    #served_stale_mapping: Bool,
+    #seq_wrapped: Bool,
+    #mixed_binary_diverged: Bool,
+    #rollback_corrupted: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            stage: NaturalOnly,
+            db_gen: 1,
+            ops: 0,
+            natural_torrents: {H1},
+            natural_contents: {(H1, C1)},
+            live_map: {},
+            internal_contents: {},
+            next_id: 1,
+            retired_ids: {},
+            seq_exhausted: false,
+            backfill_paused: false,
+            dual_read_verified: false,
+            reader_cache: None,
+            #reused_surrogate: false,
+            #hash_only_collapsed: false,
+            #served_stale_mapping: false,
+            #seq_wrapped: false,
+            #mixed_binary_diverged: false,
+            #rollback_corrupted: false,
+        }
+    }
+
+    fn all_natural_mapped(self) -> Bool {
+        all h in self.natural_torrents {
+            h in self.live_map.keys()
+        }
+    }
+
+    fn all_contents_mapped(self) -> Bool {
+        all h in self.natural_torrents {
+            all c: ClassTag {
+                (h, c) in self.natural_contents
+                ==> (h in self.live_map.keys() && (self.live_map[h], c) in self.internal_contents)
+            }
+        }
+    }
+
+    // Transition 1: Begin online backfill + dual-write (Gen 1).
+    action start_backfill(self) -> State {
+        require self.stage == NaturalOnly;
+        Self {
+            ..self,
+            stage: DualWriteBackfill,
+            backfill_paused: false,
+        }
+    }
+
+    // Interrupt backfill mid-run (crash / maintenance / throttle).
+    action interrupt_backfill(self) -> State {
+        require self.stage == DualWriteBackfill && !self.backfill_paused;
+        require self.ops < MAX_OPS;
+        Self {
+            ..self,
+            ops: self.ops + 1,
+            backfill_paused: true,
+        }
+    }
+
+    // Resume an interrupted backfill cleanly.
+    action resume_backfill(self) -> State {
+        require self.stage == DualWriteBackfill && self.backfill_paused;
+        Self {
+            ..self,
+            backfill_paused: false,
+        }
+    }
+
+    // Backfill one unmapped torrent (and its existing classifications) into the mapping table.
+    action backfill_step(self, h: Hash) -> State {
+        require self.stage == DualWriteBackfill && !self.backfill_paused;
+        require h in self.natural_torrents && !(h in self.live_map.keys());
+        if self.next_id > MAX_SEQ {
+            if BUG_SEQ_WRAP {
+                // Bug: 32-bit sequence wraps back to 1 and collides with an existing/retired ID!
+                let wrapped_id = 1;
+                let cls_rows = if BUG_HASH_ONLY_KEY {
+                    {(wrapped_id, C1) for c: ClassTag if (h, c) in self.natural_contents}
+                } else {
+                    {(wrapped_id, c) for c: ClassTag if (h, c) in self.natural_contents}
+                };
+                Self {
+                    ..self,
+                    live_map: self.live_map.update(h, wrapped_id),
+                    internal_contents: self.internal_contents | cls_rows,
+                    next_id: 2,
+                    #seq_wrapped: true,
+                    #reused_surrogate: self.#reused_surrogate || wrapped_id in self.retired_ids,
+                }
+            } else {
+                // Safe: fail closed on sequence exhaustion (never wrap or collide).
+                Self {
+                    ..self,
+                    seq_exhausted: true,
+                }
+            }
+        } else {
+            let sid = self.next_id;
+            let cls_rows = if BUG_HASH_ONLY_KEY {
+                {(sid, C1) for c: ClassTag if (h, c) in self.natural_contents}
+            } else {
+                {(sid, c) for c: ClassTag if (h, c) in self.natural_contents}
+            };
+            let collapsed = BUG_HASH_ONLY_KEY
+            && (h, C1) in self.natural_contents
+            && (h, C2) in self.natural_contents;
+            Self {
+                ..self,
+                live_map: self.live_map.update(h, sid),
+                internal_contents: self.internal_contents | cls_rows,
+                next_id: self.next_id + 1,
+                #hash_only_collapsed: self.#hash_only_collapsed || collapsed,
+            }
+        }
+    }
+
+    // Insert or recreate a torrent (`h` not currently live).
+    action insert_or_recreate_torrent(self, h: Hash) -> State {
+        require self.ops < MAX_OPS;
+        require self.stage != RolledBack;
+        require !(h in self.natural_torrents);
+        if self.stage == NaturalOnly {
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: self.natural_torrents | {h},
+            }
+        } else if BUG_REUSE_SURROGATE && self.retired_ids != {} {
+            // Bug: reuses a retired surrogate ID after delete/recreate!
+            let reused = one_of(self.retired_ids);
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: self.natural_torrents | {h},
+                live_map: self.live_map.update(h, reused),
+                dual_read_verified: false,
+                #reused_surrogate: true,
+            }
+        } else if self.next_id > MAX_SEQ {
+            if BUG_SEQ_WRAP {
+                let wrapped_id = 1;
+                Self {
+                    ..self,
+                    ops: self.ops + 1,
+                    natural_torrents: self.natural_torrents | {h},
+                    live_map: self.live_map.update(h, wrapped_id),
+                    next_id: 2,
+                    dual_read_verified: false,
+                    #seq_wrapped: true,
+                }
+            } else {
+                // Fail closed: refuse allocation when sequence reaches bound.
+                Self {
+                    ..self,
+                    ops: self.ops + 1,
+                    seq_exhausted: true,
+                }
+            }
+        } else {
+            let sid = self.next_id;
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: self.natural_torrents | {h},
+                live_map: self.live_map.update(h, sid),
+                next_id: self.next_id + 1,
+                dual_read_verified: false,
+            }
+        }
+    }
+
+    // Add a classification (`C1` or `C2`) to an existing torrent `h`.
+    action add_classification(self, h: Hash, c: ClassTag) -> State {
+        require self.ops < MAX_OPS;
+        require self.stage != RolledBack;
+        require h in self.natural_torrents && !((h, c) in self.natural_contents);
+        let new_nat_contents = self.natural_contents | {(h, c)};
+        if self.stage == NaturalOnly || !(h in self.live_map.keys()) {
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_contents: new_nat_contents,
+            }
+        } else {
+            let sid = self.live_map[h];
+            let stored_tag = if BUG_HASH_ONLY_KEY { C1 } else { c };
+            let collapsed = BUG_HASH_ONLY_KEY
+            && (h, C1) in new_nat_contents
+            && (h, C2) in new_nat_contents;
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_contents: new_nat_contents,
+                internal_contents: self.internal_contents | {(sid, stored_tag)},
+                dual_read_verified: false,
+                #hash_only_collapsed: self.#hash_only_collapsed || collapsed,
+            }
+        }
+    }
+
+    // Delete a torrent, cascading its content rows and retiring its surrogate ID.
+    action delete_torrent(self, h: Hash) -> State {
+        require self.ops < MAX_OPS;
+        require self.stage != RolledBack;
+        require h in self.natural_torrents;
+        let new_nat_torrents = self.natural_torrents - {h};
+        let new_nat_contents = {p for p in self.natural_contents if p.0 != h};
+        if h in self.live_map.keys() {
+            let sid = self.live_map[h];
+            let new_internal = {p for p in self.internal_contents if p.0 != sid};
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: new_nat_torrents,
+                natural_contents: new_nat_contents,
+                live_map: self.live_map.remove(h),
+                internal_contents: new_internal,
+                retired_ids: self.retired_ids | {sid},
+                dual_read_verified: false,
+            }
+        } else {
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: new_nat_torrents,
+                natural_contents: new_nat_contents,
+            }
+        }
+    }
+
+    // A reader caches a currently live (surrogate_id, hash) mapping (which may turn stale after delete!).
+    action reader_cache_mapping(self, h: Hash) -> State {
+        require self.stage == DualReadVerify || self.stage == InternalActive;
+        require h in self.live_map.keys();
+        Self {
+            ..self,
+            reader_cache: Some((self.live_map[h], h)),
+        }
+    }
+
+    // Reader attempts to serve using its cached mapping; must revalidate against live_map.
+    action reader_serve_cached(self) -> State {
+        require self.stage == DualReadVerify || self.stage == InternalActive;
+        require let Some((sid, h)) = self.reader_cache;
+        let still_live = h in self.live_map.keys() && self.live_map[h] == sid;
+        if still_live {
+            Self {
+                ..self,
+                reader_cache: None,
+            }
+        } else if BUG_SERVE_STALE_MAPPING {
+            // Bug: serves stale deleted/reassigned mapping without revalidation!
+            Self {
+                ..self,
+                reader_cache: None,
+                #served_stale_mapping: true,
+            }
+        } else {
+            // Safe: detects stale mapping and fails closed / refreshes from authoritative table.
+            Self {
+                ..self,
+                reader_cache: None,
+            }
+        }
+    }
+
+    // Mixed old-generation binary attempts a natural-only write bypassing internal mapping.
+    // Allowed in Gen 1 (backfill catches up), MUST be fenced by DB generation in Gen 2!
+    action mixed_binary_write(self, h: Hash) -> State {
+        require self.ops < MAX_OPS;
+        require self.stage == DualReadVerify || self.stage == InternalActive;
+        require !(h in self.natural_torrents);
+        if self.db_gen >= 2 && !BUG_MIXED_BINARY_UNFENCED {
+            // Fenced: old binary sees db_gen == 2 > supported Gen 1 and refuses write!
+            Self {
+                ..self,
+                ops: self.ops + 1,
+            }
+        } else {
+            // Bug: unfenced old binary inserts into natural table without updating internal mapping!
+            Self {
+                ..self,
+                ops: self.ops + 1,
+                natural_torrents: self.natural_torrents | {h},
+                #mixed_binary_diverged: true,
+            }
+        }
+    }
+
+    // Advance from DualWriteBackfill (Gen 1) to DualReadVerify (Gen 2 fence).
+    action enter_dual_read(self) -> State {
+        require self.stage == DualWriteBackfill && !self.backfill_paused && !self.seq_exhausted;
+        require self.all_natural_mapped() && self.all_contents_mapped();
+        Self {
+            ..self,
+            stage: DualReadVerify,
+            db_gen: 2,
+            dual_read_verified: false,
+        }
+    }
+
+    // Perform a dual read verifying 100% equivalence between natural and internal views.
+    action dual_read_check(self) -> State {
+        require self.stage == DualReadVerify && !self.dual_read_verified;
+        require self.all_natural_mapped() && self.all_contents_mapped();
+        Self {
+            ..self,
+            dual_read_verified: true,
+        }
+    }
+
+    // Activate internal keys after verified dual reads (still reversible before destructive drop).
+    action activate_internal(self) -> State {
+        require self.stage == DualReadVerify && self.dual_read_verified && !self.seq_exhausted;
+        require self.all_natural_mapped() && self.all_contents_mapped();
+        Self {
+            ..self,
+            stage: InternalActive,
+        }
+    }
+
+    // Reversible rollback from any pre-drop stage back to natural-only (Gen 1).
+    action rollback(self) -> State {
+        require self.stage == DualWriteBackfill
+        || self.stage == DualReadVerify
+        || self.stage == InternalActive;
+        Self {
+            ..self,
+            stage: RolledBack,
+            db_gen: 1,
+            live_map: {},
+            internal_contents: {},
+            reader_cache: None,
+            dual_read_verified: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_backfill(),
+            self.interrupt_backfill(),
+            self.resume_backfill(),
+            any h: Hash {
+                self.backfill_step(h),
+                self.insert_or_recreate_torrent(h),
+                self.delete_torrent(h),
+                self.reader_cache_mapping(h),
+                self.mixed_binary_write(h),
+            },
+            any h: Hash,
+            c: ClassTag {
+                self.add_classification(h, c)
+            },
+            self.reader_serve_cached(),
+            self.enter_dual_read(),
+            self.dual_read_check(),
+            self.activate_internal(),
+            self.rollback(),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. No surrogate ID is ever reused after deletion/recreation.
+    fn no_surrogate_reuse(self) -> Bool {
+        !self.#reused_surrogate
+        && all h in self.live_map.keys() {
+            !(self.live_map[h] in self.retired_ids)
+        }
+    }
+
+    // 2. No hash-only collapse: multi-classification torrents keep distinct internal rows.
+    fn no_hash_only_collapse(self) -> Bool {
+        !self.#hash_only_collapsed
+    }
+
+    // 3. No stale mapping is ever served to a reader.
+    fn no_stale_mapping_served(self) -> Bool {
+        !self.#served_stale_mapping
+    }
+
+    // 4. Sequence never wraps or exceeds MAX_SEQ + 1 (fails closed on exhaustion).
+    fn no_sequence_wrap(self) -> Bool {
+        !self.#seq_wrapped && self.next_id <= MAX_SEQ + 1
+    }
+
+    // 5. Mixed old binaries cannot bypass Gen 2 fence to create natural/internal divergence.
+    fn no_mixed_binary_mismatch(self) -> Bool {
+        !self.#mixed_binary_diverged
+        && ((self.stage == DualReadVerify || self.stage == InternalActive)
+            ==> self.all_natural_mapped())
+    }
+
+    // 6. Rollback preserves natural state cleanly without residual internal corruption.
+    fn rollback_preserves_public_state(self) -> Bool {
+        !self.#rollback_corrupted
+        && (self.stage == RolledBack ==> (self.db_gen == 1 && self.live_map.keys() == {}))
+    }
+
+    // --- Liveness Property ---
+
+    fn eventually_reaches_terminal_stage() -> Temporal {
+        eventually(fn(s: State) {
+            s.stage == InternalActive || s.stage == RolledBack || s.seq_exhausted
+        })
+    }
+}
+
+model migration_lifecycle {
+    const MAX_SEQ = 2;
+    const MAX_OPS = 3;
+    const BUG_REUSE_SURROGATE = false;
+    const BUG_HASH_ONLY_KEY = false;
+    const BUG_SERVE_STALE_MAPPING = false;
+    const BUG_SEQ_WRAP = false;
+    const BUG_MIXED_BINARY_UNFENCED = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_surrogate_reuse,
+        State::no_hash_only_collapse,
+        State::no_stale_mapping_served,
+        State::no_sequence_wrap,
+        State::no_mixed_binary_mismatch,
+        State::rollback_preserves_public_state,
+    ];
+    deadlock = false;
+}
+
+model migration_progress {
+    ..migration_lifecycle;
+    const MAX_SEQ = 2;
+    const MAX_OPS = 1;
+    invariants = [State::no_mixed_binary_mismatch];
+    properties = [State::eventually_reaches_terminal_stage];
+    fairness = [
+        weakly_fair(fn(s: State) { s.start_backfill() }),
+        weakly_fair(fn(s: State) { s.resume_backfill() }),
+        weakly_fair(fn(s: State) { s.backfill_step(H1) }),
+        weakly_fair(fn(s: State) { s.backfill_step(H2) }),
+        weakly_fair(fn(s: State) { s.enter_dual_read() }),
+        weakly_fair(fn(s: State) { s.dual_read_check() }),
+        weakly_fair(fn(s: State) { s.activate_internal() }),
+    ];
+}
+
+// --- 5 Planted-Bug Models (Negative Controls) ---
+
+model bug_reuses_surrogate_after_delete {
+    ..migration_lifecycle;
+    const BUG_REUSE_SURROGATE = true;
+    invariants = [State::no_surrogate_reuse];
+    expect = invariant(State::no_surrogate_reuse);
+}
+
+model bug_hash_only_key_collapse {
+    ..migration_lifecycle;
+    const BUG_HASH_ONLY_KEY = true;
+    invariants = [State::no_hash_only_collapse];
+    expect = invariant(State::no_hash_only_collapse);
+}
+
+model bug_stale_mapping_served_to_reader {
+    ..migration_lifecycle;
+    const BUG_SERVE_STALE_MAPPING = true;
+    invariants = [State::no_stale_mapping_served];
+    expect = invariant(State::no_stale_mapping_served);
+}
+
+model bug_sequence_wrap_collision {
+    ..migration_lifecycle;
+    const MAX_SEQ = 1;
+    const BUG_SEQ_WRAP = true;
+    invariants = [State::no_sequence_wrap];
+    expect = invariant(State::no_sequence_wrap);
+}
+
+model bug_mixed_binary_bypass {
+    ..migration_lifecycle;
+    const BUG_MIXED_BINARY_UNFENCED = true;
+    invariants = [State::no_mixed_binary_mismatch];
+    expect = invariant(State::no_mixed_binary_mismatch);
+}
