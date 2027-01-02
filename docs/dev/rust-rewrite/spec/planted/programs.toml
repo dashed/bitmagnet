@@ -194,6 +194,71 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a gRPC connection is closed as soon as its handler is done"
+file = "crates/bitmagnet-program/src/grpc.rs"
+edits = [
+  { old = "        let router = Server::builder()\n            .add_service(answers_for_health)\n            .add_service(service);\n", new = """
+        #[derive(Clone)]
+        struct Notifies<S> {
+            inner: S,
+            handled: std::sync::Arc<tokio::sync::Notify>,
+        }
+        impl<S: NamedService> NamedService for Notifies<S> {
+            const NAME: &'static str = S::NAME;
+        }
+        impl<S> Service<Request<Body>> for Notifies<S>
+        where
+            S: Service<Request<Body>, Error = Infallible> + Send + 'static,
+            S::Response: IntoResponse,
+            S::Future: Send + 'static,
+        {
+            type Response = S::Response;
+            type Error = Infallible;
+            type Future = std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<S::Response, Infallible>> + Send>,
+            >;
+            fn poll_ready(
+                &mut self,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                self.inner.poll_ready(cx)
+            }
+            fn call(&mut self, req: Request<Body>) -> Self::Future {
+                let fut = self.inner.call(req);
+                let handled = std::sync::Arc::clone(&self.handled);
+                Box::pin(async move {
+                    let answer = fut.await;
+                    handled.notify_one();
+                    answer
+                })
+            }
+        }
+        let handled = std::sync::Arc::new(tokio::sync::Notify::new());
+        let service = Notifies {
+            inner: service,
+            handled: std::sync::Arc::clone(&handled),
+        };
+        let router = Server::builder()
+            .add_service(answers_for_health)
+            .add_service(service);
+""" },
+  { old = "                bound.serve(router, ends).await\n", new = """
+                let done = stop.asked();
+                tokio::select! {
+                    result = bound.serve(router, ends) => result,
+                    () = async {
+                        done.await;
+                        handled.notified().await;
+                    } => Ok(()),
+                }
+""" },
+]
+caught_by = [
+  { program = "frame", test = "grpc::tests::a_grpc_client_that_reads_after_the_stop_gets_its_whole_answer", message = "client did not get its whole gRPC answer" },
+  { program = "frame", test = "grpc::tests::a_grpc_client_that_does_not_read_in_time_makes_the_end_unclean", message = "a cut gRPC client must not be reported as clean" },
+]
+
+[[bugs]]
 name = "a part that is still there counts as gone"
 file = "crates/bitmagnet-program/src/frame.rs"
 edits = [
