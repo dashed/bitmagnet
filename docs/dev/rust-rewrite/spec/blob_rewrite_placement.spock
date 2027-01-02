@@ -1,0 +1,412 @@
+// Lifecycle verification of adaptive file-list blob rewrites, dictionary
+// lifetime, mixed-version reader compatibility, transactional `compressed_bytes`,
+// separate payload table path-follower notification, Parquet sidecar publication,
+// crash/restart recovery, and rollback (#807).
+//
+// Authoritative code references:
+//   - `bitmagnet-rs/crates/bitmagnet-model/src/blob.rs` (MessagePack + ZSTD baseline)
+//   - `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs` (L472-L577
+//     `compressed_bytes` refinement admission budget)
+//   - `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/follow.rs` (L14-L23
+//     `PathSearchServer::SOURCES = &[ChangeSource::Deleted, ChangeSource::Torrents]`)
+//   - `bitmagnet-rs/crates/bitmagnet-storage-bench/src/adaptive_codec.rs`
+//
+// Writers to modeled state:
+//   - `data_epoch`, `blob_format`, `fallback_v1_retained`:
+//       `mixed_version_write`, `commit_rewrite`, `rollback_rewrite`,
+//       `interrupt_rewrite_and_crash` (only when `CORRUPT_INTERRUPTED_REWRITE`)
+//   - `compressed_bytes_epoch`:
+//       `mixed_version_write`, `commit_rewrite`, `rollback_rewrite`
+//   - `dict_present`: `lose_dictionary`, `restore_dictionary`
+//   - `rewrite_stage`: `start_rewrite`, `commit_rewrite`,
+//       `interrupt_rewrite_and_crash`, `rollback_rewrite`
+//   - `reader_gen`: `upgrade_readers`
+//   - `follower_notified_epoch`: `mixed_version_write`, `commit_rewrite`
+//   - `follower_indexed_epoch`: `follower_refresh`
+//   - `sidecar_epoch`, `sidecar_publish_failed`:
+//       `publish_sidecar_ok`, `publish_sidecar_fail`
+//   - Safety latches (`reader_decode_crashed`, `stale_admission_observed`,
+//       `follower_missed_change`, `partial_rewrite_exposed`):
+//       `reader_point_read`, `refinement_admit_check`, `follower_settle_check`,
+//       `interrupt_rewrite_and_crash`
+
+const MAX_EPOCH: Nat;
+const USE_SEPARATE_TABLE: Bool;
+const QUIESCED_PROGRESS: Bool;
+const FAULT_DICT_LOSS_NO_FALLBACK: Bool;
+const FAULT_STALE_COMPRESSED_BYTES: Bool;
+const FAULT_SEPARATE_SKIPS_NOTIFY: Bool;
+const FAULT_MIXED_READER_CRASH: Bool;
+const FAULT_CORRUPT_INTERRUPTED: Bool;
+const FAULT_NEVER_NOTIFIES: Bool;
+
+type BlobFormat = | V1Baseline | V2Dict
+type RewriteStage = | Idle | Staging | Committed | RolledBack
+type ReaderGen = | OldV1Only | MixedV1V2 | NewV2
+
+struct State {
+    blob_format: BlobFormat,
+    dict_present: Bool,
+    fallback_v1_retained: Bool,
+    data_epoch: 1..=MAX_EPOCH,
+    compressed_bytes_epoch: 1..=MAX_EPOCH,
+    follower_notified_epoch: 0..=MAX_EPOCH,
+    follower_indexed_epoch: 0..=MAX_EPOCH,
+    rewrite_stage: RewriteStage,
+    reader_gen: ReaderGen,
+    sidecar_epoch: 0..=MAX_EPOCH,
+    sidecar_publish_failed: Bool,
+    crashed: Bool,
+    reader_decode_crashed: Bool,
+    stale_admission_observed: Bool,
+    follower_missed_change: Bool,
+    partial_rewrite_exposed: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            blob_format: V1Baseline,
+            dict_present: true,
+            fallback_v1_retained: true,
+            data_epoch: 1,
+            compressed_bytes_epoch: 1,
+            follower_notified_epoch: if FAULT_NEVER_NOTIFIES { 0 } else { 1 },
+            follower_indexed_epoch: 0,
+            rewrite_stage: Idle,
+            reader_gen: if QUIESCED_PROGRESS { NewV2 } else { OldV1Only },
+            sidecar_epoch: 0,
+            sidecar_publish_failed: false,
+            crashed: false,
+            reader_decode_crashed: false,
+            stale_admission_observed: false,
+            follower_missed_change: false,
+            partial_rewrite_exposed: false,
+        }
+    }
+
+    // Rolling upgrade of reader binaries: OldV1Only -> MixedV1V2 -> NewV2.
+    action upgrade_readers(self) -> State {
+        require self.reader_gen != NewV2;
+        let next_gen = if self.reader_gen == OldV1Only {
+            MixedV1V2
+        } else {
+            NewV2
+        };
+        Self { ..self, reader_gen: next_gen }
+    }
+
+    // Concurrent crawler/importer write producing a new logical file list epoch.
+    // Separate payload tables must still emit a path-follower notification
+    // (`ChangeSource::Torrents`) transactionally unless `FAULT_SEPARATE_SKIPS_NOTIFY`.
+    action mixed_version_write(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require self.data_epoch < MAX_EPOCH;
+        let next_epoch = self.data_epoch + 1;
+        let next_cb = if FAULT_STALE_COMPRESSED_BYTES {
+            self.compressed_bytes_epoch
+        } else {
+            next_epoch
+        };
+        let notifies = !FAULT_NEVER_NOTIFIES
+            && !(USE_SEPARATE_TABLE && FAULT_SEPARATE_SKIPS_NOTIFY);
+        let next_notified = if notifies {
+            next_epoch
+        } else {
+            self.follower_notified_epoch
+        };
+        // Safe writer emits V2Dict only when all active readers understand V2
+        // and the dictionary is present.
+        let can_write_v2 = self.dict_present
+            && (self.reader_gen == NewV2 || FAULT_MIXED_READER_CRASH);
+        let next_fmt = if can_write_v2 { V2Dict } else { V1Baseline };
+        Self {
+            ..self,
+            blob_format: next_fmt,
+            fallback_v1_retained: next_fmt == V1Baseline || self.fallback_v1_retained,
+            data_epoch: next_epoch,
+            compressed_bytes_epoch: next_cb,
+            follower_notified_epoch: next_notified,
+            rewrite_stage: Idle,
+        }
+    }
+
+    // Begin offline/online adaptive blob rewrite (`Idle | RolledBack -> Staging`).
+    action start_rewrite(self) -> State {
+        require self.rewrite_stage in {Idle, RolledBack};
+        require self.dict_present;
+        require self.reader_gen == NewV2 || FAULT_MIXED_READER_CRASH;
+        Self {
+            ..self,
+            rewrite_stage: Staging,
+        }
+    }
+
+    // Atomically commit staged adaptive V2Dict rewrite + `compressed_bytes` +
+    // path-follower notification.
+    action commit_rewrite(self) -> State {
+        require self.rewrite_stage == Staging;
+        require self.dict_present;
+        let next_cb = if FAULT_STALE_COMPRESSED_BYTES {
+            self.compressed_bytes_epoch
+        } else {
+            self.data_epoch
+        };
+        let notifies = !FAULT_NEVER_NOTIFIES
+            && !(USE_SEPARATE_TABLE && FAULT_SEPARATE_SKIPS_NOTIFY);
+        let next_notified = if notifies {
+            self.data_epoch
+        } else {
+            self.follower_notified_epoch
+        };
+        Self {
+            ..self,
+            blob_format: V2Dict,
+            fallback_v1_retained: true,
+            compressed_bytes_epoch: next_cb,
+            follower_notified_epoch: next_notified,
+            rewrite_stage: Committed,
+        }
+    }
+
+    // Crash and restart mid-rewrite: transactional staging discards the
+    // uncommitted rewrite unless `FAULT_CORRUPT_INTERRUPTED` exposes a partial write.
+    action interrupt_rewrite_and_crash(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require self.rewrite_stage == Staging;
+        Self {
+            ..self,
+            rewrite_stage: Idle,
+            crashed: true,
+            partial_rewrite_exposed: self.partial_rewrite_exposed || FAULT_CORRUPT_INTERRUPTED,
+        }
+    }
+
+    // Dictionary loss / premature retirement: safe only when no committed V2Dict
+    // blob relies on it without a V1 fallback (or when `FAULT_DICT_LOSS_NO_FALLBACK`).
+    action lose_dictionary(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require self.dict_present;
+        let safe_to_drop = self.blob_format == V1Baseline;
+        require safe_to_drop || FAULT_DICT_LOSS_NO_FALLBACK;
+        Self {
+            ..self,
+            dict_present: false,
+            fallback_v1_retained: if FAULT_DICT_LOSS_NO_FALLBACK {
+                false
+            } else {
+                self.fallback_v1_retained
+            },
+        }
+    }
+
+    // Restore dictionary from catalog/backup.
+    action restore_dictionary(self) -> State {
+        require !self.dict_present;
+        Self { ..self, dict_present: true }
+    }
+
+    // Rollback from Staging or Committed rewrite back to V1 baseline.
+    action rollback_rewrite(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require self.rewrite_stage in {Staging, Committed};
+        require self.fallback_v1_retained;
+        Self {
+            ..self,
+            blob_format: V1Baseline,
+            compressed_bytes_epoch: self.data_epoch,
+            rewrite_stage: RolledBack,
+        }
+    }
+
+    // Active reader performs a point read on the committed blob.
+    action reader_point_read(self) -> State {
+        let old_reader_sees_v2 = self.reader_gen != NewV2 && self.blob_format == V2Dict;
+        let dict_missing_unreadable =
+            self.blob_format == V2Dict && !self.dict_present && !self.fallback_v1_retained;
+        let crashed_decode = old_reader_sees_v2 || dict_missing_unreadable;
+        Self {
+            ..self,
+            reader_decode_crashed: self.reader_decode_crashed || crashed_decode,
+        }
+    }
+
+    // Search composer checks `compressed_bytes` refinement admission metadata.
+    action refinement_admit_check(self) -> State {
+        let stale = self.compressed_bytes_epoch != self.data_epoch;
+        Self {
+            ..self,
+            stale_admission_observed: self.stale_admission_observed || stale,
+        }
+    }
+
+    // Path follower refreshes from pending `ChangeSource::Torrents` notifications.
+    action follower_refresh(self) -> State {
+        require self.follower_indexed_epoch < self.follower_notified_epoch;
+        Self {
+            ..self,
+            follower_indexed_epoch: self.follower_notified_epoch,
+        }
+    }
+
+    // Path follower quiesces and verifies no committed change was silently skipped.
+    action follower_settle_check(self) -> State {
+        require self.follower_indexed_epoch == self.follower_notified_epoch;
+        let missed = self.follower_indexed_epoch < self.data_epoch;
+        Self {
+            ..self,
+            follower_missed_change: self.follower_missed_change || missed,
+        }
+    }
+
+    // Parquet read-sidecar atomic publish succeeds.
+    action publish_sidecar_ok(self) -> State {
+        require self.sidecar_epoch < self.data_epoch;
+        Self {
+            ..self,
+            sidecar_epoch: self.data_epoch,
+            sidecar_publish_failed: false,
+        }
+    }
+
+    // Parquet read-sidecar publish fails cleanly without altering authoritative PG state.
+    action publish_sidecar_fail(self) -> State {
+        require !QUIESCED_PROGRESS;
+        require !self.sidecar_publish_failed;
+        Self {
+            ..self,
+            sidecar_publish_failed: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.upgrade_readers(),
+            self.mixed_version_write(),
+            self.start_rewrite(),
+            self.commit_rewrite(),
+            self.interrupt_rewrite_and_crash(),
+            self.lose_dictionary(),
+            self.restore_dictionary(),
+            self.rollback_rewrite(),
+            self.reader_point_read(),
+            self.refinement_admit_check(),
+            self.follower_refresh(),
+            self.follower_settle_check(),
+            self.publish_sidecar_ok(),
+            self.publish_sidecar_fail(),
+        }
+    }
+
+    // Safety invariants
+    fn readers_always_decode(self) -> Bool {
+        !self.reader_decode_crashed
+    }
+
+    fn compressed_bytes_consistent(self) -> Bool {
+        !self.stale_admission_observed && self.compressed_bytes_epoch == self.data_epoch
+    }
+
+    fn follower_never_misses_change(self) -> Bool {
+        !self.follower_missed_change
+    }
+
+    fn no_partial_rewrite_exposed(self) -> Bool {
+        !self.partial_rewrite_exposed
+    }
+
+    fn safety(self) -> Bool {
+        self.readers_always_decode()
+            && self.compressed_bytes_consistent()
+            && self.follower_never_misses_change()
+            && self.no_partial_rewrite_exposed()
+    }
+
+    // Liveness property: under quiesced writes and fairness, the adaptive
+    // rewrite commits and the path follower catches up to `data_epoch`.
+    fn follower_catches_up() -> Temporal {
+        eventually(fn(s: State) {
+            s.rewrite_stage == Committed
+                && s.follower_indexed_epoch == s.data_epoch
+                && s.sidecar_epoch == s.data_epoch
+        })
+    }
+}
+
+model inline_lifecycle {
+    const MAX_EPOCH = 2;
+    const USE_SEPARATE_TABLE = false;
+    const QUIESCED_PROGRESS = false;
+    const FAULT_DICT_LOSS_NO_FALLBACK = false;
+    const FAULT_STALE_COMPRESSED_BYTES = false;
+    const FAULT_SEPARATE_SKIPS_NOTIFY = false;
+    const FAULT_MIXED_READER_CRASH = false;
+    const FAULT_CORRUPT_INTERRUPTED = false;
+    const FAULT_NEVER_NOTIFIES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::safety];
+    deadlock = false;
+}
+
+model separate_table_lifecycle {
+    ..inline_lifecycle;
+    const USE_SEPARATE_TABLE = true;
+}
+
+model rewrite_and_follower_progress {
+    ..inline_lifecycle;
+    const USE_SEPARATE_TABLE = true;
+    const QUIESCED_PROGRESS = true;
+    invariants = [State::safety];
+    properties = [State::follower_catches_up];
+    fairness = [
+        weakly_fair(fn(s: State) { s.start_rewrite() }),
+        weakly_fair(fn(s: State) { s.commit_rewrite() }),
+        weakly_fair(fn(s: State) { s.follower_refresh() }),
+        weakly_fair(fn(s: State) { s.publish_sidecar_ok() }),
+    ];
+}
+
+model bug_dict_loss_no_fallback {
+    ..inline_lifecycle;
+    const FAULT_DICT_LOSS_NO_FALLBACK = true;
+    invariants = [State::readers_always_decode];
+    expect = invariant(State::readers_always_decode);
+}
+
+model bug_stale_compressed_bytes {
+    ..inline_lifecycle;
+    const FAULT_STALE_COMPRESSED_BYTES = true;
+    invariants = [State::compressed_bytes_consistent];
+    expect = invariant(State::compressed_bytes_consistent);
+}
+
+model bug_separate_table_skips_notify {
+    ..separate_table_lifecycle;
+    const FAULT_SEPARATE_SKIPS_NOTIFY = true;
+    invariants = [State::follower_never_misses_change];
+    expect = invariant(State::follower_never_misses_change);
+}
+
+model bug_mixed_version_reader_crash {
+    ..inline_lifecycle;
+    const FAULT_MIXED_READER_CRASH = true;
+    invariants = [State::readers_always_decode];
+    expect = invariant(State::readers_always_decode);
+}
+
+model bug_corrupt_interrupted_rewrite {
+    ..inline_lifecycle;
+    const FAULT_CORRUPT_INTERRUPTED = true;
+    invariants = [State::no_partial_rewrite_exposed];
+    expect = invariant(State::no_partial_rewrite_exposed);
+}
+
+model bug_never_notifies_follower {
+    ..rewrite_and_follower_progress;
+    const FAULT_NEVER_NOTIFIES = true;
+    invariants = [];
+    properties = [State::follower_catches_up];
+    expect = property(State::follower_catches_up);
+}

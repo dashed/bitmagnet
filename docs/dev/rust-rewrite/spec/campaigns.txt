@@ -1179,6 +1179,16 @@ model torznab_newest::bug_nothing_but_errors             invariant State::an_err
 model torznab_newest::bug_nothing_but_empty_pages        invariant State::a_page_is_full
 model torznab_newest::bug_says_nothing                   invariant State::what_is_left_out_is_counted
 
+model blob_rewrite_placement::inline_lifecycle                     ok
+model blob_rewrite_placement::separate_table_lifecycle             ok
+model blob_rewrite_placement::rewrite_and_follower_progress        ok in only 12 states
+model blob_rewrite_placement::bug_dict_loss_no_fallback            invariant State::readers_always_decode
+model blob_rewrite_placement::bug_stale_compressed_bytes           invariant State::compressed_bytes_consistent
+model blob_rewrite_placement::bug_separate_table_skips_notify      invariant State::follower_never_misses_change
+model blob_rewrite_placement::bug_mixed_version_reader_crash       invariant State::readers_always_decode
+model blob_rewrite_placement::bug_corrupt_interrupted_rewrite      invariant State::no_partial_rewrite_exposed
+model blob_rewrite_placement::bug_never_notifies_follower          property State::follower_catches_up
+
 # everystate, for each configuration of a chart
 chart cleanup_restart/handoff                ok in only 28 states
 chart cleanup_restart/bug_credits_a_poll      invariant NoEarlyRelease
@@ -1362,6 +1372,16 @@ chart internal_key_migration/bug_hash_only_key_collapse        invariant NoHashO
 chart internal_key_migration/bug_stale_mapping_served_to_reader invariant NoStaleMappingServed
 chart internal_key_migration/bug_sequence_wrap_collision       invariant NoSequenceWrap
 chart internal_key_migration/bug_mixed_binary_bypass           invariant NoMixedBinaryMismatch
+
+chart blob_rewrite_placement/inline_lifecycle                  ok
+chart blob_rewrite_placement/separate_table_lifecycle          ok
+chart blob_rewrite_placement/rewrite_and_follower_progress     ok in only 12 states
+chart blob_rewrite_placement/bug_dict_loss_no_fallback         invariant ReadersAlwaysDecode
+chart blob_rewrite_placement/bug_stale_compressed_bytes        invariant CompressedBytesConsistent
+chart blob_rewrite_placement/bug_separate_table_skips_notify   invariant FollowerNeverMissesChange
+chart blob_rewrite_placement/bug_mixed_version_reader_crash    invariant ReadersAlwaysDecode
+chart blob_rewrite_placement/bug_corrupt_interrupted_rewrite   invariant NoPartialRewriteExposed
+chart blob_rewrite_placement/bug_never_notifies_follower       liveness FollowerCatchesUp
 
 [drive-pg]
 
@@ -2902,6 +2922,23 @@ theorem Bitmagnet.Crawler.OneEach.per_lane_mutex                                
 theorem Bitmagnet.Crawler.OneEach.permit_bijection                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.OneEach.reachable_safe                                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.OneEach.step_preserves                                            Classical.choice, Quot.sound, propext
+
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.adaptive_header_inclusive_no_growth                          no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.adaptive_preserves_roundtrip                                 no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.bounded_count_prefix_preserved                               no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.compressed_bytes_admission_monotone                          propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.delta_coding_roundtrip                                       Quot.sound, propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.front_coding_roundtrip                                       propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.front_decode_step_roundtrip                                  propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.historical_repair_distinct_from_lossless                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.lossless_preserves_length_order_duplicates                   propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.negative_control_dedup_breaks_roundtrip                      no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.negative_control_passthrough_tag_breaks_nogrowth             Quot.sound, propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.negative_control_reorder_breaks_roundtrip                    no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.negative_control_stale_compressed_bytes_breaks_admission     no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.negative_control_uncounted_header_breaks_nogrowth            no axioms
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.permutation_order_table_roundtrip                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.StorageOpt.AdaptiveEncoding.recompression_can_shift_admission_boundary                   no axioms
 
 theorem Bitmagnet.StorageOpt.ExactTopK.arbitrary_newest_n_for_exact_relevance_unsound       no axioms
 theorem Bitmagnet.StorageOpt.ExactTopK.canEarlyStop_blocks_unseen                           Classical.choice, Quot.sound, propext
