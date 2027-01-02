@@ -71,6 +71,9 @@ members = [
     "crates/bitmagnet-hint",
     "crates/bitmagnet-import-lines",
     "crates/bitmagnet-importer",
+    # Offline storage footprint inventory (read-only snapshot) and repeatable
+    # disposable-restore benchmark + deterministic smoke workload harness (#795).
+    "crates/bitmagnet-storage-bench",
 ]
 
 [workspace.package]

@@ -392,6 +392,9 @@ jobs:
       - name: Refine search results from PostgreSQL
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-serve --test pg_adapter_pg -- --ignored --test-threads=1
+      - name: Inventory storage and run deterministic smoke benchmark against disposable PostgreSQL (#795)
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-storage-bench --test storage_bench_pg -- --ignored --test-threads=1
       - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
