@@ -339,20 +339,20 @@ func NormalizeSchemaDump(dump string) string {
 		//       ALTER COLUMN info_hash SET (pg_attver=304646400);
 		if i+1 < len(lines) && alterTableHeaderPattern.MatchString(code) {
 			nextCode := stripSQLComment(lines[i+1])
-			rewritten, dropped, matched := rewriteAlterColumnSetLine(lines[i+1], nextCode)
-			if matched {
-				if !dropped {
-					out = append(out, rawLine, rewritten)
+			rw := rewriteAlterColumnSetLine(lines[i+1], nextCode)
+			if rw.matched {
+				if !rw.drop {
+					out = append(out, rawLine, rw.line)
 				}
 				i++
 				continue
 			}
 		}
 
-		rewritten, dropped, matched := rewriteAlterColumnSetLine(rawLine, code)
-		if matched {
-			if !dropped {
-				out = append(out, rewritten)
+		rw := rewriteAlterColumnSetLine(rawLine, code)
+		if rw.matched {
+			if !rw.drop {
+				out = append(out, rw.line)
 			}
 			continue
 		}
@@ -363,12 +363,18 @@ func NormalizeSchemaDump(dump string) string {
 	return strings.Join(out, "\n")
 }
 
+type alterColumnRewrite struct {
+	line    string
+	drop    bool
+	matched bool
+}
+
 // rewriteAlterColumnSetLine strips valid pg_attver=<digits> options from an
-// ALTER COLUMN ... SET (...) line. It returns (rewrittenLine, dropEntireLine, matched).
-func rewriteAlterColumnSetLine(rawLine, code string) (string, bool, bool) {
+// ALTER COLUMN ... SET (...) line.
+func rewriteAlterColumnSetLine(rawLine, code string) alterColumnRewrite {
 	loc := alterColumnSetPattern.FindStringSubmatchIndex(code)
 	if len(loc) < 4 {
-		return rawLine, false, false
+		return alterColumnRewrite{line: rawLine}
 	}
 
 	optStart, optEnd := loc[2], loc[3]
@@ -387,12 +393,15 @@ func rewriteAlterColumnSetLine(rawLine, code string) (string, bool, bool) {
 		kept = append(kept, trimmed)
 	}
 	if !removedAny {
-		return rawLine, false, true
+		return alterColumnRewrite{line: rawLine, matched: true}
 	}
 	if len(kept) == 0 {
-		return "", true, true
+		return alterColumnRewrite{drop: true, matched: true}
 	}
-	return rawLine[:optStart] + strings.Join(kept, ", ") + rawLine[optEnd:], false, true
+	return alterColumnRewrite{
+		line:    rawLine[:optStart] + strings.Join(kept, ", ") + rawLine[optEnd:],
+		matched: true,
+	}
 }
 
 // isKnownColumnOptionEntry reports whether a key=value entry is a stock
