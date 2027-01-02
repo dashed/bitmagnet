@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-effects-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure capability, budget, lifecycle, and conservation kernel for the bitmagnet effects system."
+
+# Zero dependencies, ever: Charon + Aeneas translates this crate into Lean.
+[dependencies]
+
+[lints]
+workspace = true

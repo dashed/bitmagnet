@@ -1,0 +1,107 @@
+# Planted bugs in `bitmagnet-effects-core`.
+#
+# Each bug mutates the authoritative `EffectKernel` state machine in `crates/bitmagnet-effects-core/src/lib.rs`,
+# breaks BOTH L5 `Promises.lean` theorems AND L6 `Refinement.lean` theorems under Aeneas + slean
+# (`proof_controls.py EffectsCore`), and is caught by real Rust tests (`planted_bugs.py run effects-core`).
+
+[programs.core]
+cargo = "-p bitmagnet-effects-core --lib"
+
+[programs.ephyra]
+cargo = "-p bitmagnet-effects --test effects_ephyra"
+
+[[bugs]]
+name = "attenuate_caps escalates capabilities instead of narrowing"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "bits: self.bits & allowed.bits,", new = "bits: self.bits | allowed.bits," },
+]
+caught_by = [
+  { proof = "CapMask.attenuate_spec", loses = ["attenuate_caps_monotonic", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::cap_mask_attenuation_is_monotonic_and_never_escalates", message = "assertion `left == right` failed" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "capability state diverged from oracle" },
+]
+
+[[bugs]]
+name = "submit skips capability authorization check"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "if !self.granted.contains(spec.required_cap) {", new = "if false {" },
+]
+caught_by = [
+  { proof = "EffectKernel.check_refusal_spec", loses = ["submit_requires_capability", "submit_preserves_conservation", "submit_enforces_phase_fence", "submit_enforces_budget_bounds", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::submit_enforces_capabilities_permits_and_budgets", message = "MissingCapability" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "unauthorized capability admitted" },
+]
+
+[[bugs]]
+name = "fits_add ignores permit weight delta and allows permit budget overflow"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "current <= limit && delta <= limit - current", new = "current <= limit && delta <= u64::MAX" },
+]
+caught_by = [
+  { proof = "fits_add_spec", loses = ["submit_enforces_budget_bounds", "submit_preserves_conservation", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::submit_enforces_capabilities_permits_and_budgets", message = "BudgetExceeded" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "permit or budget limit overflowed" },
+]
+
+[[bugs]]
+name = "is_running allows retries while draining"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "matches!(phase, Phase::Running)", new = "matches!(phase, Phase::Running | Phase::Draining(_))" },
+]
+caught_by = [
+  { proof = "is_running_spec", loses = ["retry_revalidates_authority", "settle_preserves_conservation_and_bounds", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::draining_blocks_normal_work_and_retries_but_permits_cleanup", message = "Completed" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "retried effect while draining" },
+]
+
+[[bugs]]
+name = "can_retry skips capability revalidation after attenuation"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "if !self.granted.contains(entry.spec.required_cap) {", new = "if false {" },
+]
+caught_by = [
+  { proof = "EffectKernel.can_retry_spec", loses = ["retry_revalidates_authority", "settle_preserves_conservation_and_bounds", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::retry_revalidates_capability_phase_and_limits", message = "Completed" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "settle decision diverged from oracle" },
+]
+
+[[bugs]]
+name = "release_active leaks held permits on completion"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "self.ledger.permits_held -= permits;", new = "let _ = permits;" },
+]
+caught_by = [
+  { proof = "EffectKernel.release_active_spec", loses = ["settle_preserves_conservation_and_bounds", "settle_uncertain_never_succeeds", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::submit_enforces_capabilities_permits_and_budgets", message = "assertion `left == right` failed" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "ledger state diverged from oracle" },
+]
+
+[[bugs]]
+name = "verdict_for reports Clean despite abandoned or uncertain effects"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "        && ledger.abandoned == 0\n        && ledger.uncertain == 0", new = "        && true" },
+]
+caught_by = [
+  { proof = "verdict_for_spec", loses = ["clean_exit_sound", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::abort_and_uncertain_force_unclean_verdict_and_clean_stop_succeeds", message = "Unclean" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "clean exit reported despite abandoned effects" },
+]
+
+[[bugs]]
+name = "abort_in_flight forgets to charge abandoned count"
+file = "crates/bitmagnet-effects-core/src/lib.rs"
+edits = [
+  { old = "        self.ledger.abandoned += count;\n", new = "" },
+]
+caught_by = [
+  { proof = "EffectKernel.abort_in_flight_spec", loses = ["abort_in_flight_marks_all_uncertain", "effects_step_refines_spec", "effects_every_history_refines_spec"] },
+  { program = "core", test = "tests::abort_and_uncertain_force_unclean_verdict_and_clean_stop_succeeds", message = "assertion `left == right` failed" },
+  { program = "ephyra", test = "ephyra_effects_runtime_matches_oracle", property = "effects_runtime_oracle", message = "ledger state diverged from oracle" },
+]

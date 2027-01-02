@@ -1,0 +1,25 @@
+[package]
+name = "bitmagnet-effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Authoritative effects runtime, higher-order algebraic effect programs, deterministic simulator, and trace conformance."
+
+[dependencies]
+bitmagnet-effects-core = { path = "../bitmagnet-effects-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[[test]]
+name = "effects_driver"
+harness = false
+
+[lints]
+workspace = true

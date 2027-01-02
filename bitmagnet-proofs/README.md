@@ -9,6 +9,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                         | Promise                                                                                                    | Folder                                                                     |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-effects-core`      | Effects run only with granted capabilities, bounded permits/dispatches, phase fences, and exact accounting | [`EffectsCore`](EffectsCore) ([below](#the-effects-kernel))                |
 | `bitmagnet-hash-rest`         | A hash that wasn't found rests, for a reason and for six hours at most, and no other hash does             | [`HashRest`](HashRest) ([below](#hashes-that-rest))                        |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-job-plan`          | Each torrent of a job is done or in one job that follows, and splitting a job ends                         | [`JobPlan`](JobPlan) ([below](#what-becomes-of-a-job))                     |
@@ -902,3 +903,43 @@ locked and read (`every_round`, `it_asks_for_those_that_are_left`).
   transactions.
 - **That anything is written or committed.**
 - **How long it takes.** Each torrent is looked up in the lists, one entry after the other.
+
+## The effects kernel
+
+`bitmagnet-effects-core` is the pure, `no_std`-compatible effect kernel beneath `bitmagnet-effects` (`EffectRuntime`)
+and `bitmagnet-queue` (`batch_effects`). It owns capability masks (`CapMask`), resource budgets (`EffectBudget`),
+lifecycle phases (`Running -> Draining(reason) -> Stopped(reason)`), active effect tracking, retry authority
+revalidation, and exact conservation accounting (`EffectLedger`).
+
+`Spec.lean` defines an independent abstract transition system (`AbsKernel`, `AbsOp`, `AbsDecision`, `Spec.init`,
+`Spec.step`, `Spec.run`) over unbounded `Nat` counters and bit-predicate capability masks (`Nat -> Bool`), together
+with `Spec.Invariant`. `Promises.lean` proves L5 properties directly over the Aeneas-translated Rust code, and
+`Refinement.lean` proves L6 forward-simulation and trace-refinement theorems for arbitrary finite operation histories.
+
+| Promise                                                                                                                                                                                | Theorems                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 1. `EffectKernel::new` starts `Running`, empty, with exact granted capabilities and zeroed ledger.                                                                                     | `new_initializes_running_and_empty`                                                                          |
+| 2. `attenuate_caps` narrows capabilities monotonically (`granted' <= granted & allowed`) and never escalates.                                                                          | `attenuate_caps_monotonic`                                                                                   |
+| 3. `submit` preserves exact conservation (`submitted = in_flight + succeeded + failed + cancelled + denied + uncertain`) without panic/overflow.                                       | `submit_preserves_conservation`                                                                              |
+| 4. `submit` dispatches only when `granted.contains(spec.required_cap)`, enforces phase fences (`Draining`/`Stopped`), and enforces budget limits.                                      | `submit_requires_capability`, `submit_enforces_phase_fence`, `submit_enforces_budget_bounds`                 |
+| 5. `settle` preserves conservation and permit/dispatch bounds, revalidates retry authority (`Running`, retryable, ceiling, cap, budget), and never turns `Uncertain` into `Succeeded`. | `settle_preserves_conservation_and_bounds`, `retry_revalidates_authority`, `settle_uncertain_never_succeeds` |
+| 6. `begin_drain` latches the first stop reason; `abort_in_flight` releases all active effects/permits and charges them as `uncertain` and `abandoned`.                                 | `begin_drain_first_reason_wins`, `abort_in_flight_marks_all_uncertain`                                       |
+| 7. `finish` returns `Clean` if and only if stopped by `ExternalStop` with zero active, permits, abandoned, uncertain, and failed effects.                                              | `clean_exit_sound`                                                                                           |
+| 8. Non-vacuity: a valid submission settles cleanly to `ExitVerdict::Clean`.                                                                                                            | `some_effect_completes_cleanly`                                                                              |
+| 9. (L6 refinement) `new`, every single step, and every finite operation history refine `EffectsCore.Spec` with identical observable decisions.                                         | `effects_init_refines_spec`, `effects_step_refines_spec`, `effects_every_history_refines_spec`               |
+
+**Left out of the translation:** derived `Debug`/`Clone`/`Copy`/`PartialEq`/`Eq` impls and the `#[cfg(kani)]`
+`kani_proofs` module (checked separately by Kani).
+
+**Bounds and assumptions:**
+
+- **Word-width headroom (`HasRoom`):** history refinement assumes total submissions, dispatches, retries, and `next_id`
+  stay below `u64::MAX`, and active permit sums fit in `u64` (enforced on admission by `fits_add` and `u64::MAX` guards).
+- **Runtime wrapper (`bitmagnet-effects/src/runtime.rs`):** handler I/O, bracket execution, and `async` scheduling sit
+  outside the pure kernel and are checked by Spock drivers (`effects_runtime.spock`), Everystate trace conformance,
+  Ephyra randomized histories (`effects_ephyra`), and Semguard's `effects-chokepoint` rule.
+
+**Planted bugs:** eight mutations in [`effects-core.toml`](../docs/dev/rust-rewrite/spec/planted/effects-core.toml),
+each breaking both L5 (`Promises.lean`) and L6 (`Refinement.lean`) theorems under `proof_controls.py EffectsCore` as
+well as real unit and Ephyra tests under `planted_bugs.py run effects-core`, plus six bounded symbolic controls in
+[`kani_controls.py`](../docs/dev/rust-rewrite/spec/kani_controls.py).

@@ -17,7 +17,7 @@ CRATES = Path(__file__).resolve().parents[1] / "bitmagnet-rs" / "crates"
 
 FUNCTION = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?(?:(?:default|const|async|unsafe|extern(?: "\w+")?) )*fn (\w+)')
 MODULE = re.compile(r"(\s*)(?:pub(?:\([^)]*\))? )?mod (\w+)( \{|;)")
-ONLY_IN_TESTS = re.compile(r"\s*#\[cfg\((?:all\()?test\b")
+ONLY_IN_TESTS = re.compile(r"\s*#\[cfg\((?:all\()?(?:test|kani)\b")
 
 
 def functions(text):
@@ -67,21 +67,23 @@ def problems(crate, sources, translated, without=()):
 def controls():
     source = ("impl Ledger {\n    pub fn new() {}\n    #[must_use]\n    pub const fn take(&mut self) {}\n}\n"
               "fn free<T>(t: T) {}\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n"
-              "#[cfg(test)]\nmod drive;\n#[cfg(test)]\n#[allow(dead_code)]\nfn probe() {}\nfn last() {}\n")
-    sources = {"crates/a/src/lib.rs": source, "crates/a/src/drive.rs": "fn drive() {}\n"}
+              "#[cfg(test)]\nmod drive;\n#[cfg(kani)]\nmod kani_proofs;\n"
+              "#[cfg(test)]\n#[allow(dead_code)]\nfn probe() {}\nfn last() {}\n")
+    sources = {"crates/a/src/lib.rs": source, "crates/a/src/drive.rs": "fn drive() {}\n",
+               "crates/a/src/kani_proofs.rs": "fn harness() {}\n"}
 
     def lean(*lines):
         return "".join(f"    Source: 'crates/a/src/lib.rs', lines {line}:4-99:5\n" for line in lines)
 
     for name, translated, without, want in (
-            ("all are there", lean(2, 4, 6, 16), (), []),
-            ("one is left out, as crates.txt says", lean(4, 6, 16), ("Ledger::new",), []),
-            ("a method is missing", lean(2, 6, 16), (), ["`Ledger::take` is not in"]),
-            ("a function outside of a type is missing", lean(2, 4, 16), (), ["`free` is not in"]),
+            ("all are there", lean(2, 4, 6, 18), (), []),
+            ("one is left out, as crates.txt says", lean(4, 6, 18), ("Ledger::new",), []),
+            ("a method is missing", lean(2, 6, 18), (), ["`Ledger::take` is not in"]),
+            ("a function outside of a type is missing", lean(2, 4, 18), (), ["`free` is not in"]),
             ("what follows the tests is missing", lean(2, 4, 6), (), ["`last` is not in"]),
-            ("another one than crates.txt says", lean(2, 4, 16), ("Ledger::new",),
+            ("another one than crates.txt says", lean(2, 4, 18), ("Ledger::new",),
              ["`free` is not in", "`Ledger::new` is translated or gone"]),
-            ("of another file", lean(2, 4, 6, 16).replace("a/src", "b/src"), (),
+            ("of another file", lean(2, 4, 6, 18).replace("a/src", "b/src"), (),
              ["`Ledger::new` is", "`Ledger::take` is", "`free` is", "`last` is"]),
     ):
         got = list(problems("a", sources, translated, without))

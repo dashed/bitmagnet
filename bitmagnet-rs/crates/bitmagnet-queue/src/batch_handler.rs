@@ -2,8 +2,12 @@
 //! for them. It adds none. The claim does that, in the transaction that settles the
 //! batch job ([`JobVerdict::Enqueue`](crate::JobVerdict::Enqueue)).
 
+use bitmagnet_effects::{ExecuteError, ExitVerdict, StopReason};
 use chrono::{DateTime, Utc};
 
+use crate::batch_effects::{
+    batch_plan_runtime, BatchPlanEffect, BatchPlanEffectOutput, READ_CLOCK_SPEC, SELECT_PAGE_SPEC,
+};
 use crate::message::MOST_TORRENTS_PER_JOB;
 use crate::producer_pg::BatchInsert;
 use crate::{
@@ -55,6 +59,18 @@ pub enum BatchHandleError {
     Queue(#[from] QueuePgError),
 }
 
+fn map_effect_error(err: ExecuteError<QueuePgError>) -> BatchHandleError {
+    match err {
+        ExecuteError::Failed(queue_err) | ExecuteError::Uncertain(queue_err) => queue_err.into(),
+        ExecuteError::Refused(_) | ExecuteError::Cancelled | ExecuteError::CleanupFailed { .. } => {
+            QueuePgError::InvalidBatchPayload(
+                "batch planning effect refused or cancelled by effects runtime",
+            )
+            .into()
+        }
+    }
+}
+
 impl QueueStore {
     /// Plan the jobs of a batch job with this payload, with the application's clock.
     pub async fn plan_process_torrent_batch(
@@ -70,12 +86,15 @@ impl QueueStore {
     /// Each non-empty page is timestamped immediately after planning its child;
     /// a continuation is timestamped only after finalization.
     ///
+    /// Every database page fetch and clock read executes through a capability-restricted,
+    /// budget-bounded [`bitmagnet_effects::EffectRuntime`] holding only `CAP_DB_READ | CAP_CLOCK`.
+    ///
     /// Once the jobs are committed, one reads each page after this request: one that
     /// waits already, or a new one. One that runs may have read it before.
     pub async fn plan_process_torrent_batch_with_clock<C>(
         &self,
         payload: &str,
-        mut now: C,
+        now: C,
     ) -> Result<PlannedBatch, BatchHandleError>
     where
         C: FnMut() -> DateTime<Utc>,
@@ -97,25 +116,104 @@ impl QueueStore {
 
         // Whoever asks for larger jobs gets more jobs instead, and no torrent is left out.
         message.batch_size = message.batch_size.min(MOST_TORRENTS_PER_JOB);
+        let mut runtime = batch_plan_runtime(self, now, message.chunk_size);
         let mut planner = BatchPlanner::new(message);
         let mut materialized_at = Vec::new();
         let mut selected = 0_u64;
+
         while planner.should_query() {
-            let page = self
-                .select_process_torrent_batch_page(&planner.selection())
-                .await?;
+            let page = match runtime
+                .execute_async(
+                    SELECT_PAGE_SPEC,
+                    &BatchPlanEffect::SelectPage(planner.selection()),
+                )
+                .await
+            {
+                Ok(BatchPlanEffectOutput::Page(page)) => page,
+                Ok(BatchPlanEffectOutput::Timestamp(_)) => {
+                    runtime.begin_drain(StopReason::InternalFailure);
+                    let _ = runtime.finish();
+                    return Err(QueuePgError::InvalidBatchPayload(
+                        "unexpected timestamp output for page selection effect",
+                    )
+                    .into());
+                }
+                Err(err) => {
+                    runtime.begin_drain(StopReason::InternalFailure);
+                    let _ = runtime.finish();
+                    return Err(map_effect_error(err));
+                }
+            };
             let page_len = u64::try_from(page.len()).unwrap_or(u64::MAX);
-            planner.add_page(&page)?;
+            if let Err(err) = planner.add_page(&page) {
+                runtime.begin_drain(StopReason::InternalFailure);
+                let _ = runtime.finish();
+                return Err(err.into());
+            }
             if !page.is_empty() {
                 selected = selected.saturating_add(page_len);
-                materialized_at.push(now());
+                let at = match runtime
+                    .execute_async(READ_CLOCK_SPEC, &BatchPlanEffect::ReadClock)
+                    .await
+                {
+                    Ok(BatchPlanEffectOutput::Timestamp(at)) => at,
+                    Ok(BatchPlanEffectOutput::Page(_)) => {
+                        runtime.begin_drain(StopReason::InternalFailure);
+                        let _ = runtime.finish();
+                        return Err(QueuePgError::InvalidBatchPayload(
+                            "unexpected page output for clock read effect",
+                        )
+                        .into());
+                    }
+                    Err(err) => {
+                        runtime.begin_drain(StopReason::InternalFailure);
+                        let _ = runtime.finish();
+                        return Err(map_effect_error(err));
+                    }
+                };
+                materialized_at.push(at);
             }
         }
 
-        let plan = planner.finalize()?;
+        let plan = match planner.finalize() {
+            Ok(plan) => plan,
+            Err(err) => {
+                runtime.begin_drain(StopReason::InternalFailure);
+                let _ = runtime.finish();
+                return Err(err.into());
+            }
+        };
         if !plan.done {
-            materialized_at.push(now());
+            let at = match runtime
+                .execute_async(READ_CLOCK_SPEC, &BatchPlanEffect::ReadClock)
+                .await
+            {
+                Ok(BatchPlanEffectOutput::Timestamp(at)) => at,
+                Ok(BatchPlanEffectOutput::Page(_)) => {
+                    runtime.begin_drain(StopReason::InternalFailure);
+                    let _ = runtime.finish();
+                    return Err(QueuePgError::InvalidBatchPayload(
+                        "unexpected page output for continuation clock read effect",
+                    )
+                    .into());
+                }
+                Err(err) => {
+                    runtime.begin_drain(StopReason::InternalFailure);
+                    let _ = runtime.finish();
+                    return Err(map_effect_error(err));
+                }
+            };
+            materialized_at.push(at);
         }
+
+        runtime.begin_drain(StopReason::ExternalStop);
+        if runtime.finish() != ExitVerdict::Clean {
+            return Err(QueuePgError::InvalidBatchPayload(
+                "batch planning effects runtime did not finish cleanly",
+            )
+            .into());
+        }
+
         if materialized_at.len() != plan.jobs.len() {
             return Err(QueuePgError::InvalidBatchPayload(
                 "planner jobs and materialization timestamps diverged",

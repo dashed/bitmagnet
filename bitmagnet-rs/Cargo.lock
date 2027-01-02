@@ -1139,6 +1139,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-effects"
+version = "0.1.0"
+dependencies = [
+ "bitmagnet-campaign",
+ "bitmagnet-effects-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bitmagnet-effects-core"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-filesearch"
 version = "0.1.0"
 dependencies = [
@@ -1434,6 +1449,7 @@ dependencies = [
  "bitmagnet-batch-plan",
  "bitmagnet-campaign",
  "bitmagnet-db",
+ "bitmagnet-effects",
  "bitmagnet-job-plan",
  "bitmagnet-model",
  "chrono",

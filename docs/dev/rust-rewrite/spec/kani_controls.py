@@ -76,6 +76,7 @@ BEST = "bitmagnet-search", "src/best.rs", "best::proofs"
 FOLLOW = "bitmagnet-search", "src/follow.rs", "follow::proofs"
 WRITER = "bitmagnet-search", "src/writer.rs", "writer::proofs"
 STORAGE_OPT = "bitmagnet-storage-opt", "src/file_filter.rs", "file_filter::proofs"
+EFFECTS_CORE = "bitmagnet-effects-core", "src/lib.rs", "kani_proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1483,6 +1484,33 @@ CONTROLS = {
          "max summary must answer every lower-bound query identically to full scan",
          ("        Some(m) => threshold <= m,",
           "        Some(m) => threshold < m,")),
+    ],
+    EFFECTS_CORE: [
+        ("attenuate escalates capabilities instead of narrowing",
+         "cap_mask_attenuation_is_monotonic_and_never_escalates",
+         "attenuated mask never exceeds parent",
+         ("bits: self.bits & allowed.bits,", "bits: self.bits | allowed.bits,")),
+        ("submit skips capability authorization check",
+         "submit_enforces_capability_and_budget_bounds",
+         "dispatched effect has granted capability",
+         ("if !self.granted.contains(spec.required_cap) {", "if false {")),
+        ("draining allows non-cleanup effects",
+         "draining_blocks_non_cleanup_and_stopped_blocks_all",
+         "draining refuses non-cleanup effects",
+         ("                if !spec.is_cleanup {\n                    return Some(RefusalReason::Draining);\n                }",
+          "                if false {\n                    return Some(RefusalReason::Draining);\n                }")),
+        ("release_active leaks held permits on completion",
+         "settle_preserves_conservation_and_releases_permits",
+         "permits_held equals sum of active permits",
+         ("self.ledger.permits_held -= permits;", "let _ = permits;")),
+        ("can_retry skips capability revalidation after attenuation",
+         "retry_revalidates_phase_capability_and_budget",
+         "retry requires running phase, retryable spec, retry ceiling, granted cap, and dispatch budget",
+         ("if !self.granted.contains(entry.spec.required_cap) {", "if false {")),
+        ("verdict_for reports Clean despite abandoned or uncertain effects",
+         "finish_clean_verdict_is_sound_and_abort_marks_uncertain",
+         "Clean exit iff external stop with zero active, permits, abandoned, uncertain, and failed",
+         ("        && ledger.abandoned == 0\n        && ledger.uncertain == 0", "        && true")),
     ],
 }
 
