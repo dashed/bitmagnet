@@ -20,6 +20,7 @@
 mod admission;
 pub mod backoff;
 mod batch;
+mod batch_effects;
 mod batch_handler;
 mod batch_pg;
 mod claim;

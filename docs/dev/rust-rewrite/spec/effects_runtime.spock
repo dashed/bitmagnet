@@ -1,0 +1,756 @@
+// Independent formal specification of the BitMagnet Effects System (`EffectKernel` + `EffectRuntime`).
+//
+// Authoritative implementation:
+// - Pure kernel: `bitmagnet-rs/crates/bitmagnet-effects-core/src/lib.rs`
+// - Choke point: `bitmagnet-rs/crates/bitmagnet-effects/src/runtime.rs`
+//
+// Promises specified independently of implementation internals:
+// 1. Exact conservation: submitted == in_flight + succeeded + failed + cancelled + denied + uncertain.
+// 2. Capability soundness & monotonic attenuation: granted <= INITIAL_GRANTED, granted' <= granted,
+//    no effect is admitted without its required capability, and retries revalidate capability.
+// 3. Bounded resources: in_flight <= MAX_IN_FLIGHT, permits_held <= MAX_PERMITS,
+//    dispatched <= MAX_TOTAL_DISPATCHED, permits_held == sum(active permits), every active effect has permits >= 1.
+// 4. Lifecycle phase fence: Running -> Draining(reason) -> Stopped(reason); first stop reason wins;
+//    Draining refuses non-cleanup submissions and forbids retries; Stopped refuses all submissions.
+// 5. Uncertainty preservation: Uncertain settlements and abort_in_flight never count as succeeded.
+// 6. Clean exit soundness: ExitVerdict::Clean holds iff stopped via ExternalStop with zero active,
+//    zero permits_held, zero abandoned, zero uncertain, and zero failed effects.
+// 7. Liveness: under fairness, every active effect eventually settles and a draining runtime eventually stops.
+
+type Cap;
+
+type Slot;
+
+const INITIAL_GRANTED: Set<Cap>;
+const MAX_IN_FLIGHT: Int;
+const MAX_PERMITS: Int;
+const MAX_TOTAL_DISPATCHED: Int;
+const MAX_RETRIES: Int;
+const MAX_SUBMIT_PERMITS: Int;
+const MAX_SUBMISSIONS: Int;
+
+// Planted-bug switches (all false in nominal models).
+const BUG_ALLOWS_UNAUTHORIZED_CAP: Bool;
+const BUG_OVERFLOWS_PERMIT_BUDGET: Bool;
+const BUG_RETRIES_AFTER_DRAIN: Bool;
+const BUG_TREATS_UNCERTAIN_AS_SUCCEEDED: Bool;
+const BUG_CLEAN_EXIT_WITH_ABANDONED: Bool;
+const BUG_ESCALATES_ATTENUATED_CAPS: Bool;
+
+type Phase =
+    | Running
+    | Draining
+    | Stopped
+
+type StopReason =
+    | NoReason
+    | ExternalStop
+    | InternalFailure
+    | BudgetExhausted
+
+type ExitVerdict =
+    | None
+    | StillActive
+    | Clean
+    | Unclean
+
+struct State {
+    granted: Set<Cap>,
+    phase: Phase,
+    stop_reason: StopReason,
+    submitted: Int,
+    dispatched: Int,
+    in_flight: Int,
+    succeeded: Int,
+    failed: Int,
+    cancelled: Int,
+    denied: Int,
+    uncertain: Int,
+    retried: Int,
+    permits_held: Int,
+    abandoned: Int,
+    exit_verdict: ExitVerdict,
+    slot_used: Map<Slot, Bool>,
+    slot_cap: Map<Slot, Set<Cap>>,
+    slot_permits: Map<Slot, Int>,
+    slot_retryable: Map<Slot, Bool>,
+    slot_attempts: Map<Slot, Int>,
+    // Ghost history fields for independent specification checks.
+    #admitted_caps_ok: Bool,
+    #retried_while_draining: Bool,
+    #uncertain_events: Int,
+}
+
+fn valid_bounds() -> Bool {
+    MAX_IN_FLIGHT >= 1
+    && MAX_PERMITS >= 1
+    && MAX_TOTAL_DISPATCHED >= 1
+    && MAX_RETRIES >= 0
+    && MAX_SUBMIT_PERMITS >= 1
+    && MAX_SUBMISSIONS >= 1
+}
+
+impl State {
+    action init() -> State {
+        State {
+            granted: INITIAL_GRANTED,
+            phase: Running,
+            stop_reason: NoReason,
+            submitted: 0,
+            dispatched: 0,
+            in_flight: 0,
+            succeeded: 0,
+            failed: 0,
+            cancelled: 0,
+            denied: 0,
+            uncertain: 0,
+            retried: 0,
+            permits_held: 0,
+            abandoned: 0,
+            exit_verdict: None,
+            slot_used: { s -> false for s: Slot },
+            slot_cap: { s -> ({}) for s: Slot },
+            slot_permits: { s -> 0 for s: Slot },
+            slot_retryable: { s -> false for s: Slot },
+            slot_attempts: { s -> 0 for s: Slot },
+            #admitted_caps_ok: true,
+            #retried_while_draining: false,
+            #uncertain_events: 0,
+        }
+    }
+
+    fn cap_ok(self, req_cap: Set<Cap>) -> Bool {
+        req_cap <= self.granted
+    }
+
+    fn phase_allows_submit(self, is_cleanup: Bool) -> Bool {
+        match self.phase {
+            Running => true,
+            Draining => is_cleanup,
+            Stopped => false,
+        }
+    }
+
+    fn budget_allows_submit(self, permits: Int) -> Bool {
+        permits >= 1
+        && self.in_flight < MAX_IN_FLIGHT
+        && (BUG_OVERFLOWS_PERMIT_BUDGET || self.permits_held + permits <= MAX_PERMITS)
+        && self.dispatched < MAX_TOTAL_DISPATCHED
+    }
+
+    fn can_admit(self, req_cap: Set<Cap>, permits: Int, is_cleanup: Bool) -> Bool {
+        self.phase_allows_submit(is_cleanup)
+        && (BUG_ALLOWS_UNAUTHORIZED_CAP || self.cap_ok(req_cap))
+        && self.budget_allows_submit(permits)
+    }
+
+    fn can_retry_slot(self, s: Slot) -> Bool {
+        (BUG_RETRIES_AFTER_DRAIN || self.phase == Running)
+        && self.slot_retryable[s]
+        && self.slot_attempts[s] < MAX_RETRIES
+        && self.cap_ok(self.slot_cap[s])
+        && self.dispatched < MAX_TOTAL_DISPATCHED
+    }
+
+    fn compute_verdict(self, reason: StopReason) -> ExitVerdict {
+        if reason == ExternalStop
+            && self.in_flight == 0
+            && self.permits_held == 0
+            && self.failed == 0
+            && (BUG_CLEAN_EXIT_WITH_ABANDONED || (self.abandoned == 0 && self.uncertain == 0))
+        {
+            Clean
+        } else {
+            Unclean
+        }
+    }
+
+    // ---- Actions ----
+
+    action attenuate_caps(self, allowed: Set<Cap>) -> State {
+        let next_granted = if BUG_ESCALATES_ATTENUATED_CAPS {
+            self.granted | allowed
+        } else {
+            self.granted & allowed
+        };
+        require next_granted != self.granted;
+        Self {
+            ..self,
+            granted: next_granted,
+        }
+    }
+
+    action submit_admit(
+        self,
+        s: Slot,
+        req_cap: Set<Cap>,
+        permits: Int,
+        retryable: Bool,
+        is_cleanup: Bool
+    ) -> State {
+        require !self.slot_used[s];
+        require self.submitted < MAX_SUBMISSIONS;
+        require permits >= 1 && permits <= MAX_SUBMIT_PERMITS;
+        require self.can_admit(req_cap, permits, is_cleanup);
+        Self {
+            ..self,
+            submitted: self.submitted + 1,
+            dispatched: self.dispatched + 1,
+            in_flight: self.in_flight + 1,
+            permits_held: self.permits_held + permits,
+            slot_used: self.slot_used.update(s, true),
+            slot_cap: self.slot_cap.update(s, req_cap),
+            slot_permits: self.slot_permits.update(s, permits),
+            slot_retryable: self.slot_retryable.update(s, retryable),
+            slot_attempts: self.slot_attempts.update(s, 0),
+            #admitted_caps_ok: self.#admitted_caps_ok && self.cap_ok(req_cap),
+        }
+    }
+
+    action submit_refuse(
+        self,
+        req_cap: Set<Cap>,
+        permits: Int,
+        is_cleanup: Bool
+    ) -> State {
+        require self.submitted < MAX_SUBMISSIONS;
+        require permits >= 0 && permits <= MAX_SUBMIT_PERMITS;
+        require !self.can_admit(req_cap, permits, is_cleanup);
+        Self {
+            ..self,
+            submitted: self.submitted + 1,
+            denied: self.denied + 1,
+        }
+    }
+
+    action settle_succeeded(self, s: Slot) -> State {
+        require self.slot_used[s];
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+            permits_held: self.permits_held - self.slot_permits[s],
+            succeeded: self.succeeded + 1,
+            slot_used: self.slot_used.update(s, false),
+            slot_cap: self.slot_cap.update(s, {}),
+            slot_permits: self.slot_permits.update(s, 0),
+            slot_retryable: self.slot_retryable.update(s, false),
+            slot_attempts: self.slot_attempts.update(s, 0),
+        }
+    }
+
+    action settle_retry(self, s: Slot) -> State {
+        require self.slot_used[s];
+        require self.can_retry_slot(s);
+        Self {
+            ..self,
+            dispatched: self.dispatched + 1,
+            retried: self.retried + 1,
+            slot_attempts: self.slot_attempts.update(s, self.slot_attempts[s] + 1),
+            #retried_while_draining: self.#retried_while_draining || self.phase != Running,
+        }
+    }
+
+    action settle_transient_exhausted(self, s: Slot) -> State {
+        require self.slot_used[s];
+        require !self.can_retry_slot(s);
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+            permits_held: self.permits_held - self.slot_permits[s],
+            failed: self.failed + 1,
+            slot_used: self.slot_used.update(s, false),
+            slot_cap: self.slot_cap.update(s, {}),
+            slot_permits: self.slot_permits.update(s, 0),
+            slot_retryable: self.slot_retryable.update(s, false),
+            slot_attempts: self.slot_attempts.update(s, 0),
+        }
+    }
+
+    action settle_permanent_failed(self, s: Slot) -> State {
+        require self.slot_used[s];
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+            permits_held: self.permits_held - self.slot_permits[s],
+            failed: self.failed + 1,
+            slot_used: self.slot_used.update(s, false),
+            slot_cap: self.slot_cap.update(s, {}),
+            slot_permits: self.slot_permits.update(s, 0),
+            slot_retryable: self.slot_retryable.update(s, false),
+            slot_attempts: self.slot_attempts.update(s, 0),
+        }
+    }
+
+    action settle_cancelled(self, s: Slot) -> State {
+        require self.slot_used[s];
+        Self {
+            ..self,
+            in_flight: self.in_flight - 1,
+            permits_held: self.permits_held - self.slot_permits[s],
+            cancelled: self.cancelled + 1,
+            slot_used: self.slot_used.update(s, false),
+            slot_cap: self.slot_cap.update(s, {}),
+            slot_permits: self.slot_permits.update(s, 0),
+            slot_retryable: self.slot_retryable.update(s, false),
+            slot_attempts: self.slot_attempts.update(s, 0),
+        }
+    }
+
+    action settle_uncertain(self, s: Slot) -> State {
+        require self.slot_used[s];
+        if BUG_TREATS_UNCERTAIN_AS_SUCCEEDED {
+            Self {
+                ..self,
+                in_flight: self.in_flight - 1,
+                permits_held: self.permits_held - self.slot_permits[s],
+                succeeded: self.succeeded + 1,
+                slot_used: self.slot_used.update(s, false),
+                slot_cap: self.slot_cap.update(s, {}),
+                slot_permits: self.slot_permits.update(s, 0),
+                slot_retryable: self.slot_retryable.update(s, false),
+                slot_attempts: self.slot_attempts.update(s, 0),
+                #uncertain_events: self.#uncertain_events + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                in_flight: self.in_flight - 1,
+                permits_held: self.permits_held - self.slot_permits[s],
+                uncertain: self.uncertain + 1,
+                abandoned: self.abandoned + 1,
+                slot_used: self.slot_used.update(s, false),
+                slot_cap: self.slot_cap.update(s, {}),
+                slot_permits: self.slot_permits.update(s, 0),
+                slot_retryable: self.slot_retryable.update(s, false),
+                slot_attempts: self.slot_attempts.update(s, 0),
+                #uncertain_events: self.#uncertain_events + 1,
+            }
+        }
+    }
+
+    action begin_drain(self, reason: StopReason) -> State {
+        require self.phase == Running;
+        require reason != NoReason;
+        Self {
+            ..self,
+            phase: Draining,
+            stop_reason: reason,
+        }
+    }
+
+    action abort_in_flight(self) -> State {
+        require self.in_flight > 0;
+        let n = self.in_flight;
+        Self {
+            ..self,
+            in_flight: 0,
+            permits_held: 0,
+            uncertain: self.uncertain + n,
+            abandoned: self.abandoned + n,
+            slot_used: { s -> false for s: Slot },
+            slot_cap: { s -> ({}) for s: Slot },
+            slot_permits: { s -> 0 for s: Slot },
+            slot_retryable: { s -> false for s: Slot },
+            slot_attempts: { s -> 0 for s: Slot },
+            #uncertain_events: self.#uncertain_events + n,
+        }
+    }
+
+    action finish(self) -> State {
+        require self.in_flight == 0;
+        require self.phase != Stopped;
+        let reason = if self.phase == Running { InternalFailure } else { self.stop_reason };
+        let verdict = self.compute_verdict(reason);
+        Self {
+            ..self,
+            phase: Stopped,
+            stop_reason: reason,
+            exit_verdict: verdict,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any allowed in { s for s in ({ c for c: Cap }).subsets() } {
+                self.attenuate_caps(allowed)
+            },
+            any s: Slot,
+            req_cap in { c_set for c_set in ({ c for c: Cap }).subsets() },
+            permits in 1..=MAX_SUBMIT_PERMITS,
+            retryable in {false, true},
+            is_cleanup in {false, true} {
+                self.submit_admit(s, req_cap, permits, retryable, is_cleanup)
+            },
+            any req_cap in { c_set for c_set in ({ c for c: Cap }).subsets() },
+            permits in 0..=MAX_SUBMIT_PERMITS,
+            is_cleanup in {false, true} {
+                self.submit_refuse(req_cap, permits, is_cleanup)
+            },
+            any s: Slot {
+                self.settle_succeeded(s),
+                self.settle_retry(s),
+                self.settle_transient_exhausted(s),
+                self.settle_permanent_failed(s),
+                self.settle_cancelled(s),
+                self.settle_uncertain(s),
+            },
+            any reason in {ExternalStop, InternalFailure, BudgetExhausted} {
+                self.begin_drain(reason)
+            },
+            self.abort_in_flight(),
+            self.finish(),
+        }
+    }
+
+    // ---- Safety Invariants ----
+
+    // 1. Exact conservation of every submitted effect.
+    fn conservation(self) -> Bool {
+        self.submitted
+        == self.in_flight + self.succeeded + self.failed + self.cancelled + self.denied + self.uncertain
+    }
+
+    // 2. Bounded in-flight, permits, and total dispatches.
+    fn budget_bounds(self) -> Bool {
+        self.in_flight >= 0
+        && self.in_flight <= MAX_IN_FLIGHT
+        && self.permits_held >= 0
+        && self.permits_held <= MAX_PERMITS
+        && self.dispatched >= 0
+        && self.dispatched <= MAX_TOTAL_DISPATCHED
+        && self.succeeded >= 0
+        && self.failed >= 0
+        && self.cancelled >= 0
+        && self.denied >= 0
+        && self.uncertain >= 0
+        && self.retried >= 0
+        && self.abandoned >= 0
+    }
+
+    // 3. Exact agreement between ledger counters and active slot table (finite models).
+    fn active_table_consistent(self) -> Bool {
+        let active_slots = { s for s: Slot if self.slot_used[s] };
+        self.in_flight == active_slots.len()
+        && (all s: Slot { !self.slot_used[s] } ==> self.permits_held == 0)
+        && (all s: Slot {
+            self.slot_used[s] && (all o: Slot { o != s ==> !self.slot_used[o] })
+            ==> self.permits_held == self.slot_permits[s]
+        })
+        && (all s1: Slot, s2: Slot {
+            s1 != s2 && self.slot_used[s1] && self.slot_used[s2]
+            ==> self.permits_held == self.slot_permits[s1] + self.slot_permits[s2]
+        })
+        && all s: Slot {
+            self.slot_used[s] ==> self.slot_permits[s] >= 1 && self.slot_attempts[s] <= MAX_RETRIES
+        }
+    }
+
+    // 4. Capabilities never escalate beyond initial grant.
+    fn caps_never_escalate(self) -> Bool {
+        self.granted <= INITIAL_GRANTED
+    }
+
+    // 5. Every admitted effect satisfied capability checks at admission.
+    fn only_authorized_active(self) -> Bool {
+        self.#admitted_caps_ok
+    }
+
+    // 6. Retries never happen once draining or stopped.
+    fn no_retry_while_draining(self) -> Bool {
+        !self.#retried_while_draining
+    }
+
+    // 7. Uncertain or aborted effects are always accounted as uncertain and abandoned, never succeeded.
+    fn uncertain_never_succeeded(self) -> Bool {
+        self.uncertain == self.#uncertain_events
+        && self.abandoned == self.#uncertain_events
+    }
+
+    // 8. Lifecycle phase and clean-exit verdict soundness.
+    fn clean_exit_sound(self) -> Bool {
+        ((self.phase == Running) == (self.stop_reason == NoReason))
+        && (self.phase == Stopped ==> self.in_flight == 0 && self.permits_held == 0)
+        && (self.exit_verdict == Clean
+            ==> self.phase == Stopped
+            && self.stop_reason == ExternalStop
+            && self.in_flight == 0
+            && self.permits_held == 0
+            && self.abandoned == 0
+            && self.uncertain == 0
+            && self.failed == 0)
+        && (self.phase == Stopped ==> self.exit_verdict == Clean || self.exit_verdict == Unclean)
+        && (self.phase != Stopped ==> self.exit_verdict == None)
+    }
+
+    // ---- Step Properties ----
+
+    fn monotonic_caps_and_counters(self, next: State) -> Bool {
+        next.granted <= self.granted
+        && next.submitted >= self.submitted
+        && next.dispatched >= self.dispatched
+        && next.succeeded >= self.succeeded
+        && next.failed >= self.failed
+        && next.cancelled >= self.cancelled
+        && next.denied >= self.denied
+        && next.uncertain >= self.uncertain
+        && next.retried >= self.retried
+        && next.abandoned >= self.abandoned
+    }
+
+    fn phase_monotone_and_stop_fence(self, next: State) -> Bool {
+        (self.phase == Draining ==> next.phase != Running && next.stop_reason == self.stop_reason)
+        && (self.phase == Stopped
+            ==> next.phase == Stopped
+            && next.stop_reason == self.stop_reason
+            && next.dispatched == self.dispatched
+            && next.in_flight == 0)
+    }
+
+    // ---- Inductive Invariant for Unbounded Proof (`spock prove`) ----
+
+    fn ind_inv(self) -> Bool {
+        self.conservation()
+        && self.budget_bounds()
+        && self.caps_never_escalate()
+        && self.only_authorized_active()
+        && self.no_retry_while_draining()
+        && self.uncertain_never_succeeded()
+        && self.clean_exit_sound()
+        && self.submitted >= 0
+        && self.submitted <= MAX_SUBMISSIONS
+        && self.#uncertain_events >= 0
+        && all s: Slot {
+            self.slot_used[s]
+            ==> self.slot_permits[s] >= 1
+            && self.slot_attempts[s] >= 0
+            && self.slot_attempts[s] <= MAX_RETRIES
+            && self.in_flight >= 1
+            && self.permits_held >= self.slot_permits[s]
+        }
+        && (all s: Slot { !self.slot_used[s] } ==> self.in_flight == 0 && self.permits_held == 0)
+        && all s: Slot {
+            self.slot_used[s] && (all o: Slot { o != s ==> !self.slot_used[o] })
+            ==> self.in_flight == 1 && self.permits_held == self.slot_permits[s]
+        }
+        && all s1: Slot, s2: Slot {
+            s1 != s2 && self.slot_used[s1] && self.slot_used[s2]
+            ==> self.in_flight == 2
+            && self.permits_held == self.slot_permits[s1] + self.slot_permits[s2]
+        }
+    }
+
+    // ---- Liveness Properties ----
+
+    // Every active effect eventually completes (via settle or abort).
+    fn active_eventually_drains() -> Temporal {
+        leads_to(
+            fn(s: State) { s.in_flight > 0 },
+            fn(s: State) { s.in_flight == 0 }
+        )
+    }
+
+    // Once draining, the runtime eventually reaches Stopped.
+    fn draining_eventually_stops() -> Temporal {
+        leads_to(
+            fn(s: State) { s.phase == Draining },
+            fn(s: State) { s.phase == Stopped }
+        )
+    }
+}
+
+// =========================================================================
+// Nominal Finite Safety Model
+// =========================================================================
+
+model effects_runtime {
+    type Cap = {DbRead, DbWrite, Cleanup};
+    type Slot = {S1, S2};
+    const INITIAL_GRANTED = {DbRead, Cleanup};
+    const MAX_IN_FLIGHT = 2;
+    const MAX_PERMITS = 3;
+    const MAX_TOTAL_DISPATCHED = 4;
+    const MAX_RETRIES = 1;
+    const MAX_SUBMIT_PERMITS = 2;
+    const MAX_SUBMISSIONS = 3;
+    const BUG_ALLOWS_UNAUTHORIZED_CAP = false;
+    const BUG_OVERFLOWS_PERMIT_BUDGET = false;
+    const BUG_RETRIES_AFTER_DRAIN = false;
+    const BUG_TREATS_UNCERTAIN_AS_SUCCEEDED = false;
+    const BUG_CLEAN_EXIT_WITH_ABANDONED = false;
+    const BUG_ESCALATES_ATTENUATED_CAPS = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [
+        State::conservation,
+        State::budget_bounds,
+        State::active_table_consistent,
+        State::caps_never_escalate,
+        State::only_authorized_active,
+        State::no_retry_while_draining,
+        State::uncertain_never_succeeded,
+        State::clean_exit_sound,
+    ];
+    step_properties = [
+        State::monotonic_caps_and_counters,
+        State::phase_monotone_and_stop_fence,
+    ];
+    symmetry = [Slot];
+    deadlock = false;
+    expect = ok;
+}
+
+// =========================================================================
+// Liveness Model (with fairness, no symmetry)
+// =========================================================================
+
+model effects_liveness {
+    ..effects_runtime;
+    type Cap = {DbRead, Cleanup};
+    const INITIAL_GRANTED = {DbRead, Cleanup};
+    const MAX_IN_FLIGHT = 2;
+    const MAX_PERMITS = 2;
+    const MAX_TOTAL_DISPATCHED = 3;
+    const MAX_RETRIES = 1;
+    const MAX_SUBMIT_PERMITS = 1;
+    const MAX_SUBMISSIONS = 2;
+    symmetry = [];
+    invariants = [State::conservation, State::clean_exit_sound];
+    step_properties = [];
+    properties = [
+        State::active_eventually_drains,
+        State::draining_eventually_stops,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.abort_in_flight() }),
+        weakly_fair(fn(s: State) { s.finish() }),
+    ];
+    expect = ok;
+}
+
+// =========================================================================
+// Unbounded Inductive Proof (`spock prove` via Z3)
+// Leaves Cap, INITIAL_GRANTED, MAX_IN_FLIGHT, MAX_PERMITS, MAX_TOTAL_DISPATCHED,
+// MAX_RETRIES, MAX_SUBMIT_PERMITS, and MAX_SUBMISSIONS completely UNBOUND!
+// =========================================================================
+
+model effects_unbounded {
+    type Slot = {S1, S2};
+    const BUG_ALLOWS_UNAUTHORIZED_CAP = false;
+    const BUG_OVERFLOWS_PERMIT_BUDGET = false;
+    const BUG_RETRIES_AFTER_DRAIN = false;
+    const BUG_TREATS_UNCERTAIN_AS_SUCCEEDED = false;
+    const BUG_CLEAN_EXIT_WITH_ABANDONED = false;
+    const BUG_ESCALATES_ATTENUATED_CAPS = false;
+    init = State::init;
+    next = State::next;
+    assumptions = [valid_bounds];
+    invariants = [
+        State::conservation,
+        State::budget_bounds,
+        State::caps_never_escalate,
+        State::only_authorized_active,
+        State::no_retry_while_draining,
+        State::uncertain_never_succeeded,
+        State::clean_exit_sound,
+    ];
+    inductive = [State::ind_inv];
+    step_properties = [
+        State::monotonic_caps_and_counters,
+        State::phase_monotone_and_stop_fence,
+    ];
+    deadlock = false;
+    expect = ok;
+}
+
+// =========================================================================
+// 6 Planted-Bug Negative-Control Models (each checks ONLY its violated rule)
+// =========================================================================
+
+model bug_allows_unauthorized_cap {
+    ..effects_runtime;
+    const BUG_ALLOWS_UNAUTHORIZED_CAP = true;
+    invariants = [State::only_authorized_active];
+    step_properties = [];
+    expect = invariant(State::only_authorized_active);
+}
+
+model bug_overflows_permit_budget {
+    ..effects_runtime;
+    const BUG_OVERFLOWS_PERMIT_BUDGET = true;
+    invariants = [State::budget_bounds];
+    step_properties = [];
+    expect = invariant(State::budget_bounds);
+}
+
+model bug_retries_after_drain {
+    ..effects_runtime;
+    const BUG_RETRIES_AFTER_DRAIN = true;
+    invariants = [State::no_retry_while_draining];
+    step_properties = [];
+    expect = invariant(State::no_retry_while_draining);
+}
+
+model bug_treats_uncertain_as_succeeded {
+    ..effects_runtime;
+    const BUG_TREATS_UNCERTAIN_AS_SUCCEEDED = true;
+    invariants = [State::uncertain_never_succeeded];
+    step_properties = [];
+    expect = invariant(State::uncertain_never_succeeded);
+}
+
+model bug_clean_exit_with_abandoned {
+    ..effects_runtime;
+    const BUG_CLEAN_EXIT_WITH_ABANDONED = true;
+    invariants = [State::clean_exit_sound];
+    step_properties = [];
+    expect = invariant(State::clean_exit_sound);
+}
+
+model bug_escalates_attenuated_caps {
+    ..effects_runtime;
+    const BUG_ESCALATES_ATTENUATED_CAPS = true;
+    invariants = [State::caps_never_escalate];
+    step_properties = [];
+    expect = invariant(State::caps_never_escalate);
+}
+
+// =========================================================================
+// Driver & Trace Conformance Model + `spock test` Blocks
+// =========================================================================
+
+model driven {
+    ..effects_runtime;
+    symmetry = [];
+}
+
+test real_effects_runtime {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-effects-runtime.sh";
+    args = [];
+    seeds = 40;
+    steps = 30;
+    disabled_every = 4;
+    coverage = strict;
+    expect = ok;
+}
+
+test bug_driver_refuses_everything {
+    ..real_effects_runtime;
+    args = ["--bug=refuses-everything"];
+    expect = refused_enabled;
+}
+
+test bug_driver_escalates_caps {
+    ..real_effects_runtime;
+    args = ["--bug=escalate-caps"];
+    expect = diverges;
+}
+
+test bug_driver_leaks_permits {
+    ..real_effects_runtime;
+    args = ["--bug=leak-permits"];
+    expect = diverges;
+}

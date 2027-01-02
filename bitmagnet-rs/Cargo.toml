@@ -21,6 +21,9 @@ members = [
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-batch-plan",
     "crates/bitmagnet-job-plan",
+    # Pure capability, budget, and conservation kernel for the effects system. Without I/O, so that it can be proven.
+    "crates/bitmagnet-effects-core",
+    "crates/bitmagnet-effects",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.

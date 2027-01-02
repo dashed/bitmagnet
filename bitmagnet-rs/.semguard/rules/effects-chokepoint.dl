@@ -1,0 +1,9 @@
+% Only the effects runtime opens an EffectKernel, and only the batch effects handler
+% runs the raw PostgreSQL batch-page selection query.
+%
+% The proofs and models are about EffectKernel and the EffectRuntime choke point.
+% Calling execute_batch_page_select outside batch_effects.rs would bypass capability
+% and budget enforcement in batch planning.
+door("bitmagnet_effects_core::EffectKernel", "crates/bitmagnet-effects/src/runtime.rs").
+door("bitmagnet_queue::batch_pg::execute_batch_page_select", "crates/bitmagnet-queue/src/batch_effects.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
