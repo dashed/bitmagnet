@@ -49,6 +49,15 @@ pub struct HydrateOptions {
     pub max_files_data_bytes: Option<u64>,
 }
 
+impl HydrateOptions {
+    /// True when heavyweight `torrents.files_data` blobs are deferred and NOT
+    /// projected in the hydration query (ordinary search pages).
+    #[must_use]
+    pub const fn is_deferred(self) -> bool {
+        !self.files_data
+    }
+}
+
 /// A single positional bind value for a `$N` placeholder, in declaration order.
 ///
 /// `Tsquery` and `Timestamp` are bound as text and cast to `::tsquery` and
@@ -199,6 +208,7 @@ impl SearchQuery {
         reader: Reader<'_>,
         options: HydrateOptions,
     ) -> Result<Vec<SearchResultItem>> {
+        record_hydration_mode(options);
         let has_query_string_rank = self.words().is_some();
         let sql = candidate_hydration_sql(&self.ordering_sql()?, options, has_query_string_rank)?;
         let rows = reader.fetch_all(self.bound(sql)).await?;
@@ -297,6 +307,7 @@ pub(crate) async fn hydrate(
     snapshot: Snapshot,
     options: HydrateOptions,
 ) -> Result<Vec<SearchResultItem>> {
+    record_hydration_mode(options);
     let mut ordered: Vec<OrderedRow> = Vec::with_capacity(rows.len());
     for row in rows {
         ordered.push(decode_ordered_row(row, has_query_string_rank)?);
@@ -462,7 +473,11 @@ fn decode_hydration_row(row: &PgRow, options: HydrateOptions) -> Result<(String,
                 row.try_get("torrent_files_count")?,
             )?,
             files_data: if options.files_data {
-                row.try_get("torrent_files_data")?
+                let blob: Option<Vec<u8>> = row.try_get("torrent_files_data")?;
+                if let Some(bytes) = blob.as_ref() {
+                    HYDRATION_BLOB_BYTES.inc_by(bytes.len() as u64);
+                }
+                blob
             } else {
                 None
             },
@@ -578,6 +593,38 @@ static INCOMPLETE: LazyLock<IntCounter> = LazyLock::new(|| {
         "Searches that failed because a torrent of their result is not in the database.",
     )
 });
+
+/// How many hydrated search pages deferred `torrents.files_data` (ordinary pages).
+static HYDRATION_DEFERRED_PAGES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "bitmagnet_search_hydration_deferred_pages_total",
+        "Hydrated search pages executed without selecting torrents.files_data blobs.",
+    )
+});
+
+/// How many hydrated search pages explicitly requested `torrents.files_data` (file refine).
+static HYDRATION_BLOB_PAGES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "bitmagnet_search_hydration_blob_pages_total",
+        "Hydrated search pages that explicitly requested torrents.files_data blobs.",
+    )
+});
+
+/// Total compressed `torrents.files_data` bytes materialized during blob-enabled hydration.
+static HYDRATION_BLOB_BYTES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter(
+        "bitmagnet_search_hydration_files_data_bytes_total",
+        "Compressed bytes of torrents.files_data materialized during blob-enabled hydration.",
+    )
+});
+
+fn record_hydration_mode(options: HydrateOptions) {
+    if options.is_deferred() {
+        HYDRATION_DEFERRED_PAGES.inc();
+    } else {
+        HYDRATION_BLOB_PAGES.inc();
+    }
+}
 
 fn assemble_items(
     ordered: Vec<OrderedRow>,
@@ -893,7 +940,7 @@ fn files_data_projection(options: HydrateOptions) -> String {
     }
 }
 
-fn hydration_by_id_sql(options: HydrateOptions) -> String {
+pub(crate) fn hydration_by_id_sql(options: HydrateOptions) -> String {
     let files_column = files_data_projection(options);
     format!(
         "{HYDRATION_SELECT},\n       {}{files_column}{HYDRATION_FROM}",
@@ -901,7 +948,7 @@ fn hydration_by_id_sql(options: HydrateOptions) -> String {
     )
 }
 
-fn candidate_hydration_sql(
+pub(crate) fn candidate_hydration_sql(
     membership_sql: &str,
     options: HydrateOptions,
     has_query_string_rank: bool,

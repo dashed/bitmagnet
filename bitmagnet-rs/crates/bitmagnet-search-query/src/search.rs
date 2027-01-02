@@ -333,6 +333,9 @@ fn effective_orders(
 mod both_ways;
 
 #[cfg(test)]
+mod deferred_hydration_805;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::criteria::Criteria;
