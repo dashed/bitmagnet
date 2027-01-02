@@ -33,6 +33,7 @@ ENDS = {
     "inductive": (rf"proved {SOME} obligations", "refused .+"),
     "theorem": (AXIOMS, None),
     "proof": (AXIOMS, None),
+    "refinement": (AXIOMS, None),
     "driver": (rf"ok in {SOME} runs(?:, {SOME} of {SOME} actions\b.*)?",
                r"(?:diverges|refused_enabled|invariant\(\S+\))(?: at (?!State::init\b).+)?"),
     "trace": (rf"matches all {SOME} lines", rf"diverges at line {SOME}"),
@@ -154,6 +155,14 @@ def translated():
     listed = (campaigns.PROOFS / "crates.txt").read_text().splitlines()
     pairs = [line.split()[:2] for line in listed if line.strip() and not line.startswith("#")]
     return {name: crate for crate, folder in pairs for name in (crate.replace("-", "_"), folder)}
+
+
+@cache
+def translated_folders():
+    """{name: folder} of the crates with proofs about their translation."""
+    listed = (campaigns.PROOFS / "crates.txt").read_text().splitlines()
+    pairs = [line.split()[:2] for line in listed if line.strip() and not line.startswith("#")]
+    return {name: folder for crate, folder in pairs for name in (crate.replace("-", "_"), folder)}
 
 
 @cache
@@ -288,6 +297,17 @@ def source(campaign, guarantee):
         if crate not in crates:
             return None, f"{crate or name} is not a translated crate of its `owner`"
         return crate, None
+    if kind == "refinement":
+        prefix = name.partition(".")[0]
+        crate = translated().get(prefix)
+        if crate not in crates:
+            return None, f"{crate or name} is not a translated crate of its `owner`"
+        folder = translated_folders()[prefix]
+        refinement_file = campaigns.PROOFS / folder / "Refinement.lean"
+        path = refinement_file.relative_to(ROOT) if refinement_file.is_relative_to(ROOT) else refinement_file
+        if not refinement_file.is_file() or name not in theorems(path):
+            return None, f"{folder}/Refinement.lean has no theorem {name}"
+        return crate, None
     if kind in ("harness", "test"):
         if own := [module_of(path) for path in owner if is_in(name, path)]:
             return max(own, key=len), None
@@ -379,7 +399,8 @@ def bugs_for_tests(name):
                     lines.add(f"generated {catch.property}")
         for catch in bug.unproven:
             folder = proof_controls.folder_of(bug)
-            lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
+            targets = proof_controls.targets(folder)
+            lines |= {f"{targets[name][0]} {targets[name][1]}" for name in catch.loses}
         # Roles and migrations are beside the workspace.
         yield posixpath.normpath(f"bitmagnet-rs/{bug.file}"), lines
 

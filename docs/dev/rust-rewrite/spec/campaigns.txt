@@ -3005,6 +3005,8 @@ proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sou
 proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
+refinement bitmagnet_lock_order.lock_order_refines_spec  Classical.choice, Quot.sound, propext
+refinement bitmagnet_lock_order.reachable_refines_spec   Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext

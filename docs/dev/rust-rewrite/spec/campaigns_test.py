@@ -1353,19 +1353,32 @@ class Proofs(unittest.TestCase):
 
     PROMISE = ('{"name":"tree.ends","module":"Tree.Promises","theorem":true,"replaced":false,'
                '"axioms":["propext"]}\n')
+    REFINEMENT = PROMISE.replace("ends", "refines_spec").replace("Tree.Promises", "Tree.Refinement")
     LEMMA = PROMISE.replace("ends", "helps").replace("Tree.Promises", "Tree.Proof.Bits")
     CODE = LEMMA.replace("helps", "put").replace("Proof.Bits", "Translated").replace("true", "false")
 
-    def judge(self, text):
+    def judge(self, text, wanted=None):
         results, broken = campaigns.collect(campaigns.from_proofs(text))
         with contextlib.redirect_stdout(io.StringIO()) as printed:
-            wanted = {"proof tree.ends": "propext"}
+            wanted = {"proof tree.ends": "propext"} if wanted is None else wanted
             return campaigns.compare("proofs", wanted, results, broken), printed.getvalue()
 
     def test_only_a_promise_needs_a_line(self):
         code, printed = self.judge(self.PROMISE + self.LEMMA)
         self.assertEqual(code, 0, printed)
         self.assertIn("Holds: 1\n  proof tree.ends  propext\n", printed)
+
+    def test_refinement_theorems_are_classified_and_checked(self):
+        wanted = {"proof tree.ends": "propext", "refinement tree.refines_spec": "propext"}
+        code, printed = self.judge(self.PROMISE + self.REFINEMENT + self.LEMMA, wanted=wanted)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 2\n  proof tree.ends  propext\n  refinement tree.refines_spec  propext\n", printed)
+        code, printed = self.judge(self.PROMISE + self.REFINEMENT.replace("propext", "sorryAx"), wanted=wanted)
+        self.assertEqual(code, 2, printed)
+        self.assertIn("NO VERDICT  refinement tree.refines_spec: error: rests on sorryAx", printed)
+        code, printed = self.judge(self.PROMISE + self.REFINEMENT, wanted={"proof tree.ends": "propext"})
+        self.assertEqual(code, 2, printed)
+        self.assertIn("under [proofs]:\nrefinement tree.refines_spec  propext", printed)
 
     def test_one_thing_wrong(self):
         for what, text, want in (
@@ -1388,8 +1401,13 @@ class Proofs(unittest.TestCase):
             modules = command[command.index("--run") + 2:]
             if len({module.split(".")[0] for module in modules}) > 1:
                 raise campaigns.NoVerdict("environment already contains 'instDiscriminantNextIsize'")
-            return "".join(self.PROMISE.replace("Tree.Promises", module).replace("tree", module.split(".")[0])
-                           for module in modules if module.endswith(".Promises"))
+            lines = []
+            for module in modules:
+                if module.endswith(".Promises"):
+                    lines.append(self.PROMISE.replace("Tree.Promises", module).replace("tree", module.split(".")[0]))
+                elif module.endswith(".Refinement"):
+                    lines.append(self.REFINEMENT.replace("Tree.Refinement", module).replace("tree", module.split(".")[0]))
+            return "".join(lines)
 
         with tempfile.TemporaryDirectory() as scratch:
             proofs = Path(scratch)
@@ -1398,6 +1416,7 @@ class Proofs(unittest.TestCase):
                 (proofs / folder).mkdir()
                 for name in ("Promises", "Spec", "Translated"):
                     (proofs / folder / f"{name}.lean").touch()
+            (proofs / "Tree" / "Refinement.lean").touch()
             fake_compiler = mock.Mock(
                 tag="v4.36.0-slean.1.31.0",
                 lean_version="4.36.0",
@@ -1408,7 +1427,7 @@ class Proofs(unittest.TestCase):
                   mock.patch.object(campaigns.subprocess, "run", return_value=mock.Mock(returncode=0))):
                 found = list(campaigns.proofs())
         self.assertEqual([name for name, *_ in found], [
-            "tool slean", "tool lean", "proof List.ends", "proof Tree.ends"])
+            "tool slean", "tool lean", "proof List.ends", "proof Tree.ends", "refinement Tree.refines_spec"])
 
 
 class SleanToolchain(unittest.TestCase):
@@ -2320,6 +2339,69 @@ class Evidence(unittest.TestCase):
                 self.addCleanup(evidence.without_a_test.cache_clear)
                 self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)
 
+    def test_refinement_evidence_judging_source_and_l6_validation(self):
+        self.assertTrue(evidence.judged("refinement one.refines_spec", "no axioms"))
+        self.assertTrue(evidence.judged("refinement one.refines_spec", "Classical.choice, Quot.sound, propext"))
+        self.assertIsNone(evidence.judged("refinement one.refines_spec", "propext, sorryAx"))
+        self.assertIsNone(evidence.judged("refinement one.refines_spec", "Lean.ofReduceBool"))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            proofs = root / "bitmagnet-proofs"
+            (proofs / "One").mkdir(parents=True)
+            (proofs / "Two").mkdir(parents=True)
+            (proofs / "crates.txt").write_text("one One\ntwo Two\n")
+            (proofs / "One" / "Refinement.lean").write_text(
+                "module\nnamespace one\ntheorem refines_spec : True := trivial\nend one\n"
+            )
+            cached = (evidence.translated, evidence.translated_folders, evidence.theorems)
+            for one in cached:
+                one.cache_clear()
+                self.addCleanup(one.cache_clear)
+            with (mock.patch.object(campaigns, "PROOFS", proofs),
+                  mock.patch.object(evidence, "ROOT", root)):
+                guarantee = {"owner": ["bitmagnet-rs/crates/one/src/lib.rs"]}
+                self.assertEqual(evidence.source("refinement one.refines_spec", guarantee), ("one", None))
+                self.assertEqual(
+                    evidence.source("refinement one.missing", guarantee),
+                    (None, "One/Refinement.lean has no theorem one.missing"),
+                )
+                self.assertEqual(
+                    evidence.source("refinement two.refines_spec", guarantee),
+                    (None, "two is not a translated crate of its `owner`"),
+                )
+                self.assertEqual(
+                    evidence.source("refinement two.refines_spec", {"owner": ["bitmagnet-rs/crates/two/src/lib.rs"]}),
+                    (None, "Two/Refinement.lean has no theorem two.refines_spec"),
+                )
+
+        owner = "bitmagnet-rs/crates/one/src/lib.rs"
+        proof_line, ref_line = "proof one.it_adds", "refinement one.refines_spec"
+        counted = [(proof_line, "one", True), (ref_line, "one", True)]
+        guarantee = {
+            "owner": [owner],
+            "levels": [1, 5, 6],
+            "states": {
+                proof_line: "Both numbers come out as their sum",
+                ref_line: "The translated crate refines the abstract specification",
+            },
+            "planted": ["planted/some.toml"],
+        }
+        with (mock.patch.object(evidence, "without_a_test", return_value=[]),
+              mock.patch.object(evidence, "noticed", side_effect=lambda _, __, lines: int(ref_line in lines))):
+            self.assertEqual(list(assurance.without_proof(guarantee, counted, 6)), [])
+            self.assertIn(
+                "level 5 needs something that is refused",
+                "\n".join(assurance.without_proof(guarantee, counted, 5)),
+            )
+        with (mock.patch.object(evidence, "without_a_test", return_value=[]),
+              mock.patch.object(evidence, "noticed", side_effect=lambda _, __, lines: int(proof_line in lines))):
+            self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), [])
+            self.assertIn(
+                "level 6 needs something that is refused",
+                "\n".join(assurance.without_proof(guarantee, counted, 6)),
+            )
+
     def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
         for says, belongs in {
                 "#[cfg(kani)]\nmod proofs;\n": True,
@@ -2519,6 +2601,19 @@ for line in lines:
         self.assertIn("refused: it adds two", printed)
         self.assertIn("add_spec: unsolved goals\n  without a proof: it_adds\n", printed)
         self.assertIn("| it adds two | add_spec | unsolved goals | it_adds |", self.summary)
+
+    def test_refinement_theorems_are_checked_by_proof_controls(self):
+        refinement = ("module\npublic import One.Proof.Lemmas\n\n@[expose] public section\n\nnamespace one\n\n"
+                      "theorem refines_spec : True :=\n  trivial\n\nend one\n")
+        with mock.patch.dict(self.FILES, {"Refinement.lean": refinement}):
+            catch = 'proof = "add_spec", loses = ["it_adds", "refines_spec"]'
+            breaks = (*self.BREAKS, "refines_spec says propext, sorryAx")
+            ended, printed = self.plant({"breaks refinement": breaks}, catch=catch)
+            self.assertEqual(ended, 0, printed)
+            self.assertIn("without a proof: it_adds, refines_spec\n", printed)
+            ended, printed = self.plant({"keeps refinement": self.BREAKS}, catch=catch)
+            self.assertEqual(ended, 1, printed)
+            self.assertIn("still proven: refines_spec", printed)
 
     def test_nothing_else_is_refused(self):
         lost = "it_adds says sorryAx"
