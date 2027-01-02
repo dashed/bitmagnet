@@ -1,0 +1,563 @@
+// Simultaneous first save, DHT scrape/rescrape, import, delete, rescrape clock read,
+// and classifier job execution over `torrents` and `torrents_torrent_sources` (#804).
+//
+// Models the authoritative semantics of:
+// - `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs` (first save: ON CONFLICT DO NOTHING + job)
+// - `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs` (scrape: FOR KEY SHARE + seen_count+1 +
+//   updated_at advance + NULLIF legacy zero published_at + NO classifier job)
+// - `bitmagnet-importer/src/rows.rs` (import: WHERE old.published_at IS DISTINCT FROM EXCLUDED.published_at
+//   + job on insert/change, preserves seeders/leechers/seen_count)
+// - `bitmagnet-blocking/src/versions.rs` (delete cascades sources and blocks hash)
+// - `bitmagnet-dht-crawler/src/info_hash_triage.rs` (rescrape clock read: needs scrape iff counts
+//   missing or updated_at < now - threshold)
+// - `bitmagnet-processor/src/writer_projection.rs` (published_at fallback & max seeders/leechers)
+//
+// Writers of `sources`:
+//   - `first_save`: inserts ('dht', ...) if absent (`ON CONFLICT DO NOTHING`)
+//   - `scrape_commit`: upserts ('dht', ...) if parent exists (`FOR KEY SHARE`)
+//   - `import_commit`: upserts (src, ...) for 'dht' or 'rarbg'
+//   - `delete`: removes torrent and cascades all its source rows
+
+type Source =
+    | Dht
+    | Rarbg
+
+// Published date state on a source row.
+// LegacyZero stands for pre-0.8 Go zero time ('0001-01-01 00:00:00+00').
+type PubDate =
+    | NoDate
+    | LegacyZero
+    | Date1
+    | Date2
+
+// Optional peer count (0..=2). None = not yet scraped.
+type Count = Option<0..=2>;
+
+const MAX_TIME: Nat;
+const THRESHOLD: Nat;
+const MAX_OPS: Nat;
+// Candidate policy and fault injection knobs.
+const SUPPRESS_NOOP_METADATA: Bool;
+const BUG_DROP_TIMESTAMP_ONLY_RESCRAPE: Bool;
+const BUG_DROP_SOURCE_UNDER_CONTENTION: Bool;
+const BUG_OVERWRITE_PUBLISHED_AT_WITH_NULL: Bool;
+const BUG_SKIP_JOB_ON_IMPORT: Bool;
+const BUG_SCRAPE_ENQUEUES_JOB: Bool;
+const BUG_NO_DELETE_GUARD: Bool;
+
+struct SourceRow {
+    seeders: Count,
+    leechers: Count,
+    published_at: PubDate,
+    seen_count: Nat,
+    updated_at: 0..=MAX_TIME,
+}
+
+// Pending in-flight concurrent writers (models non-atomic interleaving before commit).
+type InFlightScrape =
+    | NoScrape
+    | Scraping { seeders: 0..=2, leechers: 0..=2, started_at: 0..=MAX_TIME }
+
+type InFlightImport =
+    | NoImport
+    | Importing { source: Source, published_at: PubDate }
+
+struct State {
+    now: 0..=MAX_TIME,
+    ops: 0..=MAX_OPS,
+    torrent_exists: Bool,
+    // Sources present for this torrent.
+    sources: Map<Source, SourceRow>,
+    // In-flight concurrent scrape and import (can overlap with each other and with delete).
+    in_flight_scrape: InFlightScrape,
+    in_flight_import: InFlightImport,
+    // Classifier work tracking (`every-change-asks` + scoped scrape exception).
+    // Monotonic version incremented ONLY on first_save or semantic import change.
+    classify_version: Nat,
+    classified_version: Nat,
+    job_pending: Bool,
+    // Physical heap write counter (for verifying suppression saves writes without losing semantics).
+    heap_writes: Nat,
+    // Ghost fields for exact post-commit oracle invariants.
+    #expected_dht_observations: Nat,
+    #last_scrape_committed_at: Option<0..=MAX_TIME>,
+    #valid_pub_date_ever_set: Map<Source, Option<PubDate>>,
+    #scrape_enqueued_job: Bool,
+    #lost_source_on_contention: Bool,
+    #triage_saw_stale_after_rescrape: Bool,
+}
+
+fn is_valid_pub_date(p: PubDate) -> Bool {
+    match p {
+        Date1 | Date2 => true,
+        NoDate | LegacyZero => false,
+    }
+}
+
+fn effective_pub_date(p: PubDate) -> Option<PubDate> {
+    match p {
+        Date1 => Some(Date1),
+        Date2 => Some(Date2),
+        NoDate | LegacyZero => None,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            ops: 0,
+            torrent_exists: false,
+            sources: {},
+            in_flight_scrape: NoScrape,
+            in_flight_import: NoImport,
+            classify_version: 0,
+            classified_version: 0,
+            job_pending: false,
+            heap_writes: 0,
+            #expected_dht_observations: 0,
+            #last_scrape_committed_at: None,
+            #valid_pub_date_ever_set: {s -> None for s: Source},
+            #scrape_enqueued_job: false,
+            #lost_source_on_contention: false,
+            #triage_saw_stale_after_rescrape: false,
+        }
+    }
+
+    // Helper: whether triage's rescrape clock says DHT counts are missing or stale.
+    fn dht_needs_rescrape(self) -> Bool {
+        if !self.torrent_exists {
+            false
+        } else if !(Dht in self.sources.keys()) {
+            true
+        } else {
+            let row = self.sources[Dht];
+            row.seeders == None || row.leechers == None || row.updated_at + THRESHOLD <= self.now
+        }
+    }
+
+    // Advance logical clock (enables rescrape threshold crossing).
+    action tick(self) -> State {
+        require self.now < MAX_TIME;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }
+    }
+
+    // Crawler first save (or re-discovery): creates torrent if absent, inserts ('dht') ON CONFLICT DO NOTHING,
+    // and schedules process_torrent in the same transaction.
+    action first_save(self, legacy_zero: Bool) -> State {
+        require self.ops < MAX_OPS;
+        let existed = Dht in self.sources.keys();
+        let initial_pub = if legacy_zero { LegacyZero } else { NoDate };
+        let new_sources = if existed {
+            self.sources
+        } else {
+            self.sources.update(
+                Dht,
+                SourceRow {
+                    seeders: None,
+                    leechers: None,
+                    published_at: initial_pub,
+                    seen_count: 1,
+                    updated_at: self.now,
+                },
+            )
+        };
+        // ON CONFLICT DO NOTHING: suppresses source heap write when ('dht') already exists.
+        let source_heap_write = if existed && SUPPRESS_NOOP_METADATA { 0 } else { 1 };
+        let next_ver = self.classify_version + 1;
+        Self {
+            ..self,
+            ops: self.ops + 1,
+            torrent_exists: true,
+            sources: new_sources,
+            classify_version: next_ver,
+            job_pending: true,
+            heap_writes: self.heap_writes + source_heap_write,
+            #expected_dht_observations: if existed { self.#expected_dht_observations } else { 1 },
+        }
+    }
+
+    // Begin a DHT scrape (can race with import or delete before committing).
+    action scrape_start(self, seeders: 0..=2, leechers: 0..=2) -> State {
+        require self.ops < MAX_OPS && self.in_flight_scrape == NoScrape;
+        require self.torrent_exists;
+        Self {
+            ..self,
+            ops: self.ops + 1,
+            in_flight_scrape: Scraping { seeders, leechers, started_at: self.now },
+        }
+    }
+
+    // Commit a DHT scrape.
+    // Models `pg_source_batch_writer.rs`:
+    //   WHERE EXISTS (SELECT FROM torrents WHERE info_hash = ... FOR KEY SHARE)
+    //   ON CONFLICT (info_hash, source) DO UPDATE SET
+    //     seeders = EXCLUDED.seeders,
+    //     leechers = EXCLUDED.leechers,
+    //     published_at = NULLIF(old.published_at, LegacyZero),
+    //     updated_at = EXCLUDED.updated_at,
+    //     seen_count = old.seen_count + 1
+    action scrape_commit(self) -> State {
+        require let Scraping { seeders, leechers, started_at } = self.in_flight_scrape;
+        let _ = started_at;
+        if !self.torrent_exists && !BUG_NO_DELETE_GUARD {
+            // Parent was concurrently deleted before FOR KEY SHARE: cleanly skipped, zero orphan.
+            Self {
+                ..self,
+                in_flight_scrape: NoScrape,
+            }
+        } else {
+            let existed = Dht in self.sources.keys();
+            let same_counts = existed
+            && self.sources[Dht].seeders == Some(seeders)
+            && self.sources[Dht].leechers == Some(leechers);
+            let drop_timestamp_only = BUG_DROP_TIMESTAMP_ONLY_RESCRAPE && same_counts;
+            let base_sources = if BUG_DROP_SOURCE_UNDER_CONTENTION
+            && self.in_flight_import != NoImport {
+                // Bug: concurrent scrape overwrites/drops non-DHT source map under contention.
+                {}
+            } else {
+                self.sources
+            };
+            let lost_other = BUG_DROP_SOURCE_UNDER_CONTENTION
+            && self.in_flight_import != NoImport
+            && Rarbg in self.sources.keys();
+            if drop_timestamp_only {
+                // Buggy suppression skips write when counts match, leaving updated_at stale and seen_count unincremented.
+                Self {
+                    ..self,
+                    in_flight_scrape: NoScrape,
+                    #expected_dht_observations: self.#expected_dht_observations + 1,
+                    #last_scrape_committed_at: Some(self.now),
+                }
+            } else {
+                let next_pub = if !existed {
+                    NoDate
+                } else if BUG_OVERWRITE_PUBLISHED_AT_WITH_NULL {
+                    NoDate
+                } else {
+                    match self.sources[Dht].published_at {
+                        LegacyZero => NoDate,
+                        other => other,
+                    }
+                };
+                let next_seen = if existed { self.sources[Dht].seen_count + 1 } else { 1 };
+                let row = SourceRow {
+                    seeders: Some(seeders),
+                    leechers: Some(leechers),
+                    published_at: next_pub,
+                    seen_count: next_seen,
+                    updated_at: self.now,
+                };
+                Self {
+                    ..self,
+                    sources: base_sources.update(Dht, row),
+                    in_flight_scrape: NoScrape,
+                    job_pending: self.job_pending || BUG_SCRAPE_ENQUEUES_JOB,
+                    heap_writes: self.heap_writes + 1,
+                    #expected_dht_observations: self.#expected_dht_observations + 1,
+                    #last_scrape_committed_at: Some(self.now),
+                    #scrape_enqueued_job: self.#scrape_enqueued_job || BUG_SCRAPE_ENQUEUES_JOB,
+                    #lost_source_on_contention: self.#lost_source_on_contention || lost_other,
+                }
+            }
+        }
+    }
+
+    // Begin an import of a source link (for Dht or Rarbg).
+    action import_start(self, source: Source, published_at: PubDate) -> State {
+        require self.ops < MAX_OPS && self.in_flight_import == NoImport;
+        require published_at != LegacyZero;
+        Self {
+            ..self,
+            ops: self.ops + 1,
+            in_flight_import: Importing { source, published_at },
+        }
+    }
+
+    // Commit an import (`bitmagnet-importer/src/rows.rs`).
+    // Creates torrent if absent, inserts source if absent, or updates ONLY when published_at differs
+    // (preserving existing valid published_at if incoming is NoDate under safe fallback, or updating
+    // when incoming carries a distinct valid date). Schedules process_torrent iff torrent/source changed.
+    action import_commit(self) -> State {
+        require let Importing { source, published_at } = self.in_flight_import;
+        let torrent_new = !self.torrent_exists;
+        let existed = source in self.sources.keys();
+        let effective_new_pub = if existed && published_at == NoDate {
+            // Preserve an existing valid date if an import omits published_at.
+            if BUG_OVERWRITE_PUBLISHED_AT_WITH_NULL {
+                NoDate
+            } else {
+                self.sources[source].published_at
+            }
+        } else {
+            published_at
+        };
+        let pub_changed = !existed || self.sources[source].published_at != effective_new_pub;
+        let suppress = SUPPRESS_NOOP_METADATA && !torrent_new && existed && !pub_changed;
+        let changed = torrent_new || !existed || pub_changed;
+        let new_sources = if suppress {
+            self.sources
+        } else if existed {
+            let old = self.sources[source];
+            self.sources.update(
+                source,
+                SourceRow {
+                    ..old,
+                    published_at: effective_new_pub,
+                    updated_at: self.now,
+                },
+            )
+        } else {
+            self.sources.update(
+                source,
+                SourceRow {
+                    seeders: None,
+                    leechers: None,
+                    published_at: effective_new_pub,
+                    seen_count: 1,
+                    updated_at: self.now,
+                },
+            )
+        };
+        let next_valid = if is_valid_pub_date(effective_new_pub) {
+            self.#valid_pub_date_ever_set.update(source, Some(effective_new_pub))
+        } else {
+            self.#valid_pub_date_ever_set
+        };
+        let next_ver = if changed { self.classify_version + 1 } else { self.classify_version };
+        let schedule_job = changed && !BUG_SKIP_JOB_ON_IMPORT;
+        let next_dht_obs = if source == Dht && !existed {
+            self.#expected_dht_observations + 1
+        } else {
+            self.#expected_dht_observations
+        };
+        Self {
+            ..self,
+            torrent_exists: true,
+            sources: new_sources,
+            in_flight_import: NoImport,
+            classify_version: next_ver,
+            job_pending: self.job_pending || schedule_job,
+            heap_writes: self.heap_writes + if suppress { 0 } else { 1 },
+            #expected_dht_observations: next_dht_obs,
+            #valid_pub_date_ever_set: next_valid,
+        }
+    }
+
+    // Concurrent deletion of the torrent (`DELETE FROM torrents` cascades `torrents_torrent_sources`).
+    action delete_torrent(self) -> State {
+        require self.ops < MAX_OPS && self.torrent_exists;
+        Self {
+            ..self,
+            ops: self.ops + 1,
+            torrent_exists: false,
+            sources: {},
+            classify_version: self.classify_version,
+            classified_version: self.classify_version,
+            job_pending: false,
+            #expected_dht_observations: 0,
+            #last_scrape_committed_at: None,
+            #valid_pub_date_ever_set: {s -> None for s: Source},
+            #triage_saw_stale_after_rescrape: false,
+        }
+    }
+
+    // Triage rescrape clock read (`info_hash_triage.rs::lacks`).
+    action rescrape_clock_read(self) -> State {
+        require self.torrent_exists && Dht in self.sources.keys();
+        let saw_stale = match self.#last_scrape_committed_at {
+            Some(t) => t + THRESHOLD > self.now && self.dht_needs_rescrape(),
+            None => false,
+        };
+        Self {
+            ..self,
+            #triage_saw_stale_after_rescrape: self.#triage_saw_stale_after_rescrape || saw_stale,
+        }
+    }
+
+    // Processor executes a queued `process_torrent` job and reads the committed state.
+    action run_classify_job(self) -> State {
+        require self.job_pending;
+        Self {
+            ..self,
+            classified_version: self.classify_version,
+            job_pending: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.first_save(false),
+            self.first_save(true),
+            any s: 0..=2,
+            l: 0..=2 {
+                self.scrape_start(s, l)
+            },
+            self.scrape_commit(),
+            any src: Source,
+            pub_d in {NoDate, Date1, Date2} {
+                self.import_start(src, pub_d)
+            },
+            self.import_commit(),
+            self.delete_torrent(),
+            self.rescrape_clock_read(),
+            self.run_classify_job(),
+        }
+    }
+
+    // --- Safety Invariants ---
+
+    // 1. No orphan source rows exist after a torrent deletion.
+    fn no_orphan_sources(self) -> Bool {
+        !self.torrent_exists ==> self.sources.keys() == {}
+    }
+
+    // 2. Every committed DHT observation is conserved in `seen_count`.
+    fn seen_count_matches_observations(self) -> Bool {
+        if self.torrent_exists && Dht in self.sources.keys() {
+            self.sources[Dht].seen_count == self.#expected_dht_observations
+        } else {
+            self.#expected_dht_observations == 0
+        }
+    }
+
+    // 3. A valid imported `published_at` is never clobbered with NULL while the torrent lives.
+    fn published_at_preserved(self) -> Bool {
+        self.torrent_exists
+        ==> all s: Source {
+            match self.#valid_pub_date_ever_set[s] {
+                Some(_) => s in self.sources.keys()
+                && effective_pub_date(self.sources[s].published_at) != None,
+                None => true,
+            }
+        }
+    }
+
+    // 4. After a committed scrape (even a timestamp-only rescrape with identical counts),
+    //    `updated_at` advances so triage does not see it as stale within the rescrape threshold.
+    fn rescrape_clock_advances(self) -> Bool {
+        !self.#triage_saw_stale_after_rescrape
+        && match self.#last_scrape_committed_at {
+            Some(t) => !self.torrent_exists
+            || (Dht in self.sources.keys() && self.sources[Dht].updated_at >= t),
+            None => true,
+        }
+    }
+
+    // 5. Required classification work: any semantic change to torrent/sources has a pending job
+    //    or has already been classified.
+    fn required_work_scheduled(self) -> Bool {
+        !self.torrent_exists || self.classified_version == self.classify_version || self.job_pending
+    }
+
+    // 6. Scoped scrape exception: a scrape never enqueues a `process_torrent` job.
+    fn scoped_scrape_exception(self) -> Bool {
+        !self.#scrape_enqueued_job
+    }
+
+    // 7. Concurrent import + scrape never loses another source row under contention.
+    fn no_lost_source_under_contention(self) -> Bool {
+        !self.#lost_source_on_contention
+    }
+
+    // --- Liveness Property ---
+
+    fn pending_work_eventually_classifies() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.job_pending
+            },
+            fn(s: State) {
+                s.classified_version == s.classify_version
+            },
+        )
+    }
+}
+
+model canonical {
+    const MAX_TIME = 2;
+    const THRESHOLD = 1;
+    const MAX_OPS = 3;
+    const SUPPRESS_NOOP_METADATA = false;
+    const BUG_DROP_TIMESTAMP_ONLY_RESCRAPE = false;
+    const BUG_DROP_SOURCE_UNDER_CONTENTION = false;
+    const BUG_OVERWRITE_PUBLISHED_AT_WITH_NULL = false;
+    const BUG_SKIP_JOB_ON_IMPORT = false;
+    const BUG_SCRAPE_ENQUEUES_JOB = false;
+    const BUG_NO_DELETE_GUARD = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_orphan_sources,
+        State::seen_count_matches_observations,
+        State::published_at_preserved,
+        State::rescrape_clock_advances,
+        State::required_work_scheduled,
+        State::scoped_scrape_exception,
+        State::no_lost_source_under_contention,
+    ];
+    deadlock = false;
+}
+
+model safe_suppression {
+    ..canonical;
+    const SUPPRESS_NOOP_METADATA = true;
+}
+
+model liveness {
+    ..safe_suppression;
+    const MAX_TIME = 1;
+    const MAX_OPS = 2;
+    invariants = [State::required_work_scheduled];
+    properties = [State::pending_work_eventually_classifies];
+    fairness = [weakly_fair(fn(s: State) { s.run_classify_job() })];
+}
+
+// --- Deliberately Broken Bug Models (Negative Controls) ---
+
+model bug_drops_timestamp_only_rescrape {
+    ..safe_suppression;
+    const BUG_DROP_TIMESTAMP_ONLY_RESCRAPE = true;
+    invariants = [State::rescrape_clock_advances];
+    expect = invariant(State::rescrape_clock_advances);
+}
+
+model bug_drops_source_under_concurrent_import_scrape {
+    ..safe_suppression;
+    const BUG_DROP_SOURCE_UNDER_CONTENTION = true;
+    invariants = [State::no_lost_source_under_contention];
+    expect = invariant(State::no_lost_source_under_contention);
+}
+
+model bug_overwrites_published_at_with_null {
+    ..safe_suppression;
+    const BUG_OVERWRITE_PUBLISHED_AT_WITH_NULL = true;
+    invariants = [State::published_at_preserved];
+    expect = invariant(State::published_at_preserved);
+}
+
+model bug_skips_required_classification_on_import {
+    ..safe_suppression;
+    const BUG_SKIP_JOB_ON_IMPORT = true;
+    invariants = [State::required_work_scheduled];
+    expect = invariant(State::required_work_scheduled);
+}
+
+model bug_scrape_enqueues_classification_job {
+    ..safe_suppression;
+    const BUG_SCRAPE_ENQUEUES_JOB = true;
+    invariants = [State::scoped_scrape_exception];
+    expect = invariant(State::scoped_scrape_exception);
+}
+
+model bug_orphans_source_after_delete {
+    ..safe_suppression;
+    const BUG_NO_DELETE_GUARD = true;
+    invariants = [State::no_orphan_sources];
+    expect = invariant(State::no_orphan_sources);
+}

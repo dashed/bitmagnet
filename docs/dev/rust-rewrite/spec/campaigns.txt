@@ -243,6 +243,16 @@ model source_commits::bug_guesses_success                                 invari
 model source_commits::bug_lost_acknowledgement                            invariant State::reported
 model source_commits::bug_repeated_sighting                               invariant State::counted_once
 
+model torrent_source_writes::canonical                                    ok
+model torrent_source_writes::safe_suppression                             ok
+model torrent_source_writes::liveness                                     ok
+model torrent_source_writes::bug_drops_timestamp_only_rescrape            invariant State::rescrape_clock_advances
+model torrent_source_writes::bug_drops_source_under_concurrent_import_scrape  invariant State::no_lost_source_under_contention
+model torrent_source_writes::bug_overwrites_published_at_with_null        invariant State::published_at_preserved
+model torrent_source_writes::bug_skips_required_classification_on_import  invariant State::required_work_scheduled
+model torrent_source_writes::bug_scrape_enqueues_classification_job       invariant State::scoped_scrape_exception
+model torrent_source_writes::bug_orphans_source_after_delete              invariant State::no_orphan_sources
+
 model import_saves::import_saves                                          ok
 model import_saves::one_importer_with_several_groups                      ok
 model import_saves::one_importer_with_a_large_group                       ok
@@ -1214,6 +1224,14 @@ chart source_commits/bug_guesses_success                      invariant Reports
 chart source_commits/bug_never_returns                        liveness Finishes
 chart source_commits/bug_refuses_all                          invariant Reports
 chart source_commits/bug_repeated_sighting                    invariant Effects
+
+chart torrent_source_writes/safe_suppression                              ok
+chart torrent_source_writes/bug_drops_timestamp_only_rescrape             invariant RescrapeClockAdvances
+chart torrent_source_writes/bug_drops_source_under_concurrent_import_scrape  invariant NoLostSourceUnderContention
+chart torrent_source_writes/bug_overwrites_published_at_with_null         invariant PublishedAtPreserved
+chart torrent_source_writes/bug_skips_required_classification_on_import   invariant RequiredWorkScheduled
+chart torrent_source_writes/bug_scrape_enqueues_classification_job        invariant ScopedScrapeException
+chart torrent_source_writes/bug_orphans_source_after_delete               invariant NoOrphanSources
 
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
