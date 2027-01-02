@@ -10,6 +10,9 @@ helpers = { BITMAGNET_LEAN_FILE_FILTER_ORACLE = "lean-file-filter-oracle" }
 [programs.controls]
 cargo = "-p bitmagnet-storage-opt --test minimax_and_controls"
 
+[programs.optimizer]
+cargo = "-p bitmagnet-storage-opt --test cegis_pareto_opt"
+
 [[bugs]]
 name = "combines extension from one file with size from another"
 file = "crates/bitmagnet-storage-opt/src/file_filter.rs"
@@ -109,4 +112,87 @@ edits = [
 ]
 caught_by = [
   { program = "controls", test = "bell_numbers_1_through_8_and_partition_validity", message = "partition count must match exactly" },
+]
+
+[[bugs]]
+name = "promotes Unknown verification status to ProvedSound"
+file = "crates/bitmagnet-storage-opt/src/cegis.rs"
+edits = [
+  { old = '''    #[must_use]
+    pub const fn is_admitted_sound(&self) -> bool {
+        matches!(self, Self::ProvedSound { .. })
+    }''', new = '''    #[must_use]
+    pub const fn is_admitted_sound(&self) -> bool {
+        matches!(self, Self::ProvedSound { .. } | Self::Unknown { .. })
+    }''' },
+]
+caught_by = [
+  { program = "optimizer", test = "planted_negative_controls_catch_all_five_defect_classes", message = "assertion failed: !timed_out_entry.verification.is_admitted_sound()" },
+]
+
+[[bugs]]
+name = "omits external sidecar bytes from total persistent disk"
+file = "crates/bitmagnet-storage-opt/src/design.rs"
+edits = [
+  { old = '''    pub const fn total_persistent_bytes(&self) -> MetricInterval {
+        self.pg_heap_bytes
+            .saturating_add(self.pg_toast_bytes)
+            .saturating_add(self.pg_index_bytes)
+            .saturating_add(self.sidecar_bytes)
+    }''', new = '''    pub const fn total_persistent_bytes(&self) -> MetricInterval {
+        self.pg_heap_bytes
+            .saturating_add(self.pg_toast_bytes)
+            .saturating_add(self.pg_index_bytes)
+    }''' },
+]
+caught_by = [
+  { program = "optimizer", test = "planted_negative_controls_catch_all_five_defect_classes", message = "sidecar bytes must be included in total_persistent_bytes" },
+]
+
+[[bugs]]
+name = "reverses throughput optimization direction in normalized penalty"
+file = "crates/bitmagnet-storage-opt/src/optimizer.rs"
+edits = [
+  { old = '''pub const fn normalized_throughput_penalty(candidate_tput: u64, baseline_tput: u64) -> Rational {
+    assert!(candidate_tput > 0, "candidate throughput must be positive");
+    Rational::new(baseline_tput as u128, candidate_tput as u128)
+}''', new = '''pub const fn normalized_throughput_penalty(candidate_tput: u64, baseline_tput: u64) -> Rational {
+    assert!(candidate_tput > 0, "candidate throughput must be positive");
+    Rational::new(candidate_tput as u128, baseline_tput as u128)
+}''' },
+]
+caught_by = [
+  { program = "optimizer", test = "planted_negative_controls_catch_all_five_defect_classes", message = "higher throughput must yield strictly lower penalty" },
+]
+
+[[bugs]]
+name = "drops the best subtree in branch-and-bound"
+file = "crates/bitmagnet-storage-opt/src/optimizer.rs"
+edits = [
+  { old = '''    // Pass 1: exact branch-and-bound for the scalar policy optimum (strict `<`
+    // pruning preserves every exact tie!).
+    for (lb_obj, ideal, group) in &ordered_nodes {''', new = '''    // Pass 1: exact branch-and-bound for the scalar policy optimum (strict `<`
+    // pruning preserves every exact tie!).
+    for (lb_obj, ideal, group) in ordered_nodes.iter().skip(1) {''' },
+]
+caught_by = [
+  { program = "optimizer", test = "all_three_policies_agree_across_exhaustive_branch_and_bound_and_z3", message = "assertion failed: manifest.solver_cross_check.exhaustive_vs_branch_and_bound_agreed" },
+]
+
+[[bugs]]
+name = "admits refuted unsound designs past CEGIS gate into cost evaluation"
+file = "crates/bitmagnet-storage-opt/src/manifest.rs"
+edits = [
+  { old = '''    for rec in &cegis.records {
+        if rec.status.is_admitted_sound() {
+            let metrics = profile.evaluate_design(&rec.design);
+            sound_pairs.push((rec.design.clone(), metrics));
+        }
+    }''', new = '''    for rec in &cegis.records {
+        let metrics = profile.evaluate_design(&rec.design);
+        sound_pairs.push((rec.design.clone(), metrics));
+    }''' },
+]
+caught_by = [
+  { program = "optimizer", test = "all_three_policies_agree_across_exhaustive_branch_and_bound_and_z3", message = "must be rejected BEFORE cost evaluation" },
 ]

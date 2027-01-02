@@ -1,9 +1,12 @@
 //! CLI runner for the exact 4,140-design minimax experiment, negative controls,
-//! and canonical file-filter evaluator (`dashed/bitmagnet#794`, `#797`).
+//! canonical file-filter evaluator, and CEGIS + Pareto/Minimax offline storage
+//! optimizer (`dashed/bitmagnet#794`, `#796`, `#797`).
 
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
+use bitmagnet_storage_opt::design::{CalibrationProfile, StorageDesign};
 use bitmagnet_storage_opt::file_filter::{
     decide_groups, eval_full_list, eval_guarded_bitmask, eval_lower_bound_from_max, eval_summary,
     eval_two_files_same_file, eval_with_fallback, file_extension_from_path, file_matches,
@@ -11,9 +14,15 @@ use bitmagnet_storage_opt::file_filter::{
     OccupancySummary, OracleOutcome, Partition, SizeInterval, SummaryDecision, SummaryFreshness,
     MAX_PATH_BYTES,
 };
+use bitmagnet_storage_opt::manifest::{
+    run_storage_optimization, OptimizationRunConfig, OPTIMIZER_MANIFEST_SCHEMA_VERSION,
+};
 use bitmagnet_storage_opt::minimax::{
     counterexample_count_sum_min_max, counterexample_cross_file_ext_size, run_minimax_experiment,
     BELL_8, INTERVAL_COUNT, SUBSET_COUNT, TOTAL_CASES,
+};
+use bitmagnet_storage_opt::optimizer::{
+    ConstraintSpec, NormalizationBaseline, OptimizationPolicy, WorkloadMix,
 };
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +120,7 @@ fn run_controls() -> Result<(), String> {
         "count_sum_min_max": w1,
         "cross_file_ext_size": w2,
         "singleton_4_contains_4": singleton.contains(4),
+        "optimizer_manifest_schema": OPTIMIZER_MANIFEST_SCHEMA_VERSION,
         "constants": {
             "bell_8": BELL_8,
             "subset_count": SUBSET_COUNT,
@@ -122,6 +132,138 @@ fn run_controls() -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&payload).map_err(|err| format!("serialize: {err}"))?
     );
+    Ok(())
+}
+
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| pair[1].as_str())
+}
+
+fn run_optimize(args: &[String]) -> Result<(), String> {
+    let policy_name = flag_value(args, "--policy").unwrap_or("balanced-minimax");
+    let profile_name = flag_value(args, "--profile").unwrap_or("default");
+    let inventory_path = flag_value(args, "--inventory");
+    let benchmark_path = flag_value(args, "--benchmark");
+    let max_disk_override = flag_value(args, "--max-disk-bytes")
+        .map(|raw| {
+            raw.parse::<u64>()
+                .map_err(|err| format!("invalid --max-disk-bytes {raw:?}: {err}"))
+        })
+        .transpose()?;
+    let with_z3 = args.iter().any(|a| a == "--with-z3");
+    let as_json = args.iter().any(|a| a == "--json");
+
+    let profile = match (inventory_path, benchmark_path) {
+        (Some(inv_p), Some(bench_p)) => {
+            let inv_text = fs::read_to_string(inv_p)
+                .map_err(|err| format!("read inventory {inv_p}: {err}"))?;
+            let bench_text = fs::read_to_string(bench_p)
+                .map_err(|err| format!("read benchmark {bench_p}: {err}"))?;
+            CalibrationProfile::from_bench_json(&inv_text, &bench_text)?
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("both --inventory and --benchmark must be provided together".to_owned());
+        }
+        (None, None) => match profile_name {
+            "default" => CalibrationProfile::default_pilot(),
+            "tight-disk" => CalibrationProfile::tight_disk_pilot(),
+            "baseline-favorable" => CalibrationProfile::baseline_favorable_pilot(),
+            other => {
+                return Err(format!(
+                    "unknown --profile {other:?}; expected default, tight-disk, or baseline-favorable"
+                ));
+            }
+        },
+    };
+
+    let baseline_design = StorageDesign::current_layout_baseline();
+    let baseline_metrics = profile.evaluate_design(&baseline_design);
+    let norm = NormalizationBaseline::from_metrics(&baseline_metrics);
+
+    let mut constraints = ConstraintSpec {
+        max_total_disk_bytes: max_disk_override,
+        max_peak_disk_bytes: None,
+        max_p95_us_by_class: std::collections::BTreeMap::new(),
+        max_p99_us_by_class: std::collections::BTreeMap::new(),
+        max_memory_mib: None,
+        max_wal_bytes_per_commit: None,
+        min_ingest_ops_per_sec: None,
+        min_query_ops_per_sec: None,
+        max_freshness_lag_ms: None,
+    };
+
+    let policy = match policy_name {
+        "disk-budget" => {
+            if constraints.max_total_disk_bytes.is_none() {
+                constraints.max_total_disk_bytes =
+                    Some(baseline_metrics.disk.total_persistent_bytes().hi);
+            }
+            OptimizationPolicy::DiskBudgetWithGoals {
+                constraints,
+                baseline: norm,
+            }
+        }
+        "min-disk" => {
+            constraints.max_p95_us_by_class.insert(
+                "same_file_size_range".to_owned(),
+                baseline_metrics
+                    .latencies_us
+                    .get("same_file_size_range")
+                    .map_or(250_000, |l| l.p95_us.hi),
+            );
+            OptimizationPolicy::MinDiskUnderLimits {
+                constraints,
+                baseline: norm,
+            }
+        }
+        "balanced-minimax" => OptimizationPolicy::BalancedMinimax {
+            constraints,
+            mixes: WorkloadMix::default_mixes(),
+            baseline: norm,
+        },
+        other => {
+            return Err(format!(
+                "unknown --policy {other:?}; expected disk-budget, min-disk, or balanced-minimax"
+            ));
+        }
+    };
+
+    let mut replay_parts = vec![
+        "cargo run -p bitmagnet-storage-opt -- optimize".to_owned(),
+        format!("--policy {policy_name}"),
+    ];
+    if let (Some(inv_p), Some(bench_p)) = (inventory_path, benchmark_path) {
+        replay_parts.push(format!("--inventory {inv_p}"));
+        replay_parts.push(format!("--benchmark {bench_p}"));
+    } else {
+        replay_parts.push(format!("--profile {profile_name}"));
+    }
+    if let Some(budget) = max_disk_override {
+        replay_parts.push(format!("--max-disk-bytes {budget}"));
+    }
+    if with_z3 {
+        replay_parts.push("--with-z3".to_owned());
+    }
+    if as_json {
+        replay_parts.push("--json".to_owned());
+    }
+
+    let run_cfg = OptimizationRunConfig {
+        replay_command: replay_parts.join(" "),
+        run_z3_cross_check: with_z3,
+        ..OptimizationRunConfig::default()
+    };
+
+    let manifest = run_storage_optimization(&profile, &policy, &run_cfg)?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|err| format!("serialize manifest: {err}"))?;
+        println!("{text}");
+    } else {
+        print!("{}", manifest.to_markdown());
+    }
     Ok(())
 }
 
@@ -144,6 +286,13 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("optimize") => match run_optimize(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("controls") => match run_controls() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -160,7 +309,7 @@ fn main() -> ExitCode {
         },
         Some(other) => {
             eprintln!(
-                "unknown subcommand {other:?}; expected `minimax [--json]`, `controls`, or `eval`"
+                "unknown subcommand {other:?}; expected `minimax [--json]`, `optimize [--policy ...] [--profile ...] [--with-z3] [--json]`, `controls`, or `eval`"
             );
             ExitCode::FAILURE
         }
