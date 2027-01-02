@@ -1,6 +1,7 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
-use bitmagnet_db::{BoundedTransaction, Savepoint};
+use bitmagnet_db::place::Jobs;
+use bitmagnet_db::{Commit, CommitError, Savepoint, Write};
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgArguments;
@@ -157,6 +158,14 @@ fn prepare_materialized_jobs(
         .collect()
 }
 
+fn committed<T>(commit: Commit<T>) -> Result<T, QueuePgError> {
+    match commit {
+        Commit::Done(value) => Ok(value),
+        Commit::RolledBack(error) => Err(CommitError::RolledBack(error).into()),
+        Commit::Unknown(error) => Err(CommitError::Unknown(error).into()),
+    }
+}
+
 impl QueueStore {
     /// Insert one constructed job, accepting only an active-fingerprint conflict.
     ///
@@ -170,15 +179,15 @@ impl QueueStore {
         job: &QueueJob,
     ) -> Result<ActiveJobInsertReceipt, QueuePgError> {
         let job = job.clone();
-        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+        let commit = Write::begin(self.pool(), Instant::now() + STEP)
             .await?
-            .work(move |mut tx| {
-                Box::pin(async move { insert_job_idempotent_with_executor(&mut *tx, &job).await })
+            .step(Jobs, async move |mut tx, ()| {
+                insert_job_idempotent_with_executor(&mut *tx, &job).await
             })
             .await?
             .commit()
-            .await
-            .map_err(QueuePgError::from)
+            .await;
+        committed(commit)
     }
 
     /// [`ensure_jobs_after_commit`] in a transaction of its own, for changes that
@@ -190,13 +199,13 @@ impl QueueStore {
     /// there or not. To call this again does no harm.
     pub async fn ensure_jobs(&self, jobs: &[QueueJob]) -> Result<(), QueuePgError> {
         let statement = ensure_jobs_statement(jobs)?;
-        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+        let commit = Write::begin(self.pool(), Instant::now() + STEP)
             .await?
-            .execute(statement)
+            .step(Jobs, async move |mut tx, ()| tx.execute(statement).await)
             .await?
             .commit()
-            .await?;
-        Ok(())
+            .await;
+        committed(commit)
     }
 
     /// Insert constructed jobs in one atomic statement without conflict suppression.
@@ -211,15 +220,15 @@ impl QueueStore {
             return Ok(());
         }
         let jobs = jobs.to_vec();
-        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+        let commit = Write::begin(self.pool(), Instant::now() + STEP)
             .await?
-            .work(move |mut tx| {
-                Box::pin(async move { insert_jobs_strict_with_executor(&mut *tx, &jobs).await })
+            .step(Jobs, async move |mut tx, ()| {
+                insert_jobs_strict_with_executor(&mut *tx, &jobs).await
             })
             .await?
             .commit()
-            .await
-            .map_err(QueuePgError::from)
+            .await;
+        committed(commit)
     }
 }
 

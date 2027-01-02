@@ -441,6 +441,22 @@ impl<'c> OpenTransaction<'c> {
             .map_err(|error| statement_error(error, self.canceled))
     }
 
+    /// Runs a statement inside the caller's transaction and returns its rows.
+    ///
+    /// # Errors
+    ///
+    /// PostgreSQL's error. A cancellation in [`BoundedTransaction::work`] or [`crate::Write`]
+    /// has the same meaning as in [`BoundedTransaction::fetch_all`].
+    pub async fn fetch_all(
+        &mut self,
+        statement: Query<'_, Postgres, PgArguments>,
+    ) -> Result<Vec<PgRow>, BoundedError> {
+        statement
+            .fetch_all(&mut *self.connection)
+            .await
+            .map_err(|error| statement_error(error, self.canceled))
+    }
+
     /// Begins a part that can be taken back alone.
     ///
     /// [`sqlx::Connection::begin`] would not do that here. It doesn't know of the transaction that is

@@ -1,6 +1,9 @@
 # A torrent that is deleted and blocked while a crawler saves it: the question of the save, the second look
 # of the deletion, and what each of them says in the end. ../blocked_while_saving.spock models that.
 
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
 [programs.save_pg]
 cargo = "-p bitmagnet-dht-crawler --test save_pg"
 databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
@@ -14,14 +17,14 @@ name = "the save asks before its tries, as it did"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-            let (mut transaction, work_until) = self.begin().await?;
+            let (write, work_until) = self.begin().await?;
 """, new = """
             let soon = Instant::now() + self.limits.answer;
             let asks = bitmagnet_db::Reader::until(&self.pool, soon);
             let asked = bitmagnet_blocking::blocked(asks, &names).await?;
-            let (mut transaction, work_until) = self.begin().await?;
+            let (write, work_until) = self.begin().await?;
 """ },
-  { old = "Box::pin(async move { blocked_until_the_end(transaction, &names).await })", new = "drop(transaction); Box::pin(async move { Ok(asked) })" },
+  { old = "let blocked = blocked_until_the_end(tx, &names).await?;", new = "drop(tx); let blocked = asked;" },
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began", message = "the first attempt must roll back left: Commits right: Rests" },
@@ -34,32 +37,38 @@ name = "the save asks before it writes the torrents"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-            for mut insert in inserts {
+            let write = write
+                .without_a_job(Torrents, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.torrent_inserts(), work_until, work).await
+                })
+                .await
+                .map_err(|error| error.into_save_error("torrents"))?;
 """, new = """
-            let answered = transaction
-                .work::<_, BlockError>(move |transaction| {
-                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+            let write = match write
+                .step(Filter, async |tx, ()| {
+                    let blocked = blocked_until_the_end(tx, &names).await?;
+                    if blocked.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(FilterStepError::Blocked(blocked))
+                    }
                 })
-                .await?;
-            let mut blocked = BTreeSet::new();
-            transaction = match answered.check(|asked| { blocked = asked; Ok::<_, BlockError>(()) }).await {
-                Ok(transaction) => transaction,
-                Err(error) => return Err(error.into()),
+                .await
+            {
+                Ok(write) => write,
+                Err(FilterStepError::Blocked(blocked)) => return Ok(Attempt::Blocked(blocked)),
+                Err(FilterStepError::Save(error)) => return Err(error),
             };
-            for mut insert in inserts {
-""" },
-  { old = """
-            let answered = transaction
-                .work::<_, BlockError>(move |transaction| {
-                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+            let write = write
+                .without_a_job(Torrents, async |mut tx, ()| {
+                    run_inserts(&mut tx, batch.torrent_inserts(), work_until, work).await
                 })
-                .await?;
-            let none =""", new = """
-            let answered = transaction.check(|()| Ok::<_, BlockError>(blocked)).await?;
-            let none =""" },
+                .await
+                .map_err(|error| error.into_save_error("torrents"))?;
+""" },
 ]
 caught_by = [
-  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "writes" },
+  { program = "crawler", refused = "a transaction that has got to `bitmagnet_db::place::Filter` can't wait for `bitmagnet_db::place::Torrents` any more" },
 ]
 
 [[bugs]]

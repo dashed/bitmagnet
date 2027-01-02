@@ -10,7 +10,7 @@ use sqlx::query::Query;
 use sqlx::{PgPool, Postgres};
 use tokio::time::{Duration, Instant};
 
-use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
+use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction, Resting};
 use crate::changed::Changed;
 use debt::{Debt, Free, Owes, Paid};
 use place::{After, Jobs, Nothing, Place, Plain, ReadByJobs};
@@ -227,6 +227,49 @@ pub trait Cover {
 /// # }
 /// ```
 ///
+/// Nor checking the blocked-torrents filter before writing torrents:
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::{Filter, Torrents}, BoundedError, Write};
+/// # async fn wrong(write: Write) -> Result<(), BoundedError> {
+/// let write = write.step(Filter, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// let write = write.without_a_job(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Nor settling a claimed job before enqueuing follow-up jobs:
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::{Jobs, Settled}, BoundedError, Write};
+/// # async fn wrong(write: Write) -> Result<(), BoundedError> {
+/// let write = write.step(Settled, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// let write = write.step(Jobs, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Nor waiting for a claim on a transaction begun beside a claim:
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::Claim, BoundedError, Write};
+/// # async fn wrong(write: Write<Claim>) -> Result<(), BoundedError> {
+/// let write = write.step(Claim, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Nor resting a transaction that still owes a job for a torrent it has changed:
+///
+/// ```compile_fail,E0599
+/// # use bitmagnet_db::{place::Torrents, BoundedError, Changed, Write};
+/// # async fn wrong(write: Write, changed: Changed) -> Result<(), BoundedError> {
+/// let work = async |_, ()| Ok::<_, BoundedError>((changed, ()));
+/// let _ = write.change(Torrents, work).await?.rest().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// # Whoever changes a torrent owes a job
 ///
 /// A job classifies a torrent by its row, its hints and its sources. Whoever writes one of them does
@@ -346,6 +389,35 @@ impl<At: Place> Write<At> {
 }
 
 impl<At: Place, T, D: Debt> Write<At, T, D> {
+    /// From now on PostgreSQL ends a statement that runs for longer than `statement`, or that waits
+    /// for longer than `lock` for one lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`BoundedTransaction::with_limits`].
+    pub async fn with_limits(
+        self,
+        statement: Duration,
+        lock: Duration,
+    ) -> Result<Self, BoundedError> {
+        Ok(Self {
+            transaction: self.transaction.with_limits(statement, lock).await?,
+            at: self.at,
+            debt: self.debt,
+        })
+    }
+
+    /// What is left has to be done in this time, if the transaction doesn't end sooner anyway.
+    ///
+    /// Right before the commit, it says how long that may stay without an answer.
+    pub fn within(self, limit: Duration) -> Self {
+        Self {
+            transaction: self.transaction.within(limit),
+            at: self.at,
+            debt: self.debt,
+        }
+    }
+
     /// Does `work`, which may wait for locks of the kind `next`. It gets what the step before
     /// returned.
     ///
@@ -440,6 +512,78 @@ impl<At: Place, T, D: Debt> Write<At, T, D> {
             Err(CommitError::RolledBack(error)) => Commit::RolledBack(error),
             Err(CommitError::Unknown(error)) => Commit::Unknown(error),
         }
+    }
+}
+
+impl<At: Place, T> Write<At, T, Free> {
+    /// What the last step returned, and the transaction, which now stays open without a limit while
+    /// keeping its place `At` in the order of the locks.
+    ///
+    /// Only a transaction that owes no job can rest. Nothing is saved yet: this is for locks held
+    /// while work runs on other connections, such as a claimed job.
+    ///
+    /// # Errors
+    ///
+    /// As [`BoundedTransaction::rest`].
+    pub async fn rest(self) -> Result<(T, RestingWrite<At>), BoundedError> {
+        let (returned, resting) = self.transaction.rest().await?;
+        Ok((
+            returned,
+            RestingWrite {
+                resting,
+                at: PhantomData,
+            },
+        ))
+    }
+}
+
+/// A [`Write`] that stays open with its locks while its caller does something else, remembering
+/// its place `At` in the order of the locks.
+///
+/// Resuming it continues from `At`, so it can only wait for locks that come later than `At`:
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::Claim, BoundedError, RestingWrite};
+/// # use tokio::time::Instant;
+/// # async fn wrong(resting: RestingWrite<Claim>, until: Instant) -> Result<(), BoundedError> {
+/// let _ = resting
+///     .go_on(until)
+///     .await?
+///     .step(Claim, async |_, ()| Ok::<_, BoundedError>(()))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::{Claim, Jobs, Settled}, BoundedError, RestingWrite};
+/// # use tokio::time::Instant;
+/// # async fn wrong(resting: RestingWrite<Claim>, until: Instant) -> Result<(), BoundedError> {
+/// let _ = resting
+///     .go_on(until)
+///     .await?
+///     .step(Settled, async |_, ()| Ok::<_, BoundedError>(()))
+///     .await?
+///     .step(Jobs, async |_, ()| Ok::<_, BoundedError>(()))
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[must_use = "a transaction that is dropped is rolled back"]
+#[derive(Debug)]
+pub struct RestingWrite<At = Nothing> {
+    resting: Resting,
+    at: PhantomData<At>,
+}
+
+impl<At: Place> RestingWrite<At> {
+    /// Continues the transaction from `At`, with everything to be done by `until`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Resting::go_on`].
+    pub async fn go_on(self, until: Instant) -> Result<Write<At>, BoundedError> {
+        Ok(Write::opened(self.resting.go_on(until).await?))
     }
 }
 

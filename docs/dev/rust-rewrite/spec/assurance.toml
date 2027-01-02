@@ -121,7 +121,6 @@ program = "bitmagnet-dht-crawler-app"
 "bitmagnet-fts/src/lib.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-fts/src/tokenizer.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-job-plan/src/lib.rs" = "A worker decides the outcome of a claimed job. The crawler only adds jobs."
-"bitmagnet-lock-order/src/lib.rs" = "Of the workers' transactions, see `lock-order`. The crawler doesn't save through it yet."
 "bitmagnet-metainfo/src/short_text.rs" = "Where a text in an error is cut. Nothing is done because of it."
 "bitmagnet-model/src/blob.rs" = "What can go one way or the other here is the reading of a list of files. The crawler only writes them."
 "bitmagnet-model/src/info_hash.rs" = "Reads a hash from text. The crawler gets its hashes as bytes."
@@ -169,8 +168,8 @@ guarantees = ["crawler-save", "import-saves"]
 name = "One order for all locks"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs"
 rules_out = "Two transactions that wait for each other, also through a third one or through a second connection of the same program"
-state = "The worker saves and deletes classified torrents, the importer saves torrents and the JSON API makes its changes through `Write`. A step for a lock that comes too early does not compile."
-next = "The crawler's saves, the other deletions and the claim. Then a rule that nobody begins a transaction that writes in another way."
+state = "Every Rust writer — the worker, crawler, queue claim/cleanup/producer, importer, and JSON API — goes through `Write` (and `RestingWrite` across resting claims). Only `bitmagnet-db` may touch `BoundedTransaction`, enforced by Semguard (`lock-order`) and `only_in`. A step for a lock that comes too early does not compile."
+next = "Verify every SQL statement's actual PostgreSQL lock set (including foreign keys, triggers and unique indexes) against its declared step, and check `Write::beside` callers statically."
 guarantees = ["lock-order", "commit-outcome"]
 
 [[abstraction]]
@@ -2362,18 +2361,18 @@ part = "Classification and deletion"
 promise = "Transactions that are written with `Write` never wait for each other in a circle"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/write.rs", "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
-programs = ["bitmagnet-api", "bitmagnet-importer", "bitmagnet-processor"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-importer", "bitmagnet-processor"]
 levels = [1, 2, 3, 5, 6]
 evidence = ["model lock_order::*", "driver lock_order::*", "model deletion_locks::*", "proof bitmagnet_lock_order.*", "refinement bitmagnet_lock_order.*"]
 planted = ["planted/lock-order.toml"]
-controls = "In the same campaigns: five models and two drivers without one of the rules. And `planted/lock-order.toml`: CI plants bugs in `bitmagnet-lock-order`, translates it again, and Lean refuses both the L5 proofs (`all_is_the_order`, `no_circle`, `one_comes_first`, `somebody_waits_for_nobody`) and the L6 refinement theorems (`lock_order_refines_spec`, `reachable_refines_spec`), while `rustc` refuses four bugs in the order and types of `write.rs`, and PostgreSQL tests catch two source-lock ordering deadlocks; `api-changes` has two more in user deletion."
-state = "The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean proves directly over the Aeneas-translated `bitmagnet-lock-order` crate that any number of programs following the model cannot wait in a circle (`no_circle`), at least one can always proceed (`somebody_waits_for_nobody`), and the translated crate refines the independent `Nat`-ordered `LockOrder.Spec` transition system (`lock_order_refines_spec`, `reachable_refines_spec`). CI requires `all_is_the_order` and both refinement theorems to fail when the ranks of torrents and sources are swapped, and `Lock.may_wait_for_spec` plus both refinement theorems to fail when a kind may follow itself. The proof assumes that each statement waits only for the declared locks and takes them in key order."
-by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. What a job writes begins after its claim."
-bypasses = "Everybody who begins a transaction in another way: the files under `only_in` here, but for `write.rs` itself, and those of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice."
+controls = "In the same campaigns: five models and two drivers without one of the rules. And `planted/lock-order.toml`: CI plants bugs in `bitmagnet-lock-order`, translates it again, and Lean refuses both the L5 proofs (`all_is_the_order`, `no_circle`, `one_comes_first`, `somebody_waits_for_nobody`) and the L6 refinement theorems (`lock_order_refines_spec`, `reachable_refines_spec`), while `rustc` refuses out-of-order and duplicate steps in `write.rs`, `claim.rs`, and `pg_save.rs`, and PostgreSQL tests catch two source-lock ordering deadlocks; `api-changes` has two more in user deletion."
+state = "Every Rust writer (the worker, crawler torrent/source saves, queue claim/cleanup/producer, importer, and JSON API) opens its writing transactions through `Write` (and `RestingWrite` for resting claims); no external crate may touch `BoundedTransaction`. The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean proves directly over the Aeneas-translated `bitmagnet-lock-order` crate that any number of programs following the model cannot wait in a circle (`no_circle`), at least one can always proceed (`somebody_waits_for_nobody`), and the translated crate refines the independent `Nat`-ordered `LockOrder.Spec` transition system (`lock_order_refines_spec`, `reachable_refines_spec`). CI requires `all_is_the_order` and both refinement theorems to fail when the ranks of torrents and sources are swapped, and `Lock.may_wait_for_spec` plus both refinement theorems to fail when a kind may follow itself. The proof assumes that each statement waits only for the declared locks and takes them in key order."
+by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. `RestingWrite<At>` preserves a transaction's place across rest, so a claimed job resumes at `Claim`, enqueues at `Jobs`, and settles at `Settled`. What a job writes begins after its claim, and Semguard (`lock-order`) plus `only_in` forbid any crate outside `bitmagnet-db` from using `BoundedTransaction`."
+bypasses = "No Rust crate outside `bitmagnet-db` begins a writing transaction via `BoundedTransaction::begin`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice."
 bounds = "Lean covers any number of programs, steps, locks, and strict key orders. The Spock model checks up to three programs with one lock of each of four kinds, and two with two locks of each."
-missing = "Other writers still use different transactions. The worker's save and deletion of versions, the importer and the JSON API use `Write`. Foreign keys, triggers and unique indexes may lock rows outside the declared step. Nothing checks that a caller holding another transaction or a claim declares it with `Write::beside`."
-change = "The list of files that begin a transaction in another way gets shorter with each writer that moves."
-technique = "Types for the order, Spock for what goes wrong without each rule, and Aeneas + Lean for any number of transactions."
+missing = "Foreign keys, triggers and unique indexes may lock rows outside the declared step. Nothing checks statically that a caller holding another transaction or a claim declares it with `Write::beside`."
+change = "Done for Rust transaction entry points: every Rust writer now uses `Write` / `RestingWrite`, and Semguard (`lock-order`) plus `only_in` restrict `BoundedTransaction` to `bitmagnet-db`."
+technique = "Types for the order, Semguard rules forbidding direct `BoundedTransaction` use outside `bitmagnet-db`, Spock for what goes wrong without each rule, and Aeneas + Lean for any number of transactions."
 accept = "Only `bitmagnet-db` begins a transaction that writes, and CI plants bugs in the order that the proof refuses."
 priority = "P1"
 target = 6
@@ -2388,7 +2387,7 @@ needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https:
 "refinement bitmagnet_lock_order.lock_order_refines_spec" = "`Lock::may_wait_for` and `Lock::ALL` functionally refine the canonical abstract `Nat` lock order on all inputs"
 "refinement bitmagnet_lock_order.reachable_refines_spec" = "Every reachable multi-program state using `bitmagnet_lock_order` simulates a reachable state of abstract `Nat`-ordered `LockOrder.Spec`, preserves `Waits` in both directions, and reflects deadlock-freedom"
 [guarantee.unproven]
-"bitmagnet-rs/crates/bitmagnet-db/src/write.rs" = "Async PostgreSQL `Write` typestate enforcing `After<At>` against `Lock::may_wait_for` at compile time via `const` assertions for every pair; covered at L3 by `driver lock_order::*`, `rule lock-order`, and `planted/lock-order.toml`"
+"bitmagnet-rs/crates/bitmagnet-db/src/write.rs" = "Async PostgreSQL `Write` and `RestingWrite` typestate enforcing `After<At>` against `Lock::may_wait_for` at compile time via `const` assertions for every pair; covered at L3 by `driver lock_order::*`, `rule lock-order`, and `planted/lock-order.toml`"
 [[guarantee.assumes]]
 what = "Every `Write` step's `After<At>` trait implementation matches `Lock::may_wait_for` in both directions via compile-time assertions"
 where = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs::After"
@@ -2396,10 +2395,6 @@ watched = ["planted/lock-order.toml: the types let a transaction wait for one ki
 [guarantee.only_in]
 '\bBoundedTransaction::begin\(' = [
   "bitmagnet-db/src/write.rs",
-  "bitmagnet-dht-crawler/src/pg_save.rs",
-  "bitmagnet-queue/src/claim.rs",
-  "bitmagnet-queue/src/cleanup.rs",
-  "bitmagnet-queue/src/producer_pg.rs",
 ]
 
 [[guarantee]]
@@ -2976,7 +2971,7 @@ what = "`Connection::drop` bounds `return_to_pool` with `ANSWERS_WITHIN` when in
 where = "bitmagnet-rs/crates/bitmagnet-db/src/connection.rs::Connection"
 watched = ["planted/silent-claims.toml: the connection of a claim comes back for as long as it takes", "driver silent_claims::three_silences_on_the_way_back"]
 [guarantee.only_in]
-'\.rest\(\)' = ["bitmagnet-queue/src/claim.rs"]
+'\.rest\(\)' = ["bitmagnet-db/src/write.rs", "bitmagnet-queue/src/claim.rs"]
 
 [[guarantee]]
 id = "path-index-order"
