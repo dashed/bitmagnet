@@ -35,17 +35,14 @@ type refinePredicate struct {
 // hasExtensionFilter reports whether an extension predicate is active.
 func (p refinePredicate) hasExtensionFilter() bool { return len(p.extensions) > 0 }
 
-// fileExtension returns the file's extension, lower-cased, deriving it from the
-// path when the stored/blob Extension is empty. The blob's `e` field can be
-// empty for crawl-path torrents (the G1 issue), so path derivation is required
-// for correct extension filtering; this mirrors the live PG generated-column
-// semantics (model.FileExtensionFromPath).
+// fileExtension returns the file's canonical lower-cased extension derived from
+// its path. Historical blobs can carry an empty or stale stored Extension (`e`),
+// so consumers must always derive from the real path via
+// model.TorrentFile.EffectiveExtension (model.FileExtensionFromPath) to agree
+// with the file browser, PostgreSQL generated columns, and the shared fixture
+// contract.
 func fileExtension(f model.TorrentFile) string {
-	if f.Extension.Valid && f.Extension.String != "" {
-		return strings.ToLower(f.Extension.String)
-	}
-
-	return model.FileExtensionFromPath(f.Path).String // already lower-cased; "" when none
+	return f.EffectiveExtension().String // already lower-cased; "" when none
 }
 
 // matchFile reports whether a single file satisfies the predicate.

@@ -20,6 +20,10 @@ var FilesDataDeserializer func([]byte) ([]TorrentFile, error)
 func (t *Torrent) AfterFind(_ *gorm.DB) error {
 	if len(t.FilesData) > 0 && FilesDataDeserializer != nil {
 		if files, err := FilesDataDeserializer(t.FilesData); err == nil {
+			for i := range files {
+				files[i].Extension = files[i].EffectiveExtension()
+			}
+
 			t.Files = files
 		}
 	}

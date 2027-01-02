@@ -195,11 +195,14 @@ pub(crate) async fn load_torrents_in(
         files.sort_by(|left, right| left.path.cmp(&right.path));
         let files = files
             .into_iter()
-            .map(|file| InputFile {
-                index: file.index,
-                path: file.path,
-                extension: file.extension,
-                size: file.size,
+            .map(|file| {
+                let extension = file.effective_extension().unwrap_or_default();
+                InputFile {
+                    index: file.index,
+                    path: file.path,
+                    extension,
+                    size: file.size,
+                }
             })
             .collect();
 

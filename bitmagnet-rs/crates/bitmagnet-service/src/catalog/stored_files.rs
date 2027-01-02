@@ -211,10 +211,6 @@ impl Packed {
                 files.collect::<Result<_>>()?
             }
         };
-        for file in &mut files {
-            // The crawler stores its list without them.
-            file.extension = file_extension_from_path(&file.path).unwrap_or_default();
-        }
         files.sort_by(|left, right| place(left).cmp(&place(right)));
 
         let status = torrent.files_status.parse();
@@ -236,17 +232,25 @@ impl Packed {
 fn stored_as_row(row: &PgRow, info_hash: InfoHash) -> Result<BlobFile> {
     let FileRow { index, path, size } = FileRow::from_row(row)?;
     let index = u32::try_from(index);
+    let path = path.ok_or_else(too_many)?;
+    let extension = file_extension_from_path(&path).unwrap_or_default();
     Ok(BlobFile {
         index: index.map_err(|_| damaged(info_hash, "a file has a place below 0"))?,
-        path: path.ok_or_else(too_many)?,
-        extension: String::new(),
+        path,
+        extension,
         size,
     })
 }
 
 fn unpacked(list: &[u8], info_hash: InfoHash) -> Result<Vec<BlobFile>> {
     match deserialize_files_bounded(list, MOST_BYTES, MOST_FILES) {
-        Ok(decoded) => Ok(decoded.files),
+        Ok(mut decoded) => {
+            for file in &mut decoded.files {
+                // Historical blobs can carry an empty or stale `e`; always derive from path.
+                file.extension = file.effective_extension().unwrap_or_default();
+            }
+            Ok(decoded.files)
+        }
         Err(
             BlobError::DecompressedLimitExceeded { .. } | BlobError::FileCountLimitExceeded { .. },
         ) => Err(too_many()),
@@ -373,5 +377,49 @@ mod tests {
         let one_more = vec![file(0, "a", 1); MOST_FILES + 1];
         let list = serialize_files(&one_more).unwrap();
         assert!(matches!(unpacked(&list, hash), Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn unpacked_and_page_ignore_stale_blob_extensions_across_fixtures() {
+        const FIXTURES_JSON: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../testdata/file-extension-fixtures.json"
+        ));
+        let doc: serde_json::Value = serde_json::from_str(FIXTURES_JSON).unwrap();
+        let cases = doc["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+
+        let hash: InfoHash = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let path = case["path"].as_str().unwrap();
+            let blob_e = case["blob_e"].as_str().unwrap();
+            let expected = case["expected_extension"].as_str().unwrap();
+
+            // Encode a genuine historical blob preserving the raw stale `e` on the wire.
+            let raw_files = vec![BlobFile {
+                index: 0,
+                path: path.to_owned(),
+                extension: blob_e.to_owned(),
+                size: 42,
+            }];
+            let raw_msgpack = rmp_serde::to_vec_named(&raw_files).unwrap();
+            let legacy_blob = zstd::encode_all(raw_msgpack.as_slice(), 3).unwrap();
+
+            let files = unpacked(&legacy_blob, hash).unwrap();
+            let page = stored(FilesStatus::Multi, Some(1), files).page(
+                FileOrder {
+                    by: FileOrderBy::Extension,
+                    descending: false,
+                },
+                0,
+                10,
+            );
+            assert_eq!(page.files.len(), 1, "case {name}");
+            assert_eq!(
+                page.files[0].extension, expected,
+                "case {name}: file browser must derive extension from path, not stale blob_e {blob_e:?}"
+            );
+        }
     }
 }

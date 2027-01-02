@@ -470,4 +470,67 @@ mod tests {
         assert_eq!(doc_a.torrent_name, doc_b.torrent_name);
         assert_ne!(doc_a.content_id, doc_b.content_id);
     }
+
+    #[test]
+    fn tantivy_extension_filter_reflects_refreshed_vs_stale_jsonb_column() {
+        let schema = build_schema();
+        let fields = Fields::from_schema(&schema).unwrap();
+        let index = tantivy::Index::create_in_ram(schema);
+        crate::index::register_tokenizer(&index);
+        let mut writer = index.writer(15_000_000).unwrap();
+
+        // Refreshed row: blob carries stale `e = "avi"`, but authoritative
+        // `torrents.file_extensions` has been refreshed to `["mp4"]`.
+        let mut refreshed = classified_row();
+        refreshed.info_hash = info_hash(0x11);
+        refreshed.id = format!("{}:movie:tmdb:603", "11".repeat(20));
+        refreshed.file_extensions = vec!["mp4".to_owned()];
+        let stale_blob_files = vec![blob_file(0, "clip.mp4", "avi", 1_024)];
+        writer
+            .add_document(document_to_tantivy(
+                &fields,
+                &build_document(&refreshed, &stale_blob_files),
+            ))
+            .unwrap();
+
+        // Negative control: stale JSONB `torrents.file_extensions = ["avi"]` left behind.
+        let mut stale_jsonb = classified_row();
+        stale_jsonb.info_hash = info_hash(0x22);
+        stale_jsonb.id = format!("{}:movie:tmdb:603", "22".repeat(20));
+        stale_jsonb.file_extensions = vec!["avi".to_owned()];
+        writer
+            .add_document(document_to_tantivy(
+                &fields,
+                &build_document(&stale_jsonb, &stale_blob_files),
+            ))
+            .unwrap();
+        writer.commit().unwrap();
+
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let query_ext = |ext: &str| {
+            let term = tantivy::Term::from_field_text(fields.file_extensions, ext);
+            let q = tantivy::query::TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
+            let hits = searcher
+                .search(&q, &tantivy::collector::DocSetCollector)
+                .unwrap();
+            let mut ids: Vec<String> = hits
+                .into_iter()
+                .map(|addr| {
+                    searcher
+                        .doc::<tantivy::TantivyDocument>(addr)
+                        .unwrap()
+                        .get_first(fields.doc_id)
+                        .and_then(|v| v.as_str())
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(query_ext("mp4"), vec![refreshed.id]);
+        assert_eq!(query_ext("avi"), vec![stale_jsonb.id]);
+    }
 }

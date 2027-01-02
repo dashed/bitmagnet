@@ -53,6 +53,36 @@ func TestAfterFindWithBlobData(t *testing.T) { //nolint:paralleltest // mutates 
 	assert.Equal(t, "b/second.txt", torrent.Files[1].Path)
 }
 
+func TestAfterFindCanonicalizesStaleBlobExtension(t *testing.T) { //nolint:paralleltest // mutates global FilesDataDeserializer
+	orig := FilesDataDeserializer
+	FilesDataDeserializer = testDeserialize
+
+	defer func() { FilesDataDeserializer = orig }()
+
+	blob := makeTestBlob(t, []testCompactFile{
+		{Index: 0, Path: "clip.mp4", Extension: "avi", Size: 1000},
+		{Index: 1, Path: ".gitignore", Extension: "txt", Size: 20},
+		{Index: 2, Path: "a.avİ", Extension: "mp4", Size: 500},
+	})
+
+	torrent := Torrent{FilesData: blob}
+	require.NoError(t, torrent.AfterFind(nil))
+	require.Len(t, torrent.Files, 3)
+
+	// Sorted by path: ".gitignore", "a.avİ", "clip.mp4"
+	assert.Equal(t, ".gitignore", torrent.Files[0].Path)
+	assert.False(t, torrent.Files[0].Extension.Valid)
+	assert.Empty(t, torrent.Files[0].Extension.String)
+
+	assert.Equal(t, "a.avİ", torrent.Files[1].Path)
+	assert.True(t, torrent.Files[1].Extension.Valid)
+	assert.Equal(t, "avi", torrent.Files[1].Extension.String)
+
+	assert.Equal(t, "clip.mp4", torrent.Files[2].Path)
+	assert.True(t, torrent.Files[2].Extension.Valid)
+	assert.Equal(t, "mp4", torrent.Files[2].Extension.String)
+}
+
 func TestAfterFindWithNilBlob(t *testing.T) { //nolint:paralleltest // mutates global FilesDataDeserializer
 	orig := FilesDataDeserializer
 	FilesDataDeserializer = testDeserialize

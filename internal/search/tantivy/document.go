@@ -228,16 +228,15 @@ func filePaths(files []model.TorrentFile) []string {
 	return out
 }
 
-// fileExtensions returns the distinct, sorted, non-empty per-file extensions —
-// the BTreeSet the backfill builds from each blob file's recorded extension.
-// It uses the stored Extension (the same value serialized into the blob the
-// backfill reads), NOT a re-derivation from the path.
+// fileExtensions returns the distinct, sorted, non-empty per-file extensions
+// derived canonically from each file's path via model.TorrentFile.EffectiveExtension,
+// never trusting empty or stale stored Extension values.
 func fileExtensions(files []model.TorrentFile) []string {
 	seen := make(map[string]struct{}, len(files))
 
 	for _, f := range files {
-		if f.Extension.String != "" {
-			seen[f.Extension.String] = struct{}{}
+		if ext := f.EffectiveExtension(); ext.Valid {
+			seen[ext.String] = struct{}{}
 		}
 	}
 
@@ -258,11 +257,8 @@ func fileExtensions(files []model.TorrentFile) []string {
 // fileExtensionsForDoc selects the file_extensions source per FilesStatus,
 // mirroring model.Torrent.FileExtensions(). A single-file torrent has no
 // per-file rows, so its extension is derived from the torrent name (the
-// weight-A field in Postgres); that single name-derived extension is indexed so
-// the document is filterable / facetable by extension, matching what the
-// Postgres-side model.Torrent.FileExtensions() yields for the same row. The
-// multi-file arm is unchanged: it reads the stored per-file Extension via
-// fileExtensions, preserving byte-parity with the Rust blob backfill path.
+// weight-A field in Postgres); multi-file torrents derive distinct sorted
+// extensions from each file path via fileExtensions.
 func fileExtensionsForDoc(t model.Torrent) []string {
 	if t.SingleFile() {
 		if ext := model.FileExtensionFromPath(t.Name); ext.Valid {

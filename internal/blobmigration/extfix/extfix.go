@@ -1,18 +1,22 @@
-// Package extfix implements the G1 e-only backfill: it re-canonicalizes the
-// extension (`e`) stored inside each torrent's compressed files_data blob so that
-// it equals model.FileExtensionFromPath(path) for every file.
+// Package extfix implements the G1 extension backfill and historical drift
+// repair: it re-canonicalizes the extension (`e`) stored inside each torrent's
+// compressed files_data blob, refreshes the denormalized torrents.file_extensions
+// JSONB projection, updates torrent_file_summary (extensions, file-type flags,
+// and compressed_bytes for the compressed-byte cache), bumps torrents.updated_at
+// whenever torrents.file_extensions changes so downstream search index followers
+// re-index the corrected facets/filters, and requests classification in the same
+// transaction.
 //
-// Crawl-path blobs were written with an empty `e` (the crawler dual-write never set
-// TorrentFile.Extension); once torrent_files is DROPped the blob is the source of
-// truth, so `e` must be correct/complete. This backfill rewrites files_data and its summary length, and
-// requests classification in the same transaction. It never touches torrent_files, so it is
-// DROP-order-independent. It is idempotent: a blob that is already canonical is left
-// untouched (no UPDATE), and re-running over a fixed corpus rewrites nothing, which
-// also makes it safely resumable after an interruption.
+// It never touches torrent_files, so it is DROP-order-independent. It is
+// idempotent: a row whose blob `e`, torrents.file_extensions, and
+// torrent_file_summary (when present) are already canonical is left untouched
+// (no UPDATE, no job), and re-running over a fixed corpus rewrites nothing,
+// which also makes it safely resumable after an interruption.
 package extfix
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -31,8 +35,8 @@ import (
 // Report counts the outcome of a backfill run (or dry-run).
 type Report struct {
 	Scanned int64 // blobs read + decoded
-	Fixed   int64 // blobs rewritten (in --dry-run: blobs that WOULD be rewritten)
-	Skipped int64 // blobs already canonical (no write)
+	Fixed   int64 // rows rewritten (in --dry-run: rows that WOULD be rewritten)
+	Skipped int64 // rows already canonical across blob, JSONB, and summary (no write)
 	Errors  int64 // blobs that failed to decode or re-encode (left untouched)
 }
 
@@ -53,7 +57,7 @@ func fixBlob(data []byte) (newBlob []byte, needsFix bool, err error) {
 	}
 
 	for i := range files {
-		if files[i].Extension.String != model.FileExtensionFromPath(files[i].Path).String {
+		if files[i].Extension.String != files[i].EffectiveExtension().String {
 			needsFix = true
 			break
 		}
@@ -72,13 +76,99 @@ func fixBlob(data []byte) (newBlob []byte, needsFix bool, err error) {
 }
 
 type rewrite struct {
-	before blobRow
-	after  []byte
+	before           blobRow
+	afterBlob        []byte
+	afterExtsJSON    string
+	summary          model.TorrentFileSummary
+	blobNeedsFix     bool
+	fileExtsNeedsFix bool
+	summaryNeedsFix  bool
 }
 
 type blobRow struct {
-	InfoHash  protocol.ID
-	FilesData []byte
+	InfoHash               protocol.ID
+	FilesData              []byte
+	FileExtensionsJSON     string
+	HasSummary             bool
+	SummaryExtensionsJSON  model.NullString
+	SummaryHasVideo        bool
+	SummaryHasAudio        bool
+	SummaryHasSubtitle     bool
+	SummaryCompressedBytes model.NullInt
+}
+
+// planRepair determines every projection repair required for one scanned
+// torrent row (blob `e`, torrents.file_extensions JSONB, and optional
+// torrent_file_summary extensions, file-type flags, and compressed_bytes).
+// It returns needsRepair=false when all stored projections already match the
+// canonical path-derived values.
+func planRepair(row blobRow) (rewrite, bool, error) {
+	files, err := blobmigration.DeserializeFiles(row.FilesData)
+	if err != nil {
+		return rewrite{}, false, err
+	}
+
+	blobNeedsFix := false
+	for i := range files {
+		if files[i].Extension.String != files[i].EffectiveExtension().String {
+			blobNeedsFix = true
+			break
+		}
+	}
+
+	afterBlob := row.FilesData
+	if blobNeedsFix {
+		afterBlob, err = blobmigration.SerializeFiles(files)
+		if err != nil {
+			return rewrite{}, false, err
+		}
+	}
+
+	wantSummary := blobmigration.BuildFileSummary(row.InfoHash, files, len(afterBlob))
+
+	wantExtsBytes, err := json.Marshal(wantSummary.Extensions)
+	if err != nil {
+		return rewrite{}, false, err
+	}
+
+	afterExtsJSON := string(wantExtsBytes)
+	fileExtsNeedsFix := !jsonStringArrayEquals(row.FileExtensionsJSON, wantSummary.Extensions)
+
+	summaryNeedsFix := false
+	if row.HasSummary {
+		summaryExtsMatch := row.SummaryExtensionsJSON.Valid &&
+			jsonStringArrayEquals(row.SummaryExtensionsJSON.String, wantSummary.Extensions)
+		compressedMatches := row.SummaryCompressedBytes.Valid &&
+			row.SummaryCompressedBytes.Int == len(afterBlob)
+		summaryNeedsFix = !summaryExtsMatch ||
+			row.SummaryHasVideo != wantSummary.HasVideo ||
+			row.SummaryHasAudio != wantSummary.HasAudio ||
+			row.SummaryHasSubtitle != wantSummary.HasSubtitle ||
+			!compressedMatches
+	}
+
+	if !blobNeedsFix && !fileExtsNeedsFix && !summaryNeedsFix {
+		return rewrite{}, false, nil
+	}
+
+	return rewrite{
+		before:           row,
+		afterBlob:        afterBlob,
+		afterExtsJSON:    afterExtsJSON,
+		summary:          wantSummary,
+		blobNeedsFix:     blobNeedsFix,
+		fileExtsNeedsFix: fileExtsNeedsFix,
+		summaryNeedsFix:  summaryNeedsFix,
+	}, true, nil
+}
+
+func jsonStringArrayEquals(raw string, want []string) bool {
+	var got []string
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		return false
+	}
+
+	return slices.Equal(got, want)
 }
 
 // idRange is a disjoint (lower, upper] info_hash range processed by one worker.
@@ -219,18 +309,29 @@ func backfillRange(
 
 		var blobs []blobRow
 
-		tq := db.Table("torrents").
-			Select("info_hash, files_data").
-			Where("files_data IS NOT NULL").
-			Order("info_hash").
+		tq := db.Table("torrents AS t").
+			Select(
+				"t.info_hash, " +
+					"t.files_data, " +
+					"COALESCE(t.file_extensions, '[]'::jsonb)::text AS file_extensions_json, " +
+					"(s.info_hash IS NOT NULL) AS has_summary, " +
+					"s.extensions::text AS summary_extensions_json, " +
+					"COALESCE(s.has_video, false) AS summary_has_video, " +
+					"COALESCE(s.has_audio, false) AS summary_has_audio, " +
+					"COALESCE(s.has_subtitle, false) AS summary_has_subtitle, " +
+					"s.compressed_bytes AS summary_compressed_bytes",
+			).
+			Joins("LEFT JOIN torrent_file_summary AS s ON s.info_hash = t.info_hash").
+			Where("t.files_data IS NOT NULL").
+			Order("t.info_hash").
 			Limit(chunkSize)
 
 		if hasCursor {
-			tq = tq.Where("info_hash > ?", cursor)
+			tq = tq.Where("t.info_hash > ?", cursor)
 		}
 
 		if rg.hasUpper {
-			tq = tq.Where("info_hash <= ?", rg.upper)
+			tq = tq.Where("t.info_hash <= ?", rg.upper)
 		}
 
 		if err := tq.Scan(&blobs).Error; err != nil {
@@ -249,7 +350,7 @@ func backfillRange(
 		for _, b := range blobs {
 			delta.Scanned++
 
-			newBlob, needsFix, err := fixBlob(b.FilesData)
+			plan, needsFix, err := planRepair(b)
 			if err != nil {
 				delta.Errors++
 				continue
@@ -263,7 +364,7 @@ func backfillRange(
 			delta.Fixed++
 
 			if !dryRun {
-				pending = append(pending, rewrite{before: b, after: newBlob})
+				pending = append(pending, plan)
 			}
 		}
 
@@ -295,27 +396,66 @@ func backfillRange(
 }
 
 // writeChunk runs inside the existing chunk transaction. The scan happened before
-// that transaction, so a replacement or deletion must not be overwritten or named in a job.
+// that transaction, so a concurrent replacement or deletion must not be
+// overwritten or named in a job.
 func writeChunk(ctx context.Context, tx *gorm.DB, pending []rewrite) error {
-	changed := make([]protocol.ID, len(pending))
-	for i, r := range pending {
-		// Leave updated_at alone. L2 and L3 derive extensions from paths and
-		// would otherwise re-index unchanged paths. The classifier reads the blob.
-		result := tx.Exec("UPDATE torrents SET files_data = ? WHERE info_hash = ? AND files_data = ?",
-			r.after, r.before.InfoHash, r.before.FilesData)
-		if result.Error != nil {
-			return result.Error
+	changed := make([]protocol.ID, 0, len(pending))
+
+	for _, r := range pending {
+		if r.blobNeedsFix || r.fileExtsNeedsFix {
+			// Bump updated_at only when torrents.file_extensions changed so L2
+			// Tantivy and Parquet index followers re-index corrected facets/filters
+			// without churning rows whose paths and file_extensions are unchanged.
+			result := tx.Exec(
+				"UPDATE torrents SET files_data = ?, file_extensions = ?::jsonb, "+
+					"updated_at = CASE WHEN ? THEN now() ELSE updated_at END "+
+					"WHERE info_hash = ? AND files_data = ? AND file_extensions = ?::jsonb",
+				r.afterBlob,
+				r.afterExtsJSON,
+				r.fileExtsNeedsFix,
+				r.before.InfoHash,
+				r.before.FilesData,
+				r.before.FileExtensionsJSON,
+			)
+			if result.Error != nil {
+				return result.Error
+			}
+
+			if result.RowsAffected != 1 {
+				return errors.New("files_data changed during backfill, retry the chunk")
+			}
+
+			changed = append(changed, r.before.InfoHash)
 		}
-		if result.RowsAffected != 1 {
+
+		// Refresh summary projections (extensions, file-type flags, and
+		// compressed_bytes for the compressed-byte cache) when a summary exists,
+		// guarded against concurrent files_data replacement.
+		summaryResult := tx.Exec(
+			"UPDATE torrent_file_summary SET extensions = ?::jsonb, has_video = ?, has_subtitle = ?, "+
+				"has_audio = ?, compressed_bytes = ?, updated_at = now() "+
+				"WHERE info_hash = ? AND EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash = torrent_file_summary.info_hash AND t.files_data = ?)",
+			r.afterExtsJSON,
+			r.summary.HasVideo,
+			r.summary.HasSubtitle,
+			r.summary.HasAudio,
+			len(r.afterBlob),
+			r.before.InfoHash,
+			r.afterBlob,
+		)
+		if summaryResult.Error != nil {
+			return summaryResult.Error
+		}
+
+		if r.summaryNeedsFix && summaryResult.RowsAffected != 1 {
 			return errors.New("files_data changed during backfill, retry the chunk")
 		}
-		// A summary, when present, must still name the compressed size.
-		if err := tx.Exec("UPDATE torrent_file_summary SET compressed_bytes = ? WHERE info_hash = ?",
-			len(r.after), r.before.InfoHash).Error; err != nil {
-			return err
-		}
-		changed[i] = r.before.InfoHash
 	}
+
+	if len(changed) == 0 {
+		return nil
+	}
+
 	var jobs []model.QueueJob
 	for ids := range slices.Chunk(changed, batch.MaxPageSize) {
 		job, err := processor.NewQueueJob(processor.MessageParams{InfoHashes: ids})
@@ -324,5 +464,6 @@ func writeChunk(ctx context.Context, tx *gorm.DB, pending []rewrite) error {
 		}
 		jobs = append(jobs, job)
 	}
+
 	return queue.EnsureJobsAfterCommit(ctx, dao.Use(tx), jobs...)
 }
