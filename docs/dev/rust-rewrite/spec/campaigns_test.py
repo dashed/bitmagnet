@@ -166,6 +166,8 @@ CASES = [
     ("a driver took fewer seeds", "test", '"seeds_run":300', '"seeds_run":1', 1,
      "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs, 6 of 7 actions`, not "
      "`ok in 300 runs, 6 of 7 actions`"),
+    ("a driver ran zero seeds", "test", '"seeds_run":300', '"seeds_run":0', 2,
+     "NO VERDICT  driver queue_standby::go_queue_server: error: `ok` in 0 runs"),
     ("a broken driver failed before a step", "test", '"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7',
      '"failed_seed":0,"seconds":2.2,"actions_covered":0', 2,
      "NO VERDICT  driver queue_standby::bug_short_lag: error: `diverges` with 0 of 7 actions. The line has to "
@@ -230,6 +232,12 @@ CASES = [
      "generated worker_loop: `passed 60 tests, seed 7`, not `passed 60 tests, seed 20261223`"),
     ("Ephyra did not get to a label", "ephyra", '"a flush, and a stop":3,', "", 1,
      "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
+    ("Ephyra label has count zero", "ephyra", '"a flush, and a stop":3', '"a flush, and a stop":0', 1,
+     "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
+    ("Ephyra labels all have count zero", "ephyra",
+     '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
+     '"labels":{"a flush, and a stop":0,"a job settles":0,"the list is full":0}', 2,
+     "NO VERDICT  generated worker_loop: error: passed 60 tests, seed 20261223, and says no label"),
     ("Ephyra got to nothing", "ephyra", '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
      '"labels":{}', 2, "NO VERDICT  generated worker_loop: error: passed 60 tests, seed 20261223, and says no label"),
     ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
@@ -2338,6 +2346,27 @@ class Evidence(unittest.TestCase):
                 evidence.without_a_test.cache_clear()
                 self.addCleanup(evidence.without_a_test.cache_clear)
                 self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)
+
+    def test_driver_and_generated_evidence_require_coverage_and_place(self):
+        self.assertTrue(evidence.judged("driver a::b", "ok in 30 runs, 6 of 7 actions"))
+        self.assertTrue(evidence.judged("driver a::b", "ok in 30 runs, 6 of 7 actions\nnever State::stop"))
+        self.assertIsNone(evidence.judged("driver a::b", "ok in 30 runs"))
+        self.assertIsNone(evidence.judged("driver a::b", "ok in 30 runs, 0 of 7 actions"))
+        self.assertIsNone(evidence.judged("driver a::b", "ok in 0 runs, 1 of 7 actions"))
+        self.assertFalse(evidence.judged("driver a::bug", "diverges at State::step in field"))
+        self.assertFalse(evidence.judged("driver a::bug", "refused_enabled at State::step"))
+        self.assertFalse(evidence.judged("driver a::bug", "invariant(State::rule)"))
+        self.assertIsNone(evidence.judged("driver a::bug", "diverges"))
+        self.assertIsNone(evidence.judged("driver a::bug", "refused_enabled"))
+        self.assertIsNone(evidence.judged("driver a::bug", "diverges at State::init in field"))
+        self.assertIsNone(evidence.judged("driver a::bug", "refused_enabled at State::init"))
+        self.assertTrue(evidence.judged("generated a", "passed 60 tests, seed 20261223\nreached a label"))
+        self.assertIsNone(evidence.judged("generated a", "passed 60 tests"))
+        self.assertIsNone(evidence.judged("generated a", "passed 60 tests, seed 20261223"))
+        self.assertIsNone(evidence.judged("generated a", "passed 0 tests, seed 20261223\nreached a label"))
+        self.assertFalse(evidence.judged("generated a", "failed 0 tests, seed 20261224\nbecause it broke"))
+        self.assertIsNone(evidence.judged("generated a", "failed 7 tests"))
+        self.assertIsNone(evidence.judged("generated a", "failed 7 tests, seed 20261223"))
 
     def test_refinement_evidence_judging_source_and_l6_validation(self):
         self.assertTrue(evidence.judged("refinement one.refines_spec", "no axioms"))

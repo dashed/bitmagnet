@@ -579,16 +579,25 @@ LOOKS = "The decoder looks at the next byte"
 SAY_NOTHING = {
     "model a::known_limit_b": "invariant State::rule",
     "model a::b": "ok in only 63 states",
+    "chart a/known_limit_b": "liveness GoodJobsSettle",
     "driver a::known_limit_b": "diverges at State::step in field",
     "driver a::b": "error: `refused_enabled` with 0 of 7 actions",
     "driver a::c": "diverges at State::init in field",
-    "driver a::d": "ok in 0 runs",
+    "driver a::d": "ok in 0 runs, 1 of 7 actions",
     "driver a::e": "ok in 30 runs, 0 of 7 actions",
     "driver a::f": "error: no step was taken",
+    "driver a::g": "ok in 30 runs",
+    "driver a::h": "diverges",
+    "driver a::i": "refused_enabled",
+    "driver a::j": "refused_enabled at State::init",
     "test a.test::b": "skipped",
     "test a::b": "ignored",
     "trace a": "matches all 0 lines",
-    "generated a": "passed 0 tests, seed 1",
+    "generated a": "passed 0 tests, seed 1\nreached a label",
+    "generated b": "passed 60 tests",
+    "generated c": "passed 60 tests, seed 1",
+    "generated d": "failed 7 tests",
+    "generated e": "failed 7 tests, seed 1",
     "harness a::b": "0 covers",
     "inductive a::b": "proved 0 obligations",
     "theorem a": "propext, sorryAx",
@@ -752,7 +761,15 @@ def faults(lines, sources):
         "crawler-save", levels=[2], evidence=["model crawler_save::driven*"])
 
     # Evidence about something else.
+    batch_proof = next(line for line in lines if line.startswith("proof bitmagnet_batch_plan."))
     yield f"`{theorem}` is not about it", decoder(levels=[5], evidence=[theorem], controls="todo")
+    yield f"`{batch_proof}` is not about it", decoder(levels=[5], evidence=[batch_proof], controls="todo")
+    # Queue evidence regression (#213 / #121): a green harness from another owner cannot establish L5.
+    backoff = "harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit"
+    for extra in ({"controls": "todo"}, {"planted": ["kani_controls.py"]}):
+        yield f"`{backoff}` is not about it: it is not in a module of its `owner`", on(
+            "worker-keeps-torrents", levels=[5], evidence=[backoff],
+            states={backoff: "Every draw stays below its retry limit"}, **extra)
     yield "`model lost_replies::", decoder(levels=[2], evidence=["model lost_replies::*"])
     yield "`driver batch_queue::batch_worker` is not about it", decoder(
         levels=[3], evidence=["driver batch_queue::batch_worker", skipped])
@@ -822,6 +839,20 @@ def faults(lines, sources):
     # Controls that are none.
     yield "level 3 needs something that is refused", on(
         "crawler-save", levels=[3], evidence=["driver crawler_save::real_crawler"], controls="Bugs, planted by hand.")
+    yield f"nothing that `{skipped}` stands for holds or is refused", on(
+        "crawler-save", levels=[3], evidence=["driver crawler_save::real_crawler", skipped])
+    ignored_control = "test bitmagnet_blocking::versions::beside_lean::ignored_control"
+
+    def beside_an_ignored_test(at):
+        at["lines"][ignored_control] = None
+        on("deletions", levels=[3], evidence=["test bitmagnet_blocking::versions::beside_lean::*"])(at)
+    yield "level 3 needs something that is refused", beside_an_ignored_test
+
+    def placeholder_control_on_worker(at):
+        one = next(one for one in at["guarantee"] if one["id"] == "worker-keeps-torrents")
+        one["planted"] = []
+        one["controls"] = "todo"
+    yield "level 5 needs something that is refused", placeholder_control_on_worker
     yield "level 2 needs something that is refused", on(
         "queue-one-owner", levels=[2], evidence=["model both_workers::both", "model both_workers::known_limit_*"])
     yield "level 2 needs something that is refused", on(

@@ -259,6 +259,8 @@ def from_spock_test(text, placed=None, seeds=None):
             ended = f"error: `{ended}` with {actions}"
             if says_where:
                 ended += f". The line has to say where, such as `{report['actual']} at State::init in FIELD`"
+        elif ended == "ok" and (type(runs) is not int or runs <= 0):
+            ended = f"error: `ok` in {runs} runs"
         elif ended == "ok":
             ended, never = f"ok in {runs} runs, {actions}", report["missing_actions"]
         if placed and says_where:
@@ -293,10 +295,16 @@ def from_ephyra(text):
     either shows nothing of what the code did, so it is no verdict, whatever its line says."""
     for report in map(json.loads, text.splitlines()):
         ended = f"{report['status'].lower()} {report['tests']} tests, seed {report['seed']}"
-        said, names = REACHED, report.get("labels", ())
         if report["status"] == "Failed":
             said, names = BECAUSE, (report["failure"].get("message") or "").splitlines()[:1]
-        elif report["status"] != "Passed":
+        elif report["status"] == "Passed":
+            labels = report.get("labels") or {}
+            if not isinstance(labels, dict):
+                raise ValueError("labels must be an object")
+            said = REACHED
+            names = [name for name, count in labels.items() if type(count) is int and count > 0]
+        else:
+            said, names = REACHED, ()
             ended = f"error {report['status']} after {report['tests']} tests"
         if odd := [name for name in names if ";" in name or "#" in name or name != name.strip() or not name]:
             ended, names = f"error: the list can't have {odd}, of a run that {ended}", ()
