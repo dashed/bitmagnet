@@ -16,6 +16,7 @@ use sqlx::postgres::PgRow;
 use sqlx::Row as _;
 use tokio::time::Instant;
 
+use crate::early_stop::SearchRankingMode;
 use crate::order::{total_order, TorrentContentOrder, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::query::{
@@ -80,9 +81,13 @@ struct Newest {
 impl Newest {
     /// None if the search ranks nothing.
     fn both(params: &TorznabSearchParams, ranked: NonZeroU32) -> Result<Option<[Self; 2]>> {
-        let by_relevance =
-            |order: &TorrentContentOrder| order.field == TorrentContentOrderField::Relevance;
-        let Some(order) = params.order.filter(by_relevance) else {
+        if !SearchRankingMode::from_torznab_order(params.order, ranked).allows_newest_cutoff() {
+            return Ok(None);
+        }
+        let Some(order) = params
+            .order
+            .filter(|order| order.field == TorrentContentOrderField::Relevance)
+        else {
             return Ok(None);
         };
         let new = |way| Self::new(params, order, ranked.get(), way);

@@ -5,6 +5,7 @@
 //! hydrates the selected identities in a second query, and then executes the
 //! independently budgeted total-count and facet queries.
 
+use crate::early_stop::SearchRankingMode;
 use crate::facets::{build_base_query, fetch_aggregations, fetch_total_count, BASE_SELECT};
 use crate::order::{total_order, OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 use crate::query::{
@@ -216,10 +217,8 @@ impl Page {
             window,
             // There is an index for each order but this. Without an order, the newest come first. And
             // to collect all torrents is never faster.
-            two_ways: base.has_conditions
-                && orders
-                    .first()
-                    .is_none_or(|order| order.field != TorrentContentOrderField::Relevance),
+            two_ways: SearchRankingMode::from_search_orders(&orders)
+                .supports_competing_order_plan(base.has_conditions),
         })
     }
 
