@@ -28,8 +28,11 @@ Each folder has the same files:
 - `Translated.lean`: the translation. Never edit it. CI translates again and compares.
 - `Spec.lean`: what the code should do, written without the code.
 - `Proof/`: lemmas.
-- `Promises.lean`: the theorems to read. Each has a line in
-  [`campaigns.txt`](../docs/dev/rust-rewrite/spec/campaigns.txt).
+- `Promises.lean`: the theorems to read (L5 `proof` lines in
+  [`campaigns.txt`](../docs/dev/rust-rewrite/spec/campaigns.txt)).
+- `Refinement.lean` (optional, for L6): refinement theorems proving that the translated crate simulates an
+  independent abstract specification (L6 `refinement` lines in
+  [`campaigns.txt`](../docs/dev/rust-rewrite/spec/campaigns.txt)).
 
 ## Running it
 
@@ -84,10 +87,11 @@ cross-check separate from required CI and never weaken proofs or fall back silen
    the expression helped.
    A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about
    its result.
-4. `Spec.lean`, `Proof/` and `Promises.lean` are written by hand. Each file is a Lean module: `module`,
-   `public import`, `@[expose] public section`. A plain `import Aeneas` needs several times the memory.
-5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
-   `campaigns.py proofs` prints the lines that are missing.
+4. `Spec.lean`, `Proof/`, `Promises.lean`, and optionally `Refinement.lean` (for L6 refinement proofs) are written by
+   hand. Each file is a Lean module: `module`, `public import`, `@[expose] public section`. A plain `import Aeneas`
+   needs several times the memory.
+5. Each theorem of `Promises.lean` (as `proof`) and `Refinement.lean` (as `refinement`) that is not `private` gets a
+   line in `campaigns.txt`, under `[proofs]`. `campaigns.py proofs` prints the lines that are missing.
 6. The section below, for the new crate: what is promised, what is left out, and every bound.
 7. Planted bugs, or the proofs count for nothing in the [matrix](../docs/dev/rust-rewrite/assurance.md).
 
@@ -349,14 +353,17 @@ programs that keep to such an order, and says what each may do:
 A program is all connections of one process that wait for each other. So a claim that is held on one of them counts
 for the others.
 
-| Promise                                                           | Theorems                                  |
-| ----------------------------------------------------------------- | ----------------------------------------- |
-| 1. No program waits for itself, not through any number of others. | `no_circle`                               |
-| 2. Of finitely many programs, one waits for nobody.               | `somebody_waits_for_nobody`               |
-| 3. The code always answers, and its answers are one strict order. | `may_wait_for_answers`, `one_comes_first` |
-| 4. `Lock::ALL` has every kind, in that order.                     | `all_is_the_order`                        |
+| Promise                                                                                                               | Theorems                                            |
+| --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| 1. No program waits for itself, not through any number of others.                                                     | `no_circle`                                         |
+| 2. Of finitely many programs, one waits for nobody.                                                                   | `somebody_waits_for_nobody`                         |
+| 3. The code always answers, and its answers are one strict order.                                                     | `may_wait_for_answers`, `one_comes_first`           |
+| 4. `Lock::ALL` has every kind, in that order.                                                                         | `all_is_the_order`                                  |
+| 5. (L6 refinement) `Lock::may_wait_for`, `Lock::ALL`, and reachable states refine abstract `Nat`-ordered `LockOrder`. | `lock_order_refines_spec`, `reachable_refines_spec` |
 
-`somebody_can_wait` is there so that 1 and 2 are not about programs that never wait.
+`somebody_can_wait` is there so that 1 and 2 are not about programs that never wait. `Refinement.lean` proves item 5
+via the state abstraction `absState`, showing both exact functional refinement and bidirectional preservation of
+`Waits` with deadlock-freedom reflected from the abstract specification.
 
 **Bounds and assumptions:**
 

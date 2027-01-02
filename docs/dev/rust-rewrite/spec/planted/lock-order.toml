@@ -32,7 +32,7 @@ edits = [
   { old = "Self::Sources => 5,", new = "Self::Sources => 3," },
 ]
 caught_by = [
-  { proof = "all_is_the_order", loses = ["all_is_the_order"] },
+  { proof = "all_is_the_order", loses = ["all_is_the_order", "lock_order_refines_spec", "reachable_refines_spec"] },
   { program = "order", test = "tests::the_list_is_the_order", message = "Torrents, Hints" },
   { program = "write", refused = "evaluation panicked: assertion failed: " },
 ]
@@ -44,7 +44,7 @@ edits = [
   { old = "self.rank() < next.rank()", new = "self.rank() <= next.rank()" },
 ]
 caught_by = [
-  { proof = "Lock.may_wait_for_spec", loses = ["no_circle", "one_comes_first", "somebody_waits_for_nobody"] },
+  { proof = "Lock.may_wait_for_spec", loses = ["no_circle", "one_comes_first", "somebody_waits_for_nobody", "lock_order_refines_spec", "reachable_refines_spec"] },
   { program = "order", test = "tests::the_list_is_the_order", message = "Claim, Claim" },
   { program = "write", refused = "evaluation panicked: assertion failed: " },
 ]

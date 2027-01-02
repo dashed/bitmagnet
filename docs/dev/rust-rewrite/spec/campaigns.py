@@ -71,6 +71,7 @@ TOOLS = {
     "chart": (EVERYSTATE,),
     "theorem": (LAKE,),
     "proof": (LAKE,),
+    "refinement": (LAKE,),
     "harness": ("cargo-kani",),
 }
 
@@ -317,12 +318,16 @@ def from_lean(text, kind="theorem"):
 
 
 def from_proofs(text):
-    """Each theorem of `Promises.lean` is a proof. Of the lemmas and the translation only what may
-    not be there, such as a function that Aeneas could name and not translate."""
+    """Each theorem of `Promises.lean` is a proof, and each of `Refinement.lean` is a refinement.
+    Of the lemmas and the translation only what may not be there, such as a function that Aeneas
+    could name and not translate."""
     for line in text.splitlines():
-        kind = "proof" if json.loads(line)["module"].endswith(".Promises") else "lemma"
+        module = json.loads(line)["module"]
+        kind = ("refinement" if module.endswith(".Refinement")
+                else "proof" if module.endswith(".Promises")
+                else "lemma")
         for result in from_lean(line, kind):
-            if kind == "proof" or result[1].startswith("error"):
+            if kind in ("proof", "refinement") or result[1].startswith("error"):
                 yield result
 
 
@@ -990,7 +995,7 @@ def compare(job, wanted, results, broken=()):
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: {difference(ended, wanted[campaign])}")
         else:
-            good = campaign.startswith(("theorem ", "proof ", "tool ")) or re.match(
+            good = campaign.startswith(("theorem ", "proof ", "refinement ", "tool ")) or re.match(
                 r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
@@ -1195,7 +1200,7 @@ KINDS = {
     "traces": (traces, "trace"),
     "drivers": (drivers, "driver"),
     "theorems": (theorems, "theorem"),
-    "proofs": (proofs, "proof"),
+    "proofs": (proofs, "proof", "refinement"),
     "harnesses": (harnesses, "harness"),
 }
 

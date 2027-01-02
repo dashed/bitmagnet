@@ -58,8 +58,9 @@ def folder_of(bug):
     if len(meant := [name for name in sorted(theorems(folder)) if is_named(name, catch.proof)]) != 1:
         sys.exit(f"{bug.name}: {folder} has " + (f"more than one {catch.proof}: {', '.join(meant)}" if meant else
                                                  f"no theorem {catch.proof}"))
-    if unknown := set(catch.loses) - set(promises(folder)):
-        sys.exit(f"{bug.name}: {folder} has no promise {', '.join(sorted(unknown))}")
+    if unknown := set(catch.loses) - set(targets(folder)):
+        kind = "promise or refinement" if refinements(folder) else "promise"
+        sys.exit(f"{bug.name}: {folder} has no {kind} {', '.join(sorted(unknown))}")
     return folder
 
 
@@ -117,6 +118,25 @@ def promises(folder):
     return {name.rpartition(".")[2]: name for name in sorted(names)}
 
 
+def refinements(folder):
+    """{name: its full name} of the theorems in Refinement.lean, if present."""
+    path = path_of(f"{folder}.Refinement")
+    if not path.is_file():
+        return {}
+    names = evidence.theorems(path.relative_to(evidence.ROOT))
+    return {name.rpartition(".")[2]: name for name in sorted(names)}
+
+
+def targets(folder):
+    """{name: (kind, full name)} of all theorems in Promises.lean and Refinement.lean."""
+    found = {name: ("proof", full) for name, full in promises(folder).items()}
+    for name, full in refinements(folder).items():
+        if name in found:
+            sys.exit(f"{folder}: `{name}` is in both Promises.lean and Refinement.lean")
+        found[name] = ("refinement", full)
+    return found
+
+
 def declared(text):
     """For each line the declaration that it is in, as (its keyword, its full name)."""
     inside, found, lines = [], (None, None), text.splitlines()
@@ -162,7 +182,7 @@ def joined(folder, translation):
         lines += ["end"] * opens
         where += [(module, None)] * opens
     head = ["module", *(f"public import {name}" for name in needed)]
-    lines += [f"#print axioms {name}" for name in promises(folder).values()]
+    lines += [f"#print axioms {full}" for _, full in targets(folder).values()]
     return "\n".join(head + lines) + "\n", [(None, None)] * len(head) + where
 
 
@@ -203,7 +223,7 @@ def refused(folder, catch, axioms, errors):
         raise NotCaught(f"at {name} Lean gives no verdict about the proof: {short(said)}")
     if not name or not is_named(name, catch.proof):
         raise NotCaught(f"Lean stops at {name}: {short(said)}")
-    names = promises(folder)
+    names = {name: full for name, (_, full) in targets(folder).items()}
     if silent := [one for one, full in names.items() if full not in axioms]:
         raise NotCaught(f"Lean says nothing about {', '.join(silent)}")
     lost = [one for one, full in names.items() if "sorryAx" in axioms[full]]
@@ -231,7 +251,7 @@ def without_a_bug(folder, workspace, scratch, *, lake=None, env=None):
         axioms, errors = lean(folder, translation, scratch, lake=lake, env=env)
         if errors:
             raise NotCaught("at {1} Lean says: {2}".format(*errors[0]))
-        if bad := [name for name in promises(folder).values() if axioms.get(name, {"?"}) - USUAL]:
+        if bad := [full for _, full in targets(folder).values() if axioms.get(full, {"?"}) - USUAL]:
             raise NotCaught(f"no proof for {', '.join(bad)}")
     except NotCaught as why:
         sys.exit(f"Without a bug, {folder}: {why}")

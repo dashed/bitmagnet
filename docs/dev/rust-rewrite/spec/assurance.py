@@ -284,11 +284,16 @@ def without_proof(guarantee, counted, level):
     of_level = [(line, about, holds) for line, about, holds in counted if line.split()[0] in KINDS[level]]
     proofs = {line: about for line, about, holds in of_level if holds and about}
     refused = {about for _, about, holds in of_level if holds is False}
-    for line, says in states.items():
-        if line not in proofs:
-            yield f"`{line}` is in `states`, but it is no proof about its `owner` that holds, by its full name"
-        elif vague(says):
-            yield f"`states` has to say which part of the promise `{line}` proves"
+    claimed = [l for l in guarantee.get("levels", []) if l >= 5] or [level]
+    if level == min(claimed):
+        all_kinds = {kind for l in claimed for kind in KINDS.get(l, ())}
+        all_proofs = {line: about for line, about, holds in counted
+                      if holds and about and line.split()[0] in all_kinds}
+        for line, says in states.items():
+            if line not in all_proofs:
+                yield f"`{line}` is in `states`, but it is no proof about its `owner` that holds, by its full name"
+            elif vague(says):
+                yield f"`states` has to say which part of the promise `{line}` proves"
     for path in guarantee["owner"]:
         stated = [line for line in states if line in proofs and judges(proofs[line], path)]
         if path in unproven:
@@ -494,7 +499,7 @@ def page(guarantees, abstractions, spare, decisions, lines):
                 "tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, "
                 "and no proof covers them. So a guarantee at level 5 also names what it leaves to them.", "",
                 "CI can't tell whether a theorem or a model says what the promise means. So each proof "
-                "that counts for L5 has a sentence here, for a reader to compare.", "",
+                "that counts for L5 or L6 has a sentence here, for a reader to compare.", "",
                 "**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted "
                 "again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn "
                 f"on the main line, about once a week, and [these runs]({NIGHTLY}) are red if one has had no good run "
@@ -588,6 +593,7 @@ SAY_NOTHING = {
     "inductive a::b": "proved 0 obligations",
     "theorem a": "propext, sorryAx",
     "proof a": "Lean.ofReduceBool",
+    "refinement a": "Lean.ofReduceBool",
 }
 # Ends of a driver's script that do not run the code of the web app.
 NOT_THE_WEB_APP = [
@@ -718,6 +724,24 @@ def faults(lines, sources):
     yield "level 1 needs a `spec`", decoder(levels=[1])
     yield "level 4 needs `by_construction`", decoder(levels=[4])
     yield "level 5 needs a line of campaigns.txt that holds", decoder(levels=[5])
+    yield "level 6 needs a line of campaigns.txt that holds", on(
+        "lock-order", levels=[6], evidence=["proof bitmagnet_lock_order.*"])
+    # A refinement claim needs a planted bug that breaks the refinement, and `states` naming the refinement.
+    refines = "refinement bitmagnet_lock_order.lock_order_refines_spec"
+    lock_order_lib = "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"
+    lock_order_unproven = {
+        "bitmagnet-rs/crates/bitmagnet-db/src/write.rs": "Write typestate is checked at level 3 by drivers and rustc"
+    }
+    yield "level 6 needs something that is refused", on(
+        "lock-order", levels=[3, 6],
+        evidence=["driver lock_order::*", refines],
+        states={refines: "The translated lock order refines the abstract order"},
+        unproven=lock_order_unproven, planted=[])
+    yield f"level 6 says nothing about {lock_order_lib}", on(
+        "lock-order", levels=[3, 5, 6],
+        evidence=["driver lock_order::*", "proof bitmagnet_lock_order.*", refines],
+        states={"proof bitmagnet_lock_order.no_circle": "No reachable state of any number of programs forms a circle"},
+        unproven=lock_order_unproven, planted=["planted/lock-order.toml"])
     yield "level 3 needs a line of campaigns.txt that holds", on(
         "worker-keeps-torrents", levels=[3], evidence=["model lost_replies::*"])
     # A proof about a model, for every size, still says nothing about the code.
