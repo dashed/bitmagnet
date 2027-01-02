@@ -53,7 +53,7 @@ caught_by = [
 name = "a batch job whose jobs are refused is done"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "(Said::Again, refused, Instead::Nothing)", new = "(Said::Done, refused, Instead::Nothing)" },
+  { old = "(HandlerOutcome::BatchRefused, refused, Instead::Nothing)", new = "(HandlerOutcome::BatchEnqueued, refused, Instead::Nothing)" },
 ]
 caught_by = [
   { program = "queue_pg", test = "batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try", message = "Settled(Processed" },

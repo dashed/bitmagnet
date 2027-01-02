@@ -65,3 +65,13 @@ edits = [
 caught_by = [
   { program = "queue", refused = "field `_note` of struct `Started` is private" },
 ]
+
+[[bugs]]
+name = "an attempt is settled twice"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "        Self::Ready(\n            attempt.settle_outcome(outcome, Jitter::draw()),\n", new = "        let first = attempt.settle_outcome(outcome, Jitter::draw());\n        let _second = attempt.settle_outcome(outcome, Jitter::draw());\n        Self::Ready(\n            first,\n" },
+]
+caught_by = [
+  { program = "queue", refused = "use of moved value: `attempt`" },
+]

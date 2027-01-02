@@ -44,7 +44,7 @@ use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::claim::{Claim, Claimed, Worked};
+use crate::claim::{Claim, Claimed, RunVerdict, Worked};
 use crate::cleanup::{batch_limit, Cleanup, Sweeper};
 use crate::pg::STEP;
 use crate::settlement::Settlement;
@@ -451,9 +451,10 @@ impl<Q: QueueWork> Worker<'_, Q> {
         let limit = self.pace.job_timeout;
         let handler = |job: DequeuedJob| async move {
             self.queue.seen(Event::Claimed(&job));
-            tokio::time::timeout(limit, self.queue.handle(job))
-                .await
-                .unwrap_or_else(|_| JobVerdict::Fail(self.queue.timed_out(limit)))
+            match tokio::time::timeout(limit, self.queue.handle(job)).await {
+                Ok(verdict) => RunVerdict::Verdict(verdict),
+                Err(_) => RunVerdict::TimedOut(self.queue.timed_out(limit)),
+            }
         };
         let settles = |until| self.queue.seen(Event::Settles { until });
         claimed

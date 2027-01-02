@@ -2052,9 +2052,11 @@ test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test queue_pg::batch_settles::a_batch_that_is_not_settled_has_added_nothing  ok
 test queue_pg::batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try  ok
 test queue_pg::batch_settles::the_worker_settles_the_go_commands            ok
+test queue_pg::claim_reporting::batch_worker_lost_commit_reply_and_timeout_report_exact_outcome_and_atomic_state  ok
 test queue_pg::claim_reporting::cancellation_during_handler_never_reports_completion_and_clears_note  ok
 test queue_pg::claim_reporting::lost_commit_reply_never_reports_processed                             ok
 test queue_pg::claim_reporting::normal_committed_success_and_timeout_report_exact_outcome_and_committed_state  ok
+test queue_pg::claim_reporting::two_consumers_never_double_settle_and_abstention_preserves_retries_for_both_workers  ok
 test queue_pg::lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs  ok
 test queue_pg::lost_claims::each_pause_is_longer_until_the_job_is_settled  ok
 test queue_pg::lost_claims::a_job_that_a_stop_drops_does_not_pause  ok
@@ -3562,6 +3564,7 @@ harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do 
 harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set    3 covers
 harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out      2 covers
 
+harness bitmagnet_queue::claim::proofs::abstained_settlement_preserves_stored_retries_and_settled_reports_run_retries  4 covers
 harness bitmagnet_queue::claim::proofs::committed_claim_reports_exact_settlement_outcome_only_after_commit  6 covers
 harness bitmagnet_queue::claim::proofs::unconfirmed_or_cut_short_claim_takes_back_note_and_never_reports_settled  6 covers
 
@@ -3569,7 +3572,9 @@ harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day      
 harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day  3 covers
 
 harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost  8 covers
+harness bitmagnet_queue::settlement::proofs::every_handler_outcome_for_both_workers_chooses_a_legal_settlement  9 covers
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
+harness bitmagnet_queue::settlement::proofs::only_pending_or_retry_rows_can_be_claimed               4 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
 
 harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff         3 covers

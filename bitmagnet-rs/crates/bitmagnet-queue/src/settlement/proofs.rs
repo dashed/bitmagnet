@@ -138,3 +138,91 @@ fn every_retry_leaves_one_run_less() {
         kani::cover!(runs_left(seen) == 1, "that was the last");
     }
 }
+
+/// Only pending and retry rows can be claimed; already-settled rows (`processed` or `failed`)
+/// are refused so no settled row can be claimed and settled again.
+#[kani::proof]
+fn only_pending_or_retry_rows_can_be_claimed() {
+    let status: QueueJobStatus = kani::any();
+    let waiting = Waiting::of(status);
+
+    let expected = match status {
+        QueueJobStatus::Pending => Some(Waiting::Pending),
+        QueueJobStatus::Retry => Some(Waiting::Retry),
+        QueueJobStatus::Processed | QueueJobStatus::Failed => None,
+    };
+    assert_eq!(waiting, expected);
+
+    kani::cover!(status == QueueJobStatus::Pending, "pending accepted");
+    kani::cover!(status == QueueJobStatus::Retry, "retry accepted");
+    kani::cover!(status == QueueJobStatus::Processed, "processed rejected");
+    kani::cover!(status == QueueJobStatus::Failed, "failed rejected");
+}
+
+/// Every handler outcome across both `process_torrent` and `process_torrent_batch` workers
+/// produces a legal settlement, preserves stored retries on abstention, applies backoff only
+/// to eligible retries, counts timeouts/panics/refused-batches as retryable failures, and
+/// never overflows PostgreSQL's signed 32-bit retry column.
+#[kani::proof]
+#[kani::unwind(5)]
+fn every_handler_outcome_for_both_workers_chooses_a_legal_settlement() {
+    let seen: Seen = kani::any();
+    let outcome: HandlerOutcome = kani::any();
+    let draw = any_draw();
+    let Some(attempt) = run_of(seen) else {
+        return;
+    };
+    let run = attempt.retries();
+    let retries = i64::from(run);
+
+    let settlement = attempt.settle_outcome(outcome, Jitter::of(draw));
+
+    let expected = match outcome {
+        HandlerOutcome::Complete | HandlerOutcome::Split | HandlerOutcome::BatchEnqueued => {
+            Settlement::Processed { retries }
+        }
+        HandlerOutcome::FailNow => Settlement::Failed { retries },
+        HandlerOutcome::Abstain => Settlement::Unchanged,
+        HandlerOutcome::BatchRefused
+        | HandlerOutcome::Fail
+        | HandlerOutcome::TimedOut
+        | HandlerOutcome::Panicked => {
+            if retries < seen.max_retries {
+                Settlement::Retry {
+                    retries,
+                    wait_seconds: backoff_seconds_with_jitter(run, draw),
+                }
+            } else {
+                Settlement::Failed { retries }
+            }
+        }
+    };
+    assert_eq!(settlement, expected);
+    assert!((0..=LARGEST).contains(&retries));
+    assert!(
+        !matches!(settlement, Settlement::Pause { .. }),
+        "a handler outcome never pauses a job"
+    );
+
+    kani::cover!(outcome == HandlerOutcome::Complete, "complete");
+    kani::cover!(outcome == HandlerOutcome::Split, "split");
+    kani::cover!(outcome == HandlerOutcome::BatchEnqueued, "batch enqueued");
+    kani::cover!(
+        outcome == HandlerOutcome::BatchRefused && matches!(settlement, Settlement::Retry { .. }),
+        "batch refused retries"
+    );
+    kani::cover!(
+        outcome == HandlerOutcome::BatchRefused && matches!(settlement, Settlement::Failed { .. }),
+        "batch refused fails when out of retries"
+    );
+    kani::cover!(
+        outcome == HandlerOutcome::TimedOut && matches!(settlement, Settlement::Retry { .. }),
+        "timeout retries"
+    );
+    kani::cover!(
+        outcome == HandlerOutcome::Panicked && matches!(settlement, Settlement::Retry { .. }),
+        "panic retries"
+    );
+    kani::cover!(outcome == HandlerOutcome::FailNow, "terminal fail_now");
+    kani::cover!(outcome == HandlerOutcome::Abstain, "abstain unchanged");
+}

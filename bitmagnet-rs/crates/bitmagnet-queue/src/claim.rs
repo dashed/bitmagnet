@@ -42,11 +42,11 @@ use crate::backoff::Jitter;
 use crate::batch_handler::PlannedBatch;
 use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob, STEP};
-use crate::settlement::{Attempt, Begun, Refused, Said, Seen, Settlement, Waiting};
+use crate::settlement::{Attempt, Begun, HandlerOutcome, Refused, Said, Seen, Settlement, Waiting};
 use crate::started::{self, lost_claim, Started, LAST};
 use crate::{
     AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob,
-    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
@@ -59,7 +59,7 @@ mod held {
     use crate::error_text::ErrorText;
     use crate::pg::{DequeuedJob, STEP};
     use crate::producer_pg::ensure_jobs_beside_claim;
-    use crate::settlement::{Said, Settlement};
+    use crate::settlement::{HandlerOutcome, Settlement};
     use crate::started::{forget, Note};
     use crate::QueuePgError;
 
@@ -144,17 +144,25 @@ mod held {
                     let (settlement, error, instead) = match plan {
                         Plan::Ready(settlement, error, instead) => (settlement, error, instead),
                         Plan::Enqueue(attempt, batch) => {
-                            let (said, text, instead) = match Self::add(&mut tx, &batch).await? {
+                            let (outcome, text, instead) = match Self::add(&mut tx, &batch).await? {
                                 Ok(added) => {
                                     let report = batch.report();
-                                    (Said::Done, String::new(), Instead::Batch { report, added })
+                                    (
+                                        HandlerOutcome::BatchEnqueued,
+                                        String::new(),
+                                        Instead::Batch { report, added },
+                                    )
                                 }
                                 Err(refused) => {
                                     tracing::error!(error = %refused, "PostgreSQL refused the jobs of a batch job");
-                                    (Said::Again, refused, Instead::Nothing)
+                                    (HandlerOutcome::BatchRefused, refused, Instead::Nothing)
                                 }
                             };
-                            (attempt.settle(said, Jitter::draw()), ErrorText::new(&text), instead)
+                            (
+                                attempt.settle_outcome(outcome, Jitter::draw()),
+                                ErrorText::new(&text),
+                                instead,
+                            )
                         }
                     };
                     // The jobs of a batch are there already.
@@ -558,6 +566,17 @@ enum SettledOutcome<T> {
     Abstained(T),
 }
 
+impl<T> SettledOutcome<T> {
+    /// Retry count reported to the caller for a committed settlement: an abstained job
+    /// preserves the row's stored retry count, while settled outcomes report the active count.
+    const fn reported_retries(&self, active_retries: u32, stored_retries: u32) -> u32 {
+        match self {
+            Self::Processed(_) | Self::RetryScheduled { .. } | Self::Failed(_) => active_retries,
+            Self::Abstained(_) => stored_retries,
+        }
+    }
+}
+
 /// The exact report [`Claimed::work`] returns to its caller (`None`, `Some(Err)`, or `Some(Ok(Worked))`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -662,38 +681,37 @@ fn into_worked(
         ClaimReport::Paused { pauses, settlement } => {
             Some(Ok(Worked::Paused { pauses, settlement }))
         }
-        ClaimReport::Ended(settled) => Some(Ok(Worked::Ended(match settled {
-            SettledOutcome::Processed((_, instead)) => match instead {
-                Instead::Split(jobs) => AdmittedConsumeOutcome::Split {
-                    job,
-                    children: jobs.len(),
+        ClaimReport::Ended(settled) => {
+            job.retries = settled.reported_retries(job.retries, stored_retries);
+            Some(Ok(Worked::Ended(match settled {
+                SettledOutcome::Processed((_, instead)) => match instead {
+                    Instead::Split(jobs) => AdmittedConsumeOutcome::Split {
+                        job,
+                        children: jobs.len(),
+                    },
+                    Instead::Batch { report, added } => AdmittedConsumeOutcome::Enqueued {
+                        job,
+                        report,
+                        already_active: report.jobs().saturating_sub(added),
+                    },
+                    Instead::Nothing => {
+                        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
+                    }
                 },
-                Instead::Batch { report, added } => AdmittedConsumeOutcome::Enqueued {
-                    job,
-                    report,
-                    already_active: report.jobs().saturating_sub(added),
-                },
-                Instead::Nothing => {
-                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
+                SettledOutcome::RetryScheduled { wait_seconds } => {
+                    let delay = Duration::from_secs(wait_seconds);
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
                 }
-            },
-            SettledOutcome::RetryScheduled { wait_seconds } => {
-                let delay = Duration::from_secs(wait_seconds);
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
-            }
-            SettledOutcome::Failed((error, _)) => {
-                let error = error.into();
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
-            }
-            SettledOutcome::Abstained((error, _)) => {
-                // As it is in the table.
-                job.retries = stored_retries;
-                AdmittedConsumeOutcome::Abstained {
+                SettledOutcome::Failed((error, _)) => {
+                    let error = error.into();
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
+                }
+                SettledOutcome::Abstained((error, _)) => AdmittedConsumeOutcome::Abstained {
                     job,
                     reason: error.into(),
-                }
-            }
-        }))),
+                },
+            })))
+        }
     }
 }
 
@@ -775,7 +793,7 @@ impl Claimed {
     ) -> Option<Result<Worked, QueuePgError>>
     where
         H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = JobVerdict>,
+        Fut: Future<Output: Into<RunVerdict>>,
     {
         let Self {
             held,
@@ -852,6 +870,25 @@ impl Claimed {
     }
 }
 
+/// What a job's handler call produced before panic unwinding is folded in.
+pub(crate) enum RunVerdict {
+    Verdict(JobVerdict),
+    TimedOut(String),
+}
+
+impl From<JobVerdict> for RunVerdict {
+    fn from(verdict: JobVerdict) -> Self {
+        Self::Verdict(verdict)
+    }
+}
+
+/// What [`answer_of`] produced after catching any handler panic.
+enum Handled {
+    Verdict(JobVerdict),
+    TimedOut(String),
+    Panicked(String),
+}
+
 /// The jobs that go on when a job is done.
 #[derive(Default)]
 enum Instead {
@@ -871,17 +908,29 @@ enum Plan {
 }
 
 impl Plan {
-    fn answer(attempt: Attempt, verdict: JobVerdict) -> Self {
-        let (said, text, instead) = match verdict {
-            JobVerdict::Complete => (Said::Done, String::new(), Instead::Nothing),
-            JobVerdict::Split(jobs) => (Said::Done, String::new(), Instead::Split(jobs)),
-            JobVerdict::Enqueue(batch) => return Self::Enqueue(attempt, batch),
-            JobVerdict::Fail(error) => (Said::Again, error, Instead::Nothing),
-            JobVerdict::FailNow(error) => (Said::Never, error, Instead::Nothing),
-            JobVerdict::Abstain(reason) => (Said::Leave, reason, Instead::Nothing),
+    fn answer(attempt: Attempt, verdict: Handled) -> Self {
+        let (outcome, text, instead) = match verdict {
+            Handled::Verdict(JobVerdict::Complete) => {
+                (HandlerOutcome::Complete, String::new(), Instead::Nothing)
+            }
+            Handled::Verdict(JobVerdict::Split(jobs)) => {
+                (HandlerOutcome::Split, String::new(), Instead::Split(jobs))
+            }
+            Handled::Verdict(JobVerdict::Enqueue(batch)) => return Self::Enqueue(attempt, batch),
+            Handled::Verdict(JobVerdict::Fail(error)) => {
+                (HandlerOutcome::Fail, error, Instead::Nothing)
+            }
+            Handled::Verdict(JobVerdict::FailNow(error)) => {
+                (HandlerOutcome::FailNow, error, Instead::Nothing)
+            }
+            Handled::Verdict(JobVerdict::Abstain(reason)) => {
+                (HandlerOutcome::Abstain, reason, Instead::Nothing)
+            }
+            Handled::TimedOut(error) => (HandlerOutcome::TimedOut, error, Instead::Nothing),
+            Handled::Panicked(error) => (HandlerOutcome::Panicked, error, Instead::Nothing),
         };
         Self::Ready(
-            attempt.settle(said, Jitter::draw()),
+            attempt.settle_outcome(outcome, Jitter::draw()),
             ErrorText::new(&text),
             instead,
         )
@@ -892,14 +941,11 @@ impl Plan {
 fn read(row: &PgRow, id: String, lost: Option<u32>) -> Result<(DequeuedJob, Seen), QueuePgError> {
     let status: String = row.try_get("status")?;
     let original_status = parse_status(&status)?;
+    let Some(waiting) = Waiting::of(original_status) else {
+        return Err(QueuePgError::InvalidStatus(status));
+    };
     let seen = Seen {
-        status: match original_status {
-            QueueJobStatus::Pending => Waiting::Pending,
-            QueueJobStatus::Retry => Waiting::Retry,
-            QueueJobStatus::Processed | QueueJobStatus::Failed => {
-                return Err(QueuePgError::InvalidStatus(status));
-            }
-        },
+        status: waiting,
         retries: row.try_get("retries")?,
         max_retries: row.try_get("max_retries")?,
         expired: row.try_get("deadline_exceeded")?,
@@ -952,23 +998,30 @@ async fn before<T>(
 
 /// What the handler decides. It runs only once the note about it is committed. A panic
 /// fails the job as well: the handler may already have caused side effects.
-async fn answer_of<H, Fut>(_noted: &Started<'_>, handler: H, job: DequeuedJob) -> JobVerdict
+async fn answer_of<H, Fut>(_noted: &Started<'_>, handler: H, job: DequeuedJob) -> Handled
 where
     H: FnOnce(DequeuedJob) -> Fut,
-    Fut: Future<Output = JobVerdict>,
+    Fut: Future<Output: Into<RunVerdict>>,
 {
     let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| handler(job))) {
         Ok(future) => AssertUnwindSafe(future).catch_unwind().await,
         Err(payload) => Err(payload),
     };
-    answer.unwrap_or_else(|payload| {
-        JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
-    })
+    match answer {
+        Ok(verdict) => match verdict.into() {
+            RunVerdict::Verdict(verdict) => Handled::Verdict(verdict),
+            RunVerdict::TimedOut(error) => Handled::TimedOut(error),
+        },
+        Err(payload) => {
+            Handled::Panicked(format!("job handler panicked: {}", panic_message(&payload)))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::QueueJobStatus;
 
     /// The explicit claims repeat migrations 00035 and 00036's index
     /// predicates, and the organic admission must never move them.
@@ -1183,6 +1236,109 @@ mod tests {
             Some(Err(QueuePgError::Database(_)))
         ));
     }
+
+    #[test]
+    fn plan_answer_maps_every_handler_outcome_and_waiting_rejects_settled_statuses() {
+        assert_eq!(Waiting::of(QueueJobStatus::Pending), Some(Waiting::Pending));
+        assert_eq!(Waiting::of(QueueJobStatus::Retry), Some(Waiting::Retry));
+        assert_eq!(Waiting::of(QueueJobStatus::Processed), None);
+        assert_eq!(Waiting::of(QueueJobStatus::Failed), None);
+
+        let make_attempt = |status, retries, max_retries| {
+            let Begun::Runs(attempt) = (Seen {
+                status,
+                retries,
+                max_retries,
+                expired: false,
+                lost: None,
+            })
+            .begin() else {
+                panic!("expected runnable attempt");
+            };
+            attempt
+        };
+
+        // Complete -> Processed
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Pending, 0, 2),
+                Handled::Verdict(JobVerdict::Complete)
+            ),
+            Plan::Ready(Settlement::Processed { retries: 0 }, _, Instead::Nothing)
+        ));
+
+        // Split -> Processed with split children
+        let child = crate::new_queue_job(
+            PROCESS_TORRENT,
+            &serde_json::json!({}),
+            crate::QueueJobOptions::default(),
+        )
+        .expect("child job");
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Retry, 0, 2),
+                Handled::Verdict(JobVerdict::Split(vec![child]))
+            ),
+            Plan::Ready(Settlement::Processed { retries: 1 }, _, Instead::Split(children))
+                if children.len() == 1
+        ));
+
+        // Timeout -> Retry when eligible, Failed when exhausted
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Pending, 0, 2),
+                Handled::TimedOut("timed out".to_owned())
+            ),
+            Plan::Ready(Settlement::Retry { retries: 0, wait_seconds }, error, Instead::Nothing)
+                if wait_seconds >= 16 && error.as_str() == "timed out"
+        ));
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Retry, 1, 2),
+                Handled::TimedOut("timed out".to_owned())
+            ),
+            Plan::Ready(Settlement::Failed { retries: 2 }, error, Instead::Nothing)
+                if error.as_str() == "timed out"
+        ));
+
+        // Panic -> Retry when eligible, Failed when exhausted
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Pending, 0, 2),
+                Handled::Panicked("boom".to_owned())
+            ),
+            Plan::Ready(Settlement::Retry { retries: 0, .. }, error, Instead::Nothing)
+                if error.as_str() == "boom"
+        ));
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Pending, 0, 0),
+                Handled::Panicked("boom".to_owned())
+            ),
+            Plan::Ready(Settlement::Failed { retries: 0 }, error, Instead::Nothing)
+                if error.as_str() == "boom"
+        ));
+
+        // FailNow -> Failed immediately even with retries remaining
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Pending, 0, 5),
+                Handled::Verdict(JobVerdict::FailNow("bad payload".to_owned()))
+            ),
+            Plan::Ready(Settlement::Failed { retries: 0 }, error, Instead::Nothing)
+                if error.as_str() == "bad payload"
+        ));
+
+        // Abstain -> Unchanged (never charges a retry)
+        assert!(matches!(
+            Plan::answer(
+                make_attempt(Waiting::Retry, 1, 5),
+                Handled::Verdict(JobVerdict::Abstain("not mine".to_owned()))
+            ),
+            Plan::Ready(Settlement::Unchanged, error, Instead::Nothing)
+                if error.as_str() == "not mine"
+        ));
+    }
 }
 
 #[cfg(kani)]
@@ -1371,6 +1527,49 @@ mod proofs {
                     ClaimReport::Ended(SettledOutcome::Failed(()))
                 ),
             "committed pre-run refusal"
+        );
+    }
+
+    #[kani::proof]
+    fn abstained_settlement_preserves_stored_retries_and_settled_reports_run_retries() {
+        let settled: SettledOutcome<()> = kani::any();
+        let active_retries: u32 = kani::any();
+        let stored_retries: u32 = kani::any();
+
+        let reported = settled.reported_retries(active_retries, stored_retries);
+
+        match settled {
+            SettledOutcome::Abstained(()) => {
+                assert_eq!(
+                    reported, stored_retries,
+                    "an abstained job must report its unchanged stored retry count"
+                );
+            }
+            SettledOutcome::Processed(())
+            | SettledOutcome::RetryScheduled { .. }
+            | SettledOutcome::Failed(()) => {
+                assert_eq!(
+                    reported, active_retries,
+                    "a settled job must report its active retry count"
+                );
+            }
+        }
+
+        kani::cover!(
+            matches!(settled, SettledOutcome::Abstained(())) && active_retries != stored_retries,
+            "abstained restores stored retries"
+        );
+        kani::cover!(
+            matches!(settled, SettledOutcome::Processed(())),
+            "processed keeps active retries"
+        );
+        kani::cover!(
+            matches!(settled, SettledOutcome::RetryScheduled { .. }),
+            "retry keeps active retries"
+        );
+        kani::cover!(
+            matches!(settled, SettledOutcome::Failed(())),
+            "failed keeps active retries"
         );
     }
 }

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 /// Job status enum (`internal/model/queue_job_status_enum.go:19-22`, DDL
 /// `00012_queue.sql`). New jobs default to `Pending`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum QueueJobStatus {
     Pending,
     Processed,

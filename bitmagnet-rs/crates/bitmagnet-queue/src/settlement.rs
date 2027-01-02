@@ -13,6 +13,7 @@
 
 use crate::backoff::Jitter;
 use crate::pause;
+use crate::QueueJobStatus;
 
 /// The largest number that the columns `retries` and `max_retries` can hold.
 const LARGEST_COUNT: i64 = i32::MAX as i64;
@@ -25,6 +26,17 @@ pub(crate) enum Waiting {
     Pending,
     /// It has failed, and has been given another try.
     Retry,
+}
+
+impl Waiting {
+    /// Only a pending or retry row may be claimed and settled; already-settled rows are refused.
+    pub(crate) const fn of(status: QueueJobStatus) -> Option<Self> {
+        match status {
+            QueueJobStatus::Pending => Some(Self::Pending),
+            QueueJobStatus::Retry => Some(Self::Retry),
+            QueueJobStatus::Processed | QueueJobStatus::Failed => None,
+        }
+    }
 }
 
 /// What a claim has read in the row of its job.
@@ -87,6 +99,42 @@ pub(crate) enum Said {
     Never,
     /// It was not this worker's to do. Nothing has been written for it.
     Leave,
+}
+
+/// Every outcome a claimed job's handler (or batch publication step) can produce
+/// across both `process_torrent` and `process_torrent_batch` workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub(crate) enum HandlerOutcome {
+    /// The handler completed without child jobs.
+    Complete,
+    /// The handler split the job into replacement children published in the same transaction.
+    Split,
+    /// A `process_torrent_batch` job's planned jobs were inserted in the claim transaction.
+    BatchEnqueued,
+    /// PostgreSQL refused a `process_torrent_batch` job's planned jobs (rolled back to savepoint).
+    BatchRefused,
+    /// The handler returned a retryable failure.
+    Fail,
+    /// The handler returned a terminal failure regardless of remaining retries.
+    FailNow,
+    /// The handler abstained without side effects, leaving the row unchanged.
+    Abstain,
+    /// The handler exceeded its job timeout (counted as a retryable failure).
+    TimedOut,
+    /// The handler panicked (counted as a retryable failure; side effects may have occurred).
+    Panicked,
+}
+
+impl HandlerOutcome {
+    pub(crate) const fn said(self) -> Said {
+        match self {
+            Self::Complete | Self::Split | Self::BatchEnqueued => Said::Done,
+            Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,
+            Self::FailNow => Said::Never,
+            Self::Abstain => Said::Leave,
+        }
+    }
 }
 
 /// What to write into the job's row.
@@ -175,6 +223,11 @@ impl Attempt {
             Said::Again | Said::Never => Settlement::Failed { retries },
             Said::Leave => Settlement::Unchanged,
         }
+    }
+
+    /// Settle this attempt from any production handler outcome of either queue worker.
+    pub(crate) fn settle_outcome(self, outcome: HandlerOutcome, jitter: Jitter) -> Settlement {
+        self.settle(outcome.said(), jitter)
     }
 }
 
