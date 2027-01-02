@@ -380,7 +380,7 @@ func TestGateDescriptions(t *testing.T) {
 
 		gates, ok := evaluateCleanupGates(cleanupGateInput{})
 		assert.False(t, ok)
-		require.Len(t, gates, 6)
+		require.Len(t, gates, 7)
 
 		for _, g := range gates {
 			assert.NotEmpty(t, g.description)

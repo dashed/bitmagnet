@@ -121,27 +121,27 @@ func TestCheckBinaryAndMutationCompatibility(t *testing.T) {
 	}
 
 	// Gen 1 binary MUST be refused against Gen 2 and Gen 3 DBs.
-	assert.ErrorIs(t, CheckBinaryCompatibility(legacyV1, gen2Obs), ErrIncompatibleBinaryGeneration)
-	assert.ErrorIs(t, CheckBinaryCompatibility(legacyV1, gen3Obs), ErrIncompatibleBinaryGeneration)
+	require.ErrorIs(t, CheckBinaryCompatibility(legacyV1, gen2Obs), ErrIncompatibleBinaryGeneration)
+	require.ErrorIs(t, CheckBinaryCompatibility(legacyV1, gen3Obs), ErrIncompatibleBinaryGeneration)
 
 	// Gen 2 binary works against Gen 2 DB, MUST be refused against Gen 3 (retired) DB.
-	assert.NoError(t, CheckBinaryCompatibility(transitionV2, gen2Obs))
-	assert.ErrorIs(t, CheckBinaryCompatibility(transitionV2, gen3Obs), ErrIncompatibleBinaryGeneration)
+	require.NoError(t, CheckBinaryCompatibility(transitionV2, gen2Obs))
+	require.ErrorIs(t, CheckBinaryCompatibility(transitionV2, gen3Obs), ErrIncompatibleBinaryGeneration)
 
 	// Gen 3 binary works against Gen 1, Gen 2, Gen 3, and implicit already-retired DBs.
-	assert.NoError(t, CheckBinaryCompatibility(retiredReadyV3, ObservedDatabaseState{TorrentFilesExists: true}))
-	assert.NoError(t, CheckBinaryCompatibility(retiredReadyV3, gen2Obs))
-	assert.NoError(t, CheckBinaryCompatibility(retiredReadyV3, gen3Obs))
-	assert.NoError(t, CheckBinaryCompatibility(retiredReadyV3, ObservedDatabaseState{TorrentFilesExists: false}))
+	require.NoError(t, CheckBinaryCompatibility(retiredReadyV3, ObservedDatabaseState{TorrentFilesExists: true}))
+	require.NoError(t, CheckBinaryCompatibility(retiredReadyV3, gen2Obs))
+	require.NoError(t, CheckBinaryCompatibility(retiredReadyV3, gen3Obs))
+	require.NoError(t, CheckBinaryCompatibility(retiredReadyV3, ObservedDatabaseState{TorrentFilesExists: false}))
 
 	// Ignored/false local flag CANNOT bypass Gen 2 or Gen 3 DB generation.
-	assert.ErrorIs(t, CheckBinaryCompatibility(misconfiguredLocalFlagOff, gen2Obs), ErrLegacyAccessForbidden)
-	assert.ErrorIs(t, CheckBinaryCompatibility(misconfiguredLocalFlagOff, gen3Obs), ErrLegacyAccessForbidden)
+	require.ErrorIs(t, CheckBinaryCompatibility(misconfiguredLocalFlagOff, gen2Obs), ErrLegacyAccessForbidden)
+	require.ErrorIs(t, CheckBinaryCompatibility(misconfiguredLocalFlagOff, gen3Obs), ErrLegacyAccessForbidden)
 
 	// Mutation boundary refuses legacy torrent_files writes at Gen 2 and Gen 3.
-	assert.NoError(t, CheckMutationCompatibility(retiredReadyV3, gen2Obs, false))
-	assert.ErrorIs(t, CheckMutationCompatibility(retiredReadyV3, gen2Obs, true), ErrLegacyAccessForbidden)
-	assert.ErrorIs(t, CheckMutationCompatibility(retiredReadyV3, gen3Obs, true), ErrLegacyAccessForbidden)
+	require.NoError(t, CheckMutationCompatibility(retiredReadyV3, gen2Obs, false))
+	require.ErrorIs(t, CheckMutationCompatibility(retiredReadyV3, gen2Obs, true), ErrLegacyAccessForbidden)
+	require.ErrorIs(t, CheckMutationCompatibility(retiredReadyV3, gen3Obs, true), ErrLegacyAccessForbidden)
 }
 
 func TestCanTransitionStageLifecycleAndRollbackBoundary(t *testing.T) {
@@ -178,7 +178,7 @@ func TestCanTransitionStageLifecycleAndRollbackBoundary(t *testing.T) {
 	}
 
 	// Skipping stages (e.g., dual_write -> retired via local flag) MUST fail.
-	assert.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
+	require.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
 		RecordVersion: CompatibilityRecordVersion,
 		Generation:    GenerationLegacyDualWrite,
 		Stage:         StageDualWrite,
@@ -187,26 +187,26 @@ func TestCanTransitionStageLifecycleAndRollbackBoundary(t *testing.T) {
 	// Retiring without peak-overlap check or backup verification MUST fail.
 	noPeak := allPrereqs
 	noPeak.PeakOverlapChecked = false
-	assert.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
+	require.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
 		RecordVersion: CompatibilityRecordVersion,
 		Generation:    GenerationBlobOnlyFence,
 		Stage:         StageFinalValidation,
 	}, StageRetired, noPeak), ErrInvalidStageTransition)
 
 	// Rollback BEFORE the boundary (blob_only / final_validation -> shadow_reads) is permitted.
-	assert.NoError(t, CanTransitionStage(CompatibilityRecord{
+	require.NoError(t, CanTransitionStage(CompatibilityRecord{
 		RecordVersion: CompatibilityRecordVersion,
 		Generation:    GenerationBlobOnlyFence,
 		Stage:         StageFinalValidation,
 	}, StageShadowReads, TransitionPrereqs{}))
 
 	// Rollback PAST the boundary (retired -> blob_only / shadow_reads) is FORBIDDEN.
-	assert.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
+	require.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
 		RecordVersion: CompatibilityRecordVersion,
 		Generation:    GenerationRetired,
 		Stage:         StageRetired,
 	}, StageBlobOnly, allPrereqs), ErrPastRollbackBoundary)
-	assert.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
+	require.ErrorIs(t, CanTransitionStage(CompatibilityRecord{
 		RecordVersion: CompatibilityRecordVersion,
 		Generation:    GenerationRetired,
 		Stage:         StageRetired,

@@ -447,13 +447,13 @@ func TestBlobMigrationLifecycleReplay_PG(t *testing.T) {
 	require.NotNil(t, obsAfter.Record)
 	assert.Equal(t, consistency.GenerationRetired, obsAfter.Record.Generation)
 	assert.Equal(t, consistency.StageRetired, obsAfter.Record.Stage)
-	assert.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+	require.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
 		Name: "legacy-v1", MinGeneration: 1, MaxGeneration: 1,
 	}, obsAfter), consistency.ErrIncompatibleBinaryGeneration)
-	assert.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+	require.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
 		Name: "transition-v2", MinGeneration: 1, MaxGeneration: 2, DropCompatibleReads: true, LegacyWritesDisabled: true,
 	}, obsAfter), consistency.ErrIncompatibleBinaryGeneration)
-	assert.NoError(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+	require.NoError(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
 		Name: "retired-v3", MinGeneration: 1, MaxGeneration: 3, DropCompatibleReads: true, LegacyWritesDisabled: true,
 	}, obsAfter))
 }
