@@ -118,6 +118,23 @@ func setMigrationCompleted(t *testing.T, db *gorm.DB) {
 	))
 }
 
+func setFinalValidationCompatibilityGeneration(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.NoError(t, consistency.WriteCompatibilityRecord(
+		context.Background(),
+		db,
+		consistency.CompatibilityRecord{
+			RecordVersion:      consistency.CompatibilityRecordVersion,
+			Generation:         consistency.GenerationBlobOnlyFence,
+			Stage:              consistency.StageFinalValidation,
+			WritersDrained:     true,
+			PeakOverlapChecked: true,
+			BackupVerified:     true,
+			UpdatedAt:          time.Now().UTC(),
+		},
+	))
+}
+
 // TestBlobMigrationParityDiagnosticsCannotAuthorizeCleanup_PG reproduces Defect 1
 // through the real CLI on a disposable migrated PostgreSQL database:
 //   - right-extension / wrong-size passes `--strict-e`, MUST NOT authorize cleanup;
@@ -340,6 +357,16 @@ func TestBlobMigrationLifecycleReplay_PG(t *testing.T) {
 	// 2. Simulate restart (brand-new DB connection).
 	restartedDB := databasetest.Open(t, dsn)
 
+	// Local flag + --confirm alone MUST NOT authorize retirement before DB-visible
+	// compatibility generation reaches Gen 2 (final_validation).
+	outLocalFlagOnly, err := runCleanupCommandWithRetirement(t, restartedDB, true, flagConfirm)
+	require.Error(t, err, outLocalFlagOnly)
+	assert.Contains(t, outLocalFlagOnly, "local flags alone cannot authorize retirement")
+	assert.True(t, torrentFilesTableExists(t, restartedDB))
+
+	// Advance DB-visible compatibility generation to Gen 2 (final_validation).
+	setFinalValidationCompatibilityGeneration(t, restartedDB)
+
 	// Missing --confirm flag MUST be refused even with valid record and retirement enabled.
 	outNoConfirm, err := runCleanupCommandWithRetirement(t, restartedDB, true)
 	require.Error(t, err, outNoConfirm)
@@ -405,12 +432,30 @@ func TestBlobMigrationLifecycleReplay_PG(t *testing.T) {
 	require.NoError(t, upsertKV(&cli.Context{Context: context.Background()}, dao.Use(restartedDB), kvKeyVerificationRecord, savedRaw, time.Now().UTC()))
 
 	// 6. Permitted replay on valid nonempty mixed-status dataset (with retirement enabled in test):
-	// proves valid single/over_threshold rows can make progress and DROP executes cleanly under writer fence.
+	// proves valid single/over_threshold rows can make progress and DROP executes cleanly under writer fence,
+	// advancing DB-visible compatibility generation to Gen 3 (retired).
 	outPermitted, err := runCleanupCommandWithRetirement(t, restartedDB, true, flagConfirm)
 	require.NoError(t, err, outPermitted)
 	assert.Contains(t, outPermitted, "All safety gates passed under writer fence.")
 	assert.Contains(t, outPermitted, "torrent_files table dropped.")
 	assert.False(t, torrentFilesTableExists(t, restartedDB), "torrent_files must be dropped on permitted replay")
+
+	// 7. Verify DB-visible Generation 3 (retired) refuses old Gen 1 / Gen 2 binaries and admits Gen 3 binaries.
+	obsAfter, err := consistency.ReadObservedDatabaseState(context.Background(), restartedDB)
+	require.NoError(t, err)
+	assert.False(t, obsAfter.TorrentFilesExists)
+	require.NotNil(t, obsAfter.Record)
+	assert.Equal(t, consistency.GenerationRetired, obsAfter.Record.Generation)
+	assert.Equal(t, consistency.StageRetired, obsAfter.Record.Stage)
+	require.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+		Name: "legacy-v1", MinGeneration: 1, MaxGeneration: 1,
+	}, obsAfter), consistency.ErrIncompatibleBinaryGeneration)
+	require.ErrorIs(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+		Name: "transition-v2", MinGeneration: 1, MaxGeneration: 2, DropCompatibleReads: true, LegacyWritesDisabled: true,
+	}, obsAfter), consistency.ErrIncompatibleBinaryGeneration)
+	require.NoError(t, consistency.CheckBinaryCompatibility(consistency.BinaryCompatibility{
+		Name: "retired-v3", MinGeneration: 1, MaxGeneration: 3, DropCompatibleReads: true, LegacyWritesDisabled: true,
+	}, obsAfter))
 }
 
 // TestBlobMigrationCleanupWriterFenceSerializesConcurrentSave_PG proves that
@@ -426,6 +471,7 @@ func TestBlobMigrationCleanupWriterFenceSerializesConcurrentSave_PG(t *testing.T
 
 	seedValidMixedCorpus(t, db)
 	setMigrationCompleted(t, db)
+	setFinalValidationCompatibilityGeneration(t, db)
 
 	outVerify, err := runVerifyCommand(t, db, flagFull)
 	require.NoError(t, err, outVerify)

@@ -55,8 +55,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use bitmagnet_common::backoff::next_round_secs;
 use bitmagnet_db::{
-    connect, deletions_after, read_changed_torrent_keys, stream_torrents_for_index_info_hashes,
-    ChangeSource, DbConfig, DeletionsAfter, PgPool, TorrentForIndex,
+    admit_compatibility_generation, connect, deletions_after, read_changed_torrent_keys,
+    stream_torrents_for_index_info_hashes, BinaryCompatibility, ChangeSource, CompatibilityRecord,
+    DbConfig, DeletionsAfter, PgPool, TorrentForIndex,
 };
 use bitmagnet_model::{BlobFile, InfoHash};
 use tracing::{info, warn};
@@ -460,6 +461,20 @@ impl<I: FollowedIndex> Follower<I> {
         self.checkpoint.advance(&self.pool, window.until).await?;
         self.index.set_watermark_epoch(window.until);
         Ok(stats)
+    }
+
+    /// Verify that this follower's binary compatibility generation is admitted by PostgreSQL.
+    ///
+    /// Fails closed if the database compatibility generation has moved ahead of what this
+    /// follower supports, preventing a stale follower from advancing its watermark silently.
+    ///
+    /// # Errors
+    /// Returns an error if PostgreSQL is unreachable, inconsistent, or at a newer generation.
+    pub async fn admit_compatibility(&self) -> anyhow::Result<CompatibilityRecord> {
+        let binary = BinaryCompatibility::retired_ready("bitmagnet-search-follower", true, true);
+        admit_compatibility_generation(&self.pool, &binary)
+            .await
+            .context("checking follower database compatibility generation")
     }
 
     /// What the last look said about the deletions after the watermark. `None` before the

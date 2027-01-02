@@ -35,6 +35,7 @@ mod agg;
 mod bounded;
 mod changed;
 mod changes;
+mod compatibility;
 mod config;
 mod connection;
 mod deleted;
@@ -57,6 +58,14 @@ pub use bounded::{
 };
 pub use changed::Changed;
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
+pub use compatibility::{
+    admit_compatibility_generation, check_binary_compatibility, check_mutation_compatibility,
+    check_stage_transition, read_observed_database_state, resolve_effective_state,
+    write_compatibility_record, BinaryCompatibility, CompatibilityError, CompatibilityRecord,
+    ObservedDatabaseState, RetirementStage, TransitionPrereqs, COMPATIBILITY_GENERATION_KV_KEY,
+    COMPATIBILITY_RECORD_VERSION, GENERATION_BLOB_ONLY_FENCE, GENERATION_LEGACY_DUAL_WRITE,
+    GENERATION_RETIRED,
+};
 pub use config::DbConfig;
 pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
 pub use error::{DbError, Result};

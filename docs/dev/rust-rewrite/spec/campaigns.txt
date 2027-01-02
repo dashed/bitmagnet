@@ -983,6 +983,13 @@ model index_follow::driven_prunes                                         ok
 model index_follow::driven_path_prunes                                    ok
 model index_follow::driven_last_read                                    ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
+model index_follow::retirement_reconcile_and_fence                        ok in only 57 states
+model index_follow::bug_recent_watermark_ignores_late_commit              invariant RetirementFollowState::no_stale_serve_on_recent_watermark
+model index_follow::bug_recent_watermark_ignores_content_change           invariant RetirementFollowState::no_stale_serve_on_recent_watermark
+model index_follow::bug_recent_watermark_ignores_pruned_tombstone         invariant RetirementFollowState::no_stale_serve_on_recent_watermark
+model index_follow::bug_recent_watermark_ignores_interrupted_compaction   invariant RetirementFollowState::no_stale_serve_on_recent_watermark
+model index_follow::bug_recent_watermark_ignores_stale_generation         invariant RetirementFollowState::no_stale_serve_on_recent_watermark
+model index_follow::bug_never_reconciles_or_rebuilds                      property RetirementFollowState::eventually_consistent
 
 model path_pages::pages                     ok in only 24 states
 model path_pages::pages_of_two              ok in only 16 states
@@ -1048,6 +1055,16 @@ model blob_cleanup_gate::bug_ignores_intervening_save                   invarian
 model blob_cleanup_gate::bug_skips_writer_fence                         invariant State::no_unsafe_drop
 model blob_cleanup_gate::bug_accepts_stale_or_future                    invariant State::no_unsafe_drop
 model blob_cleanup_gate::bug_rejects_valid_no_blob                      property State::valid_dataset_can_drop
+
+model torrent_files_retirement::retirement_lifecycle                    ok
+model torrent_files_retirement::retirement_progress                     ok in only 29 states
+model torrent_files_retirement::bug_local_flag_bypass                   invariant State::no_unsafe_retirement
+model torrent_files_retirement::bug_ignores_db_generation               invariant State::no_old_binary_after_fence
+model torrent_files_retirement::bug_skips_writer_drain                  invariant State::no_unsafe_retirement
+model torrent_files_retirement::bug_skips_final_validation              invariant State::no_unsafe_retirement
+model torrent_files_retirement::bug_skips_peak_overlap_check            invariant State::no_unsafe_retirement
+model torrent_files_retirement::bug_rollback_past_boundary              invariant State::no_rollback_past_boundary
+model torrent_files_retirement::bug_never_retires                       property State::reaches_retired
 
 model search_route::one_search                                            ok
 model search_route::one_file_search                                       ok
@@ -1261,6 +1278,13 @@ chart index_follow/bug_refuses_a_large_window                   liveness Drains
 chart index_follow/bug_saves_first                              invariant WatermarkIsTrue
 chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
 chart index_follow/one_large_window                             ok
+chart index_follow/retirement_reconcile                         ok in only 57 states
+chart index_follow/bug_late_commit_watermark_only               invariant NoStaleServeOnRecentWatermark
+chart index_follow/bug_content_change_watermark_only            invariant NoStaleServeOnRecentWatermark
+chart index_follow/bug_pruned_tombstone_watermark_only          invariant NoStaleServeOnRecentWatermark
+chart index_follow/bug_interrupted_compaction_watermark_only    invariant NoStaleServeOnRecentWatermark
+chart index_follow/bug_stale_generation_watermark_only          invariant NoStaleServeOnRecentWatermark
+chart index_follow/bug_never_reconciles                         liveness EventuallyConsistent
 
 chart stage_tuner/StageTuner                           ok
 chart stage_tuner/places                               ok
@@ -1308,6 +1332,16 @@ chart blob_cleanup_gate/bug_ignores_intervening_save  invariant NoUnsafeDrop
 chart blob_cleanup_gate/bug_skips_writer_fence        invariant NoUnsafeDrop
 chart blob_cleanup_gate/bug_accepts_stale_or_future   invariant NoUnsafeDrop
 chart blob_cleanup_gate/bug_rejects_valid_no_blob     liveness ValidDatasetCanDrop
+
+chart torrent_files_retirement/retirement_lifecycle            ok
+chart torrent_files_retirement/retirement_progress             ok in only 29 states
+chart torrent_files_retirement/bug_local_flag_bypass           invariant NoUnsafeRetirement
+chart torrent_files_retirement/bug_ignores_db_generation       invariant NoOldBinaryAfterFence
+chart torrent_files_retirement/bug_skips_writer_drain          invariant NoUnsafeRetirement
+chart torrent_files_retirement/bug_skips_final_validation      invariant NoUnsafeRetirement
+chart torrent_files_retirement/bug_skips_peak_overlap_check    invariant NoUnsafeRetirement
+chart torrent_files_retirement/bug_rollback_past_boundary      invariant NoRollbackPastBoundary
+chart torrent_files_retirement/bug_never_retires               liveness ReachesRetired
 
 [drive-pg]
 

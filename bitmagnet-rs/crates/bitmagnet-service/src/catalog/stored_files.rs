@@ -157,13 +157,17 @@ struct Packed {
 }
 
 /// What `take` makes of the files. All of them stay in their `room`, and only what it returns leaves.
+///
+/// When `allow_legacy_fallback` is `false` (drop-compatible / Gen 2+ blob-only or retired mode),
+/// PostgreSQL is never queried for `torrent_files` even if the table still exists before physical removal.
 pub(super) async fn read<T: Send + 'static>(
     room: Room,
     reader: Reader<'_>,
     info_hash: InfoHash,
+    allow_legacy_fallback: bool,
     take: impl FnOnce(StoredFiles) -> T + Send + 'static,
 ) -> Result<Option<T>> {
-    let Some(packed) = Packed::fetch(&room, reader, info_hash).await? else {
+    let Some(packed) = Packed::fetch(&room, reader, info_hash, allow_legacy_fallback).await? else {
         return Ok(None);
     };
     let taken = room.work(move |room| packed.unpack(room).map(take));
@@ -171,7 +175,12 @@ pub(super) async fn read<T: Send + 'static>(
 }
 
 impl Packed {
-    async fn fetch(_: &Room, reader: Reader<'_>, info_hash: InfoHash) -> Result<Option<Self>> {
+    async fn fetch(
+        _: &Room,
+        reader: Reader<'_>,
+        info_hash: InfoHash,
+        allow_legacy_fallback: bool,
+    ) -> Result<Option<Self>> {
         let hash = info_hash.as_slice().to_vec();
         let most_bytes = i32::try_from(MOST_BYTES).expect("64 MiB fit");
         let query = sqlx::query(TORRENT).bind(hash.clone()).bind(most_bytes);
@@ -181,9 +190,11 @@ impl Packed {
             return Ok(None);
         };
 
-        // Nothing if there is no list.
+        // Nothing if there is no list, or if legacy fallback is disabled (blob-only / retired mode).
         let too_large: Option<bool> = torrent.try_get("too_large")?;
-        let (rows, snapshot) = if too_large.is_none() && torrent.try_get("has_rows")? {
+        let (rows, snapshot) = if !allow_legacy_fallback {
+            (Vec::new(), snapshot)
+        } else if too_large.is_none() && torrent.try_get("has_rows")? {
             let one_more = i64::try_from(MOST_FILES + 1).expect("a small number");
             let query = sqlx::query(ROWS).bind(hash).bind(one_more).bind(most_bytes);
             snapshot.fetch_all(query).await?

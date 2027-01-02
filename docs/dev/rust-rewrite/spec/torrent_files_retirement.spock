@@ -1,0 +1,536 @@
+// End-to-end retirement lifecycle for `torrent_files` across readers, writers,
+// database-visible compatibility generations, and the rollback boundary (#801).
+//
+// Authoritative implementation:
+//   - Rust: `bitmagnet-rs/crates/bitmagnet-db/src/compatibility.rs`,
+//           `bitmagnet-rs/crates/bitmagnet-service/src/catalog/stored_files.rs`
+//   - Go:   `internal/blobmigration/consistency/compatibility_generation.go`,
+//           `internal/blobmigration/consistency/verification_record.go`,
+//           `internal/app/cmd/blobmigrationcmd/command.go`
+//
+// 7-stage lifecycle:
+//   DualWrite -> Backfill -> FullComparison -> ShadowReads -> BlobOnly -> FinalValidation -> Retired
+//
+// Database-visible compatibility generations (`key_values` key
+// `schema_compatibility:torrent_files_generation`):
+//   - Gen 1 (LegacyDualWrite): DualWrite, Backfill, FullComparison, ShadowReads
+//   - Gen 2 (BlobOnlyFence):   BlobOnly, FinalValidation (before rollback boundary; table exists,
+//                              zero legacy reads/writes allowed; Gen 1 binaries refused)
+//   - Gen 3 (Retired):         Retired (past rollback boundary; table physically removed;
+//                              Gen 1 and Gen 2 binaries refused; recovery requires backup restore)
+//
+// Writers to modeled state:
+//   - `stage`, `db_generation`, `table_exists`:
+//       `complete_backfill`, `complete_full_comparison`, `complete_shadow_reads`,
+//       `enter_blob_only`, `complete_final_validation`, `retire_table`,
+//       `local_flag_shortcut_retire` (only when `ALLOW_LOCAL_FLAG_BYPASS`),
+//       `rollback_before_boundary`, `illegal_rollback_past_boundary` (only when `ALLOW_ROLLBACK_PAST_BOUNDARY`),
+//       `restore_from_backup`
+//   - `epoch`, `parity_epoch`, `final_validated_epoch`, `backfill_done`, `shadow_ok`:
+//       `complete_backfill`, `complete_full_comparison`, `complete_shadow_reads`,
+//       `complete_final_validation`, `concurrent_write`, `live_repair`
+//   - `legacy_writers_active`: `drain_legacy_writers`, `rollback_before_boundary`, `restore_from_backup`
+//   - `peak_overlap_checked`, `backup_verified`: `check_peak_overlap`, `verify_backup`
+//   - `old_binary_admitted`, `legacy_access_after_fence`, `unsafe_retirement`, `violated_boundary`:
+//       `attempt_old_binary`, `attempt_legacy_access`, `retire_table`,
+//       `local_flag_shortcut_retire`, `illegal_rollback_past_boundary`
+//   - `crashed`: `crash_and_restart`
+
+const MAX_EPOCH: Nat;
+const QUIESCED_PROGRESS: Bool;
+const ALLOW_LOCAL_FLAG_BYPASS: Bool;
+const IGNORE_DB_GENERATION: Bool;
+const SKIP_WRITER_DRAIN: Bool;
+const SKIP_FINAL_VALIDATION: Bool;
+const SKIP_PEAK_OVERLAP_CHECK: Bool;
+const ALLOW_ROLLBACK_PAST_BOUNDARY: Bool;
+const REFUSE_FINAL_RETIREMENT: Bool;
+
+type Stage =
+    | DualWrite
+    | Backfill
+    | FullComparison
+    | ShadowReads
+    | BlobOnly
+    | FinalValidation
+    | Retired
+
+type Generation = 1..=3;
+
+struct State {
+    stage: Stage,
+    db_generation: Generation,
+    table_exists: Bool,
+    local_flag_drop_compatible: Bool,
+    epoch: 1..=MAX_EPOCH,
+    backfill_done: Bool,
+    parity_epoch: 0..=MAX_EPOCH,
+    shadow_ok: Bool,
+    legacy_writers_active: Bool,
+    final_validated_epoch: 0..=MAX_EPOCH,
+    peak_overlap_checked: Bool,
+    backup_verified: Bool,
+    crashed: Bool,
+    old_binary_admitted: Bool,
+    legacy_access_after_fence: Bool,
+    unsafe_retirement: Bool,
+    violated_boundary: Bool,
+}
+
+fn generation_for(stage: Stage) -> Generation {
+    match stage {
+        DualWrite | Backfill | FullComparison | ShadowReads => 1,
+        BlobOnly | FinalValidation => 2,
+        Retired => 3,
+    }
+}
+
+impl State {
+    fn initial(local_flag: Bool) -> State {
+        State {
+            stage: DualWrite,
+            db_generation: 1,
+            table_exists: true,
+            local_flag_drop_compatible: local_flag,
+            epoch: 1,
+            backfill_done: false,
+            parity_epoch: 0,
+            shadow_ok: false,
+            legacy_writers_active: true,
+            final_validated_epoch: 0,
+            peak_overlap_checked: false,
+            backup_verified: false,
+            crashed: false,
+            old_binary_admitted: false,
+            legacy_access_after_fence: false,
+            unsafe_retirement: false,
+            violated_boundary: false,
+        }
+    }
+
+    action init() -> State {
+        if QUIESCED_PROGRESS {
+            State::initial(true)
+        } else {
+            let local_flag = one_of({false, true});
+            State::initial(local_flag)
+        }
+    }
+
+    // Authoritative safety condition required before physically removing `torrent_files`.
+    fn truly_safe_to_retire(self) -> Bool {
+        self.stage == FinalValidation
+        && self.db_generation == 2
+        && self.table_exists
+        && self.backfill_done
+        && self.parity_epoch == self.epoch
+        && self.shadow_ok
+        && !self.legacy_writers_active
+        && self.final_validated_epoch == self.epoch
+        && self.peak_overlap_checked
+        && self.backup_verified
+    }
+
+    // Stage 1 -> Stage 2: backfill completes for all legacy torrents.
+    action complete_backfill(self) -> State {
+        require self.stage == DualWrite && self.table_exists;
+        Self {
+            ..self,
+            stage: Backfill,
+            backfill_done: true,
+        }
+    }
+
+    // Stage 2 -> Stage 3: full comparison passes at the current corpus epoch.
+    action complete_full_comparison(self) -> State {
+        require self.stage == Backfill && self.backfill_done && self.table_exists;
+        Self {
+            ..self,
+            stage: FullComparison,
+            parity_epoch: self.epoch,
+        }
+    }
+
+    // Stage 3 -> Stage 4: shadow reads confirm query/browse parity against `torrent_files`.
+    action complete_shadow_reads(self) -> State {
+        require self.stage == FullComparison
+        && self.parity_epoch == self.epoch
+        && self.table_exists;
+        Self {
+            ..self,
+            stage: ShadowReads,
+            shadow_ok: true,
+        }
+    }
+
+    // Capacity check: verify peak-overlap storage headroom (dual-write + sidecars + VACUUM).
+    action check_peak_overlap(self) -> State {
+        require self.stage != Retired && !self.peak_overlap_checked;
+        Self {
+            ..self,
+            peak_overlap_checked: true,
+        }
+    }
+
+    // Verified backup/restore route confirmed before crossing the rollback boundary.
+    action verify_backup(self) -> State {
+        require self.stage != Retired && !self.backup_verified;
+        Self {
+            ..self,
+            backup_verified: true,
+        }
+    }
+
+    // Drain all legacy `torrent_files` writers before fencing DB generation 2.
+    action drain_legacy_writers(self) -> State {
+        require self.stage in {ShadowReads, BlobOnly} && self.legacy_writers_active;
+        Self {
+            ..self,
+            legacy_writers_active: false,
+        }
+    }
+
+    // Toggle the process-local feature flag (can be ignored or stale; never authoritative alone).
+    action toggle_local_flag(self, enabled: Bool) -> State {
+        require !QUIESCED_PROGRESS && self.local_flag_drop_compatible != enabled;
+        Self {
+            ..self,
+            local_flag_drop_compatible: enabled,
+        }
+    }
+
+    // Stage 4 -> Stage 5: publish DB-visible Generation 2 (`blob_only`) fence.
+    // All legacy writers must be drained unless `SKIP_WRITER_DRAIN` is planted.
+    action enter_blob_only(self) -> State {
+        require self.stage == ShadowReads
+        && self.shadow_ok
+        && self.parity_epoch == self.epoch
+        && self.table_exists;
+        require SKIP_WRITER_DRAIN || !self.legacy_writers_active;
+        Self {
+            ..self,
+            stage: BlobOnly,
+            db_generation: 2,
+            final_validated_epoch: 0,
+        }
+    }
+
+    // Stage 5 -> Stage 6: run writer-fenced full parity revalidation in `blob_only`.
+    action complete_final_validation(self) -> State {
+        require self.stage == BlobOnly && self.db_generation == 2 && self.table_exists;
+        require SKIP_WRITER_DRAIN || !self.legacy_writers_active;
+        Self {
+            ..self,
+            stage: FinalValidation,
+            parity_epoch: self.epoch,
+            final_validated_epoch: self.epoch,
+        }
+    }
+
+    // Stage 6 -> Stage 7: cross the rollback boundary and physically retire `torrent_files`.
+    action retire_table(self) -> State {
+        require !REFUSE_FINAL_RETIREMENT;
+        require self.table_exists && self.stage != Retired;
+        let stage_ok = self.stage == FinalValidation
+        || (SKIP_FINAL_VALIDATION && self.stage == BlobOnly);
+        let validation_ok = SKIP_FINAL_VALIDATION
+        || (self.final_validated_epoch == self.epoch && self.parity_epoch == self.epoch);
+        let writers_ok = SKIP_WRITER_DRAIN || !self.legacy_writers_active;
+        let capacity_ok = SKIP_PEAK_OVERLAP_CHECK || self.peak_overlap_checked;
+        require stage_ok && validation_ok && writers_ok && capacity_ok && self.backup_verified;
+        Self {
+            ..self,
+            stage: Retired,
+            db_generation: 3,
+            table_exists: false,
+            unsafe_retirement: self.unsafe_retirement || !self.truly_safe_to_retire(),
+        }
+    }
+
+    // Bug action: a local flag alone tries to authorize retirement without DB-visible stages.
+    action local_flag_shortcut_retire(self) -> State {
+        require !QUIESCED_PROGRESS && ALLOW_LOCAL_FLAG_BYPASS;
+        require self.local_flag_drop_compatible && self.table_exists && self.stage != Retired;
+        Self {
+            ..self,
+            stage: Retired,
+            db_generation: 3,
+            table_exists: false,
+            unsafe_retirement: self.unsafe_retirement || !self.truly_safe_to_retire(),
+        }
+    }
+
+    // Intervening corpus write invalidates prior comparison and final validation.
+    action concurrent_write(self) -> State {
+        require !QUIESCED_PROGRESS && self.stage != Retired && self.epoch < MAX_EPOCH;
+        Self {
+            ..self,
+            epoch: self.epoch + 1,
+            final_validated_epoch: 0,
+            stage: if self.stage == FinalValidation { BlobOnly } else { self.stage },
+        }
+    }
+
+    // Pre-DROP live repair clears a blob and resets backfill/parity until re-migrated.
+    action live_repair(self) -> State {
+        require !QUIESCED_PROGRESS
+        && self.stage in {Backfill, FullComparison, ShadowReads}
+        && self.epoch < MAX_EPOCH;
+        Self {
+            ..self,
+            stage: DualWrite,
+            epoch: self.epoch + 1,
+            backfill_done: false,
+            parity_epoch: 0,
+            shadow_ok: false,
+            final_validated_epoch: 0,
+        }
+    }
+
+    // Process crash & restart: durable DB generation, stage, and table existence survive,
+    // while transient local flags and unvalidated in-memory readiness reset.
+    action crash_and_restart(self) -> State {
+        require !QUIESCED_PROGRESS && !self.crashed;
+        Self {
+            ..self,
+            crashed: true,
+            shadow_ok: if self.stage in {DualWrite, Backfill, FullComparison} {
+                false
+            } else {
+                self.shadow_ok
+            },
+        }
+    }
+
+    // Rollback BEFORE the rollback boundary (`table_exists == true`): cleanly reverts from
+    // `BlobOnly` / `FinalValidation` back to `ShadowReads` (Gen 1) and invalidates final validation.
+    action rollback_before_boundary(self) -> State {
+        require !QUIESCED_PROGRESS
+        && self.table_exists
+        && self.stage in {BlobOnly, FinalValidation};
+        Self {
+            ..self,
+            stage: ShadowReads,
+            db_generation: 1,
+            legacy_writers_active: true,
+            final_validated_epoch: 0,
+        }
+    }
+
+    // Bug action: attempting direct stage rollback AFTER physical table removal.
+    action illegal_rollback_past_boundary(self) -> State {
+        require !QUIESCED_PROGRESS && ALLOW_ROLLBACK_PAST_BOUNDARY;
+        require self.stage == Retired && !self.table_exists;
+        Self {
+            ..self,
+            stage: BlobOnly,
+            db_generation: 2,
+            violated_boundary: true,
+        }
+    }
+
+    // Recovery PAST the rollback boundary: restore from verified backup into a fresh/restored DB.
+    action restore_from_backup(self) -> State {
+        require !QUIESCED_PROGRESS
+        && self.stage == Retired
+        && !self.table_exists
+        && self.backup_verified;
+        Self {
+            ..self,
+            stage: ShadowReads,
+            db_generation: 1,
+            table_exists: true,
+            legacy_writers_active: true,
+            final_validated_epoch: 0,
+        }
+    }
+
+    // An older binary (`bin_max_gen` in {1, 2}) attempts startup or mutation.
+    // Must be refused whenever `db_generation > bin_max_gen` (unless `IGNORE_DB_GENERATION`).
+    action attempt_old_binary(self, bin_max_gen: Generation) -> State {
+        require !QUIESCED_PROGRESS && bin_max_gen < 3;
+        if self.db_generation > bin_max_gen {
+            if IGNORE_DB_GENERATION {
+                Self {
+                    ..self,
+                    old_binary_admitted: true,
+                    legacy_access_after_fence:
+                        self.legacy_access_after_fence || (self.db_generation >= 2),
+                }
+            } else {
+                // Refused cleanly by DB-visible compatibility generation check.
+                self
+            }
+        } else {
+            self
+        }
+    }
+
+    // A legacy reader/writer attempts to touch `torrent_files` after entering `BlobOnly` / `Retired`.
+    action attempt_legacy_access(self) -> State {
+        require !QUIESCED_PROGRESS && self.db_generation >= 2;
+        if IGNORE_DB_GENERATION || (!self.local_flag_drop_compatible && ALLOW_LOCAL_FLAG_BYPASS) {
+            Self {
+                ..self,
+                legacy_access_after_fence: true,
+            }
+        } else {
+            // Refused by DB-visible compatibility generation (even when local flag is false!).
+            self
+        }
+    }
+
+    action done(self) -> State {
+        require self.stage == Retired;
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.complete_backfill(),
+            self.complete_full_comparison(),
+            self.complete_shadow_reads(),
+            self.check_peak_overlap(),
+            self.verify_backup(),
+            self.drain_legacy_writers(),
+            self.toggle_local_flag(false),
+            self.toggle_local_flag(true),
+            self.enter_blob_only(),
+            self.complete_final_validation(),
+            self.retire_table(),
+            self.local_flag_shortcut_retire(),
+            self.concurrent_write(),
+            self.live_repair(),
+            self.crash_and_restart(),
+            self.rollback_before_boundary(),
+            self.illegal_rollback_past_boundary(),
+            self.restore_from_backup(),
+            self.attempt_old_binary(1),
+            self.attempt_old_binary(2),
+            self.attempt_legacy_access(),
+            self.done(),
+        }
+    }
+
+    // ---- Safety invariants ----
+
+    fn no_unsafe_retirement(self) -> Bool {
+        !self.unsafe_retirement
+    }
+
+    fn no_old_binary_after_fence(self) -> Bool {
+        !self.old_binary_admitted
+    }
+
+    fn no_legacy_access_in_blob_only_or_retired(self) -> Bool {
+        !self.legacy_access_after_fence
+    }
+
+    fn no_rollback_past_boundary(self) -> Bool {
+        !self.violated_boundary && (self.stage == Retired) == !self.table_exists
+    }
+
+    fn generation_matches_stage(self) -> Bool {
+        self.db_generation == generation_for(self.stage)
+    }
+
+    // ---- Progress property (bounded path to retirement under quiesced rollout) ----
+
+    fn reaches_retired() -> Temporal {
+        eventually(fn(s: State) { s.stage == Retired && !s.unsafe_retirement })
+    }
+}
+
+model retirement_lifecycle {
+    const MAX_EPOCH = 2;
+    const QUIESCED_PROGRESS = false;
+    const ALLOW_LOCAL_FLAG_BYPASS = false;
+    const IGNORE_DB_GENERATION = false;
+    const SKIP_WRITER_DRAIN = false;
+    const SKIP_FINAL_VALIDATION = false;
+    const SKIP_PEAK_OVERLAP_CHECK = false;
+    const ALLOW_ROLLBACK_PAST_BOUNDARY = false;
+    const REFUSE_FINAL_RETIREMENT = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_unsafe_retirement,
+        State::no_old_binary_after_fence,
+        State::no_legacy_access_in_blob_only_or_retired,
+        State::no_rollback_past_boundary,
+        State::generation_matches_stage,
+    ];
+    deadlock = false;
+}
+
+model retirement_progress {
+    ..retirement_lifecycle;
+    const QUIESCED_PROGRESS = true;
+    invariants = [
+        State::no_unsafe_retirement,
+        State::no_rollback_past_boundary,
+        State::generation_matches_stage,
+    ];
+    properties = [State::reaches_retired];
+    fairness = [
+        weakly_fair(fn(s: State) { s.complete_backfill() }),
+        weakly_fair(fn(s: State) { s.complete_full_comparison() }),
+        weakly_fair(fn(s: State) { s.complete_shadow_reads() }),
+        weakly_fair(fn(s: State) { s.check_peak_overlap() }),
+        weakly_fair(fn(s: State) { s.verify_backup() }),
+        weakly_fair(fn(s: State) { s.drain_legacy_writers() }),
+        weakly_fair(fn(s: State) { s.enter_blob_only() }),
+        weakly_fair(fn(s: State) { s.complete_final_validation() }),
+        weakly_fair(fn(s: State) { s.retire_table() }),
+    ];
+}
+
+model bug_local_flag_bypass {
+    ..retirement_lifecycle;
+    const ALLOW_LOCAL_FLAG_BYPASS = true;
+    invariants = [State::no_unsafe_retirement];
+    expect = invariant(State::no_unsafe_retirement);
+}
+
+model bug_ignores_db_generation {
+    ..retirement_lifecycle;
+    const IGNORE_DB_GENERATION = true;
+    invariants = [State::no_old_binary_after_fence];
+    expect = invariant(State::no_old_binary_after_fence);
+}
+
+model bug_skips_writer_drain {
+    ..retirement_lifecycle;
+    const SKIP_WRITER_DRAIN = true;
+    invariants = [State::no_unsafe_retirement];
+    expect = invariant(State::no_unsafe_retirement);
+}
+
+model bug_skips_final_validation {
+    ..retirement_lifecycle;
+    const SKIP_FINAL_VALIDATION = true;
+    invariants = [State::no_unsafe_retirement];
+    expect = invariant(State::no_unsafe_retirement);
+}
+
+model bug_skips_peak_overlap_check {
+    ..retirement_lifecycle;
+    const SKIP_PEAK_OVERLAP_CHECK = true;
+    invariants = [State::no_unsafe_retirement];
+    expect = invariant(State::no_unsafe_retirement);
+}
+
+model bug_rollback_past_boundary {
+    ..retirement_lifecycle;
+    const ALLOW_ROLLBACK_PAST_BOUNDARY = true;
+    invariants = [State::no_rollback_past_boundary];
+    expect = invariant(State::no_rollback_past_boundary);
+}
+
+model bug_never_retires {
+    ..retirement_progress;
+    const REFUSE_FINAL_RETIREMENT = true;
+    invariants = [];
+    properties = [State::reaches_retired];
+    expect = property(State::reaches_retired);
+}
