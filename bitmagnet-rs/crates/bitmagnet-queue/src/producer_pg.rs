@@ -44,20 +44,168 @@ impl PreparedQueueJob {
         job: QueueJob,
         materialized_at: DateTime<Utc>,
     ) -> Result<Self, QueuePgError> {
-        let delay = chrono::TimeDelta::from_std(job.delay).map_err(|_| {
-            QueuePgError::InvalidProducerDuration {
-                field: "delay",
-                microseconds: job.delay.as_micros(),
-            }
-        })?;
-        let run_after = materialized_at.checked_add_signed(delay).ok_or(
-            QueuePgError::InvalidProducerDuration {
-                field: "delay",
-                microseconds: job.delay.as_micros(),
-            },
-        )?;
+        let run_after = materialize_run_after(materialized_at, job.delay)?;
         Ok(Self { job, run_after })
     }
+}
+
+/// Pure validation/projection error for producer checks that need no I/O or
+/// heap allocation. Converted into [`QueuePgError`] at the query boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProducerCheckError {
+    StatusNotPending,
+    ArchivalNotSevenDays,
+    DueNowHasDelay,
+    BatchMaxRetries,
+    BatchChildPriority,
+    BatchContinuation,
+    BatchUnsupportedQueue,
+    BatchAddedCount,
+    Integer {
+        field: &'static str,
+        value: u64,
+    },
+    DurationOverflow {
+        field: &'static str,
+        duration: std::time::Duration,
+    },
+    SlotOverflow {
+        field: &'static str,
+        microseconds: u128,
+    },
+    DurationPrecision {
+        field: &'static str,
+        submicro_nanoseconds: u32,
+    },
+}
+
+impl From<ProducerCheckError> for QueuePgError {
+    fn from(error: ProducerCheckError) -> Self {
+        match error {
+            ProducerCheckError::StatusNotPending => {
+                Self::InvalidProducerJob("status must be pending")
+            }
+            ProducerCheckError::ArchivalNotSevenDays => {
+                Self::InvalidProducerJob("archival_duration must be seven days")
+            }
+            ProducerCheckError::DueNowHasDelay => {
+                Self::InvalidProducerJob("a job that is due now has no delay")
+            }
+            ProducerCheckError::BatchMaxRetries => {
+                Self::InvalidProducerJob("batch plan max_retries must be two")
+            }
+            ProducerCheckError::BatchChildPriority => {
+                Self::InvalidProducerJob("batch child priority must be four or ten")
+            }
+            ProducerCheckError::BatchContinuation => Self::InvalidProducerJob(
+                "batch continuation must be the final job with priority zero",
+            ),
+            ProducerCheckError::BatchUnsupportedQueue => {
+                Self::InvalidProducerJob("batch plan contains an unsupported queue")
+            }
+            ProducerCheckError::BatchAddedCount => {
+                Self::InvalidProducerJob("batch capability inserted an unexpected row count")
+            }
+            ProducerCheckError::Integer { field, value } => {
+                Self::InvalidProducerInteger { field, value }
+            }
+            ProducerCheckError::DurationOverflow { field, duration } => {
+                Self::InvalidProducerDuration {
+                    field,
+                    microseconds: duration.as_micros(),
+                }
+            }
+            ProducerCheckError::SlotOverflow {
+                field,
+                microseconds,
+            } => Self::InvalidProducerDuration {
+                field,
+                microseconds,
+            },
+            ProducerCheckError::DurationPrecision {
+                field,
+                submicro_nanoseconds,
+            } => Self::InvalidProducerDurationPrecision {
+                field,
+                submicro_nanoseconds,
+            },
+        }
+    }
+}
+
+fn materialize_run_after(
+    materialized_at: DateTime<Utc>,
+    delay: std::time::Duration,
+) -> Result<DateTime<Utc>, ProducerCheckError> {
+    let delta =
+        chrono::TimeDelta::from_std(delay).map_err(|_| ProducerCheckError::DurationOverflow {
+            field: "delay",
+            duration: delay,
+        })?;
+    materialized_at
+        .checked_add_signed(delta)
+        .ok_or(ProducerCheckError::DurationOverflow {
+            field: "delay",
+            duration: delay,
+        })
+}
+
+/// Compute the ordered microsecond offset `delay_micros + place` for slot
+/// `place` in a batch passed to `ensure_process_torrent_jobs`.
+///
+/// PostgreSQL stores timestamps at microsecond resolution, so adding `place`
+/// microseconds preserves the caller's slice order for jobs with equal delay
+/// and fails closed on overflow instead of panicking.
+fn slot_offset_micros(place: usize, delay_micros: i64) -> Result<i64, ProducerCheckError> {
+    if delay_micros < 0 {
+        return Err(ProducerCheckError::SlotOverflow {
+            field: "delay",
+            microseconds: 0,
+        });
+    }
+    let offset_us = i64::try_from(place).map_err(|_| ProducerCheckError::SlotOverflow {
+        field: "delay",
+        microseconds: u128::try_from(place).unwrap_or(u128::MAX),
+    })?;
+    delay_micros
+        .checked_add(offset_us)
+        .ok_or(ProducerCheckError::SlotOverflow {
+            field: "delay",
+            microseconds: (delay_micros as u128) + (offset_us as u128),
+        })
+}
+
+fn materialize_slot_run_after(
+    base: DateTime<Utc>,
+    place: usize,
+    delay_micros: i64,
+) -> Result<DateTime<Utc>, ProducerCheckError> {
+    let total_us = slot_offset_micros(place, delay_micros)?;
+    base.checked_add_signed(TimeDelta::microseconds(total_us))
+        .ok_or(ProducerCheckError::SlotOverflow {
+            field: "delay",
+            microseconds: total_us as u128,
+        })
+}
+
+fn project_max_retries(max_retries: u32) -> Result<i32, ProducerCheckError> {
+    i32::try_from(max_retries).map_err(|_| ProducerCheckError::Integer {
+        field: "max_retries",
+        value: u64::from(max_retries),
+    })
+}
+
+fn validate_pending_and_archival(
+    status: QueueJobStatus,
+    archival_duration: std::time::Duration,
+) -> Result<(), ProducerCheckError> {
+    if status != QueueJobStatus::Pending {
+        return Err(ProducerCheckError::StatusNotPending);
+    }
+    if archival_duration != DEFAULT_ARCHIVAL_DURATION {
+        return Err(ProducerCheckError::ArchivalNotSevenDays);
+    }
+    Ok(())
 }
 
 /// PostgreSQL-representable values derived from a borrowed [`QueueJob`].
@@ -112,11 +260,7 @@ pub(crate) fn prepare_pg_queue_job_values(
         ));
     }
 
-    let max_retries =
-        i32::try_from(job.max_retries).map_err(|_| QueuePgError::InvalidProducerInteger {
-            field: "max_retries",
-            value: u64::from(job.max_retries),
-        })?;
+    let max_retries = project_max_retries(job.max_retries)?;
     let delay = duration_interval("delay", job.delay)?;
     let archival_duration = duration_interval("archival_duration", job.archival_duration)?;
 
@@ -141,12 +285,7 @@ fn prepare_materialized_jobs(
         .map(|prepared| {
             let job = &prepared.job;
             validate_common_job(job)?;
-            let max_retries = i32::try_from(job.max_retries).map_err(|_| {
-                QueuePgError::InvalidProducerInteger {
-                    field: "max_retries",
-                    value: u64::from(job.max_retries),
-                }
-            })?;
+            let max_retries = project_max_retries(job.max_retries)?;
             let archival_duration =
                 duration_interval("archival_duration", DEFAULT_ARCHIVAL_DURATION)?;
             Ok(PreparedJob {
@@ -242,6 +381,63 @@ pub(crate) struct BatchInsert {
     continuation: Option<(String, DateTime<Utc>)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchQueue {
+    ProcessTorrent,
+    ProcessTorrentBatch,
+    Other,
+}
+
+impl BatchQueue {
+    fn from_name(queue: &str) -> Self {
+        match queue {
+            PROCESS_TORRENT => Self::ProcessTorrent,
+            PROCESS_TORRENT_BATCH => Self::ProcessTorrentBatch,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchJobRole {
+    Child,
+    Continuation,
+}
+
+fn classify_batch_job(
+    queue: BatchQueue,
+    priority: i32,
+    max_retries: u32,
+    is_last: bool,
+) -> Result<BatchJobRole, ProducerCheckError> {
+    if max_retries != 2 {
+        return Err(ProducerCheckError::BatchMaxRetries);
+    }
+    match queue {
+        BatchQueue::ProcessTorrent if matches!(priority, 4 | 10) => Ok(BatchJobRole::Child),
+        BatchQueue::ProcessTorrentBatch if is_last && priority == 0 => {
+            Ok(BatchJobRole::Continuation)
+        }
+        BatchQueue::ProcessTorrent => Err(ProducerCheckError::BatchChildPriority),
+        BatchQueue::ProcessTorrentBatch => Err(ProducerCheckError::BatchContinuation),
+        BatchQueue::Other => Err(ProducerCheckError::BatchUnsupportedQueue),
+    }
+}
+
+fn checked_batch_added(
+    added: i64,
+    children: usize,
+    continues: bool,
+) -> Result<u64, ProducerCheckError> {
+    let planned = children.checked_add(usize::from(continues));
+    match (u64::try_from(added), planned) {
+        (Ok(added), Some(planned)) if usize::try_from(added).is_ok_and(|n| n <= planned) => {
+            Ok(added)
+        }
+        _ => Err(ProducerCheckError::BatchAddedCount),
+    }
+}
+
 impl BatchInsert {
     pub(crate) fn of(jobs: Vec<PreparedQueueJob>) -> Result<Self, QueuePgError> {
         let mut insert = Self {
@@ -258,35 +454,20 @@ impl BatchInsert {
                     "batch plan payload must be a JSON object",
                 ));
             }
-            if job.max_retries != 2 {
-                return Err(QueuePgError::InvalidProducerJob(
-                    "batch plan max_retries must be two",
-                ));
-            }
             let is_last = index + 1 == count;
-            match job.queue.as_str() {
-                PROCESS_TORRENT if matches!(job.priority, 4 | 10) => {
+            match classify_batch_job(
+                BatchQueue::from_name(job.queue.as_str()),
+                job.priority,
+                job.max_retries,
+                is_last,
+            )? {
+                BatchJobRole::Child => {
                     insert.child_payloads.push(job.payload);
                     insert.child_run_afters.push(run_after);
                     insert.child_priorities.push(job.priority);
                 }
-                PROCESS_TORRENT_BATCH if is_last && job.priority == 0 => {
+                BatchJobRole::Continuation => {
                     insert.continuation = Some((job.payload, run_after));
-                }
-                PROCESS_TORRENT => {
-                    return Err(QueuePgError::InvalidProducerJob(
-                        "batch child priority must be four or ten",
-                    ));
-                }
-                PROCESS_TORRENT_BATCH => {
-                    return Err(QueuePgError::InvalidProducerJob(
-                        "batch continuation must be the final job with priority zero",
-                    ));
-                }
-                _ => {
-                    return Err(QueuePgError::InvalidProducerJob(
-                        "batch plan contains an unsupported queue",
-                    ));
                 }
             }
         }
@@ -323,13 +504,11 @@ impl BatchInsert {
         .bind(Utc::now())
         .fetch_one(&mut ***claim)
         .await?;
-        let planned = self.children() + usize::from(self.continues());
-        match u64::try_from(added) {
-            Ok(added) if usize::try_from(added).is_ok_and(|n| n <= planned) => Ok(added),
-            _ => Err(QueuePgError::InvalidProducerJob(
-                "batch capability inserted an unexpected row count",
-            )),
-        }
+        Ok(checked_batch_added(
+            added,
+            self.children(),
+            self.continues(),
+        )?)
     }
 }
 
@@ -482,6 +661,48 @@ pub async fn ensure_jobs_after_commit(
     Ok(())
 }
 
+/// Which `ensure_process_torrent_jobs` contract a Rust caller invokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnsureMode {
+    /// Normal producer: preserves ordinary retry timing (`due_now = false`) and names no claim.
+    AfterCommit,
+    /// Worker split beside an active claim: preserves retry timing and passes `claimed_fingerprint`.
+    BesideClaim,
+    /// User-requested immediate run: refuses nonzero delays and enables `due_now`.
+    DueNow,
+}
+
+const ENSURE_AFTER_COMMIT_SQL: &str = "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
+         )";
+
+const ENSURE_BESIDE_CLAIM_SQL: &str = "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
+           claimed_fingerprint => $6::text\
+         )";
+
+const ENSURE_DUE_NOW_SQL: &str = "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
+           due_now => true\
+         )";
+
+impl EnsureMode {
+    const fn sql(self) -> &'static str {
+        match self {
+            Self::AfterCommit => ENSURE_AFTER_COMMIT_SQL,
+            Self::BesideClaim => ENSURE_BESIDE_CLAIM_SQL,
+            Self::DueNow => ENSURE_DUE_NOW_SQL,
+        }
+    }
+}
+
+fn reject_due_now_delays(jobs: &[QueueJob]) -> Result<(), ProducerCheckError> {
+    if jobs.iter().any(|job| !job.delay.is_zero()) {
+        return Err(ProducerCheckError::DueNowHasDelay);
+    }
+    Ok(())
+}
+
 /// The one statement of [`ensure_jobs_after_commit`], for a transaction of another
 /// type, such as one with a time limit. All that is said there holds here too.
 ///
@@ -493,12 +714,7 @@ pub async fn ensure_jobs_after_commit(
 pub fn ensure_jobs_statement(
     jobs: &[QueueJob],
 ) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
-    statement(
-        jobs,
-        "SELECT public.ensure_process_torrent_jobs(\
-           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
-         )",
-    )
+    statement(jobs, EnsureMode::AfterCommit)
 }
 
 /// The statement of [`ensure_jobs_after_commit`] for a transaction that has claimed
@@ -510,13 +726,7 @@ pub(crate) fn ensure_jobs_beside_claim<'q>(
     jobs: &'q [QueueJob],
     claimed_fingerprint: &'q str,
 ) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
-    let statement = statement(
-        jobs,
-        "SELECT public.ensure_process_torrent_jobs(\
-           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
-           claimed_fingerprint => $6::text\
-         )",
-    )?;
+    let statement = statement(jobs, EnsureMode::BesideClaim)?;
     Ok(statement.bind(claimed_fingerprint))
 }
 
@@ -551,32 +761,20 @@ pub(crate) fn ensure_jobs_beside_claim<'q>(
 pub fn ensure_jobs_due_now(
     jobs: &[QueueJob],
 ) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
-    if jobs.iter().any(|job| !job.delay.is_zero()) {
-        return Err(QueuePgError::InvalidProducerJob(
-            "a job that is due now has no delay",
-        ));
-    }
-    statement(
-        jobs,
-        "SELECT public.ensure_process_torrent_jobs(\
-           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
-           due_now => true\
-         )",
-    )
+    reject_due_now_delays(jobs)?;
+    statement(jobs, EnsureMode::DueNow)
 }
 
 fn statement<'q>(
     jobs: &'q [QueueJob],
-    sql: &'static str,
+    mode: EnsureMode,
 ) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
     let now = Utc::now();
-    // PostgreSQL counts microseconds, so no two of them are due at the same time.
-    let order = (0..).map(|place| now + TimeDelta::microseconds(place));
     let mut payloads = Vec::with_capacity(jobs.len());
     let mut run_afters = Vec::with_capacity(jobs.len());
     let mut priorities = Vec::with_capacity(jobs.len());
     let mut max_retries = Vec::with_capacity(jobs.len());
-    for (job, from) in jobs.iter().zip(order) {
+    for (place, job) in jobs.iter().enumerate() {
         if job.queue != PROCESS_TORRENT {
             return Err(QueuePgError::InvalidProducerJob(
                 "queue must be process_torrent",
@@ -584,11 +782,15 @@ fn statement<'q>(
         }
         let values = prepare_pg_queue_job_values(job)?;
         payloads.push(job.payload.as_str());
-        run_afters.push(PreparedQueueJob::materialize_at(job.clone(), from)?.run_after);
+        run_afters.push(materialize_slot_run_after(
+            now,
+            place,
+            values.delay.microseconds,
+        )?);
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    Ok(sqlx::query(sql)
+    Ok(sqlx::query(mode.sql())
         .bind(payloads)
         .bind(run_afters)
         .bind(priorities)
@@ -631,14 +833,7 @@ pub fn insert_job_once<'a>(
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {
     let payload = parse_payload(job)?;
-    if job.status != QueueJobStatus::Pending {
-        return Err(QueuePgError::InvalidProducerJob("status must be pending"));
-    }
-    if job.archival_duration != DEFAULT_ARCHIVAL_DURATION {
-        return Err(QueuePgError::InvalidProducerJob(
-            "archival_duration must be seven days",
-        ));
-    }
+    validate_pending_and_archival(job.status, job.archival_duration)?;
     if fingerprint(&job.queue, &job.payload) != job.fingerprint {
         return Err(QueuePgError::InvalidProducerJob(
             "fingerprint does not match queue and payload bytes",
@@ -665,24 +860,31 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+const MAX_INTERVAL_SECS: u64 = (i64::MAX as u64) / 1_000_000;
+const MAX_INTERVAL_TAIL_MICROS: u32 = ((i64::MAX as u64) % 1_000_000) as u32;
+
 /// Go's worker reads the whole row to claim a job, and can't read an interval with days or months. It
 /// would fail at that job each time, and not get to those behind it. So all of it is in microseconds.
 fn duration_interval(
     field: &'static str,
     duration: std::time::Duration,
-) -> Result<PgInterval, QueuePgError> {
-    let submicro_nanoseconds = duration.subsec_nanos() % 1_000;
+) -> Result<PgInterval, ProducerCheckError> {
+    let subsec_nanos = duration.subsec_nanos();
+    let submicro_nanoseconds = subsec_nanos % 1_000;
     if submicro_nanoseconds != 0 {
-        return Err(QueuePgError::InvalidProducerDurationPrecision {
+        return Err(ProducerCheckError::DurationPrecision {
             field,
             submicro_nanoseconds,
         });
     }
-    let microseconds =
-        i64::try_from(duration.as_micros()).map_err(|_| QueuePgError::InvalidProducerDuration {
-            field,
-            microseconds: duration.as_micros(),
-        })?;
+    let secs = duration.as_secs();
+    let subsec_micros = subsec_nanos / 1_000;
+    if secs > MAX_INTERVAL_SECS
+        || (secs == MAX_INTERVAL_SECS && subsec_micros > MAX_INTERVAL_TAIL_MICROS)
+    {
+        return Err(ProducerCheckError::DurationOverflow { field, duration });
+    }
+    let microseconds = (secs * 1_000_000 + u64::from(subsec_micros)) as i64;
     Ok(PgInterval {
         months: 0,
         days: 0,
@@ -975,4 +1177,76 @@ mod tests {
             Duration::from_micros(overflowing_microseconds)
         );
     }
+
+    #[test]
+    fn ensure_mode_sql_and_due_now_delay_contract_are_exact() {
+        assert_eq!(EnsureMode::AfterCommit.sql(), ENSURE_AFTER_COMMIT_SQL);
+        assert_eq!(EnsureMode::BesideClaim.sql(), ENSURE_BESIDE_CLAIM_SQL);
+        assert_eq!(EnsureMode::DueNow.sql(), ENSURE_DUE_NOW_SQL);
+        assert!(!EnsureMode::AfterCommit.sql().contains("due_now"));
+        assert!(!EnsureMode::AfterCommit
+            .sql()
+            .contains("claimed_fingerprint"));
+        assert!(EnsureMode::BesideClaim
+            .sql()
+            .contains("claimed_fingerprint"));
+        assert!(!EnsureMode::BesideClaim.sql().contains("due_now"));
+        assert!(EnsureMode::DueNow.sql().contains("due_now"));
+        assert!(!EnsureMode::DueNow.sql().contains("claimed_fingerprint"));
+
+        let mut immediate = valid_job();
+        immediate.delay = Duration::ZERO;
+        assert!(reject_due_now_delays(&[]).is_ok());
+        assert!(reject_due_now_delays(&[immediate.clone()]).is_ok());
+        assert!(matches!(
+            reject_due_now_delays(&[immediate, valid_job()]),
+            Err(ProducerCheckError::DueNowHasDelay)
+        ));
+    }
+
+    #[test]
+    fn slot_run_after_orders_equal_delays_and_fails_closed_on_overflow() {
+        let base = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, 0).unwrap();
+        let delay_micros = 30_000_000;
+        let first = materialize_slot_run_after(base, 0, delay_micros).unwrap();
+        let second = materialize_slot_run_after(base, 1, delay_micros).unwrap();
+        assert_eq!(second - first, TimeDelta::microseconds(1));
+        assert_eq!(first - base, TimeDelta::seconds(30));
+
+        assert!(matches!(
+            materialize_slot_run_after(DateTime::<Utc>::MAX_UTC, 1, 0),
+            Err(ProducerCheckError::SlotOverflow { field: "delay", .. })
+        ));
+    }
+
+    #[test]
+    fn batch_job_classification_and_added_count_bounds_are_exact() {
+        assert_eq!(
+            classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT), 4, 2, false).unwrap(),
+            BatchJobRole::Child
+        );
+        assert_eq!(
+            classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT), 10, 2, true).unwrap(),
+            BatchJobRole::Child
+        );
+        assert_eq!(
+            classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT_BATCH), 0, 2, true).unwrap(),
+            BatchJobRole::Continuation
+        );
+        assert!(
+            classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT_BATCH), 0, 2, false).is_err()
+        );
+        assert!(classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT), 0, 2, false).is_err());
+        assert!(classify_batch_job(BatchQueue::from_name(PROCESS_TORRENT), 4, 3, false).is_err());
+        assert!(classify_batch_job(BatchQueue::from_name("other"), 4, 2, false).is_err());
+
+        assert_eq!(checked_batch_added(0, 2, false).unwrap(), 0);
+        assert_eq!(checked_batch_added(3, 2, true).unwrap(), 3);
+        assert!(checked_batch_added(-1, 2, true).is_err());
+        assert!(checked_batch_added(4, 2, true).is_err());
+        assert!(checked_batch_added(0, usize::MAX, true).is_err());
+    }
 }
+
+#[cfg(kani)]
+mod proofs;

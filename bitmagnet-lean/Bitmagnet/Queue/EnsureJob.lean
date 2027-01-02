@@ -2698,4 +2698,520 @@ theorem known_limit_number_one_is_added_beside_a_copy_that_waits (limits : Limit
   refine ⟨_, _, 1, 2, run.append (ends.append adds), by decide, ⟨⟨2, ?_⟩, rfl⟩, ⟨⟨1, ?_⟩, rfl⟩⟩
   all_goals simp [calling, all, left, put, copies]
 
+/-! ## Limits, refusal, rollback, running rows, and normal-vs-due-now races -/
+
+/-- A call that hits either limit (`copies` or `rounds`) cannot commit; rolling back is always
+enabled, preserves committed rows and turns, and discards every uncommitted row, lock and turn
+update of that transaction. -/
+theorem a_refused_call_cannot_commit_and_rollback_leaves_queue_unchanged
+    (limits : Limits) (w : World P) (t : Tx) (call : Call P) (why : Refusal)
+    (open_ : t ∉ w.committed) (called : w.calls t = some call) (raised : call.here = .raised why) :
+    (¬ ∃ w', Step limits {} w (.commits t) w') ∧
+    Step limits {} w (.rollsBack t) (w.without t) ∧
+    (w.without t).rows = w.rows ∧
+    (w.without t).turn = w.turn ∧
+    (∀ j p n, (w.without t).added j ≠ some (t, p, n)) ∧
+    (∀ j, t ∉ (w.without t).share j) ∧
+    (∀ j, (w.without t).puller j ≠ some t) ∧
+    (w.without t).calls t = none := by
+  refine ⟨?_, ⟨by simpa [Event.tx] using open_, .rollsBack⟩, rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · rintro ⟨w', _, move⟩
+    cases move with
+    | commits done =>
+      have h := done call called
+      rw [raised] at h
+      cases h
+  · intro j p n
+    simp only [World.without]
+    cases w.added j with
+    | none => simp
+    | some row =>
+      by_cases same : row.1 = t
+      · simp [same]
+      · simp only [same, ite_false, ne_eq, Option.some.injEq]
+        intro eq
+        exact same (congrArg Prod.fst eq)
+  · intro j
+    simp [World.without]
+  · intro j
+    unfold World.puller
+    simp only [World.without]
+    split
+    · simp
+    · rename_i ne
+      exact ne
+  · simp [World.without, put]
+
+/-- A job claimed by another worker (or named by the caller itself) can never be the waiting job
+that covers a committed call: a distinct waiting job must exist at commit, meeting `due_now` when
+requested. -/
+theorem a_running_job_alone_cannot_cover_a_call (limits : Limits)
+    (w₀ w₁ w₂ : World P) (before : List Event) (t : Tx) (call : Call P) (p : Ask P)
+    (idle : w₀.IsIdle) (first : Run limits {} w₀ before w₁)
+    (commit : Step limits {} w₁ (.commits t) w₂)
+    (called : w₁.calls t = some call) (asked : p ∈ call.asked) :
+    ∃ j, w₂.waits j p.payload ∧ p.claimed ≠ some j ∧
+      (p.dueNow = true → p.IsMetBy (w₂.turn j)) ∧
+      (∀ i u, u ≠ t → w₁.claim i = some u → j ≠ i) := by
+  have ⟨j, waits, unnamed, due, _⟩ :=
+    a_job_reads_what_was_committed P limits w₀ w₁ w₂ w₂ before [] t call p idle first commit .nil called asked
+  refine ⟨j, waits, unnamed, due, ?_⟩
+  rintro i u ne claimed rfl
+  have ⟨_, move⟩ := commit
+  cases move with
+  | commits _ =>
+    have still : (w₁.commit t).claim j = some u := by
+      simp [World.commit, World.without, claimed, ne]
+    have free := waits.2
+    rw [still] at free
+    cases free
+
+/-- `due_now` resets status to `pending` and retries to `0` while keeping any earlier `runAfter` or
+better `priority`; an ordinary call (`dueNow = false`) that reuses a waiting job leaves every job's
+turn untouched. -/
+theorem due_now_pull_preserves_earlier_time_and_better_priority [DecidableEq P]
+    (limits : Limits) (ask : Ask P) (old : Turn) (jobs : List (Job P)) :
+    (ask.pulls old).isPending = true ∧
+    (ask.pulls old).retries = 0 ∧
+    (ask.pulls old).runAfter = min old.runAfter ask.runAfter ∧
+    (ask.pulls old).priority = min old.priority ask.priority ∧
+    ask.IsMetBy (ask.pulls old) ∧
+    (ask.pulls old).IsBefore old ∧
+    (ask.dueNow = false → choose limits jobs ask.payload = .ok none →
+      alone limits jobs [ask] = .ok ([], jobs)) := by
+  refine ⟨rfl, rfl, rfl, rfl, ask.pulls_isMet old, ask.pulls_isBefore old, ?_⟩
+  intro normal reused
+  simp [alone, reused, normal]
+
+private theorem Run.end_eq {limits : Limits} {rules : Rules} {w v : World P} (eq : w = v) :
+    Run limits rules w [] v := eq ▸ .nil
+
+/-- A normal producer (`dueNow = false`) racing a user request (`dueNow = true`) on a waiting retry
+job: the producer locks row 10 `FOR SHARE`, so the user request passes over it and adds copy 2 with
+a due pending turn. After both commit, row 10 keeps its original retry turn and copy 2 waits with
+the user's turn met. -/
+theorem a_normal_producer_racing_a_due_now_request (limits : Limits)
+    (copies : 1 < limits.copies) (rounds : 1 < limits.rounds)
+    (payload : P) (old : Turn) (prodRunAfter userRunAfter : Nat) (prodPrio userPrio : Int) :
+    ∃ (events : List Event) (w : World P),
+      Run limits {} (oneWaits payload old) events w ∧
+      w.waits 10 payload ∧ w.turn 10 = old ∧
+      w.waits 11 payload ∧ w.rows 11 = some ⟨payload, 2, true⟩ ∧
+      (Ask.mk payload userRunAfter userPrio true none).IsMetBy (w.turn 11) := by
+  let prod : Ask P := ⟨payload, prodRunAfter, prodPrio, false, none⟩
+  let user : Ask P := ⟨payload, userRunAfter, userPrio, true, none⟩
+  have look3 : ∀ (w : World P) (call : Call P),
+      w.calls 3 = some call → call.here = .looks user 0 →
+      w.rows = (oneWaits payload old).rows → (w.added = fun _ => none) →
+      w.claim 10 = none →
+      Move limits {} w (.looks 3)
+        { w with calls := put w.calls 3 (some { call with here := .visits user 0 [10] (some 2) }) } := by
+    intro w call called here rows added claim10
+    have sees : ∀ i n, w.sees 3 i user.payload n ↔ i = 10 ∧ n = 1 := by
+      intro i n
+      simp only [World.sees, rows, added, oneWaits, put, reduceCtorEq, or_false]
+      by_cases eq : i = 10
+      · subst eq
+        simp [user, claim10, eq_comm]
+      · simp [eq]
+    refine .looks (lowest := some 2) called here (fun i => ?_) ⟨by omega, by omega, ?_, fun m low high => ?_⟩
+    · simp only [List.mem_singleton, sees]
+      exact ⟨fun eq => ⟨1, by omega, by omega, eq, rfl⟩, fun ⟨_, _, _, eq, _⟩ => eq⟩
+    · simp [sees]
+    · exact ⟨10, (sees 10 m).mpr ⟨rfl, by omega⟩⟩
+  let w_final : World P :=
+    { World.empty with
+      rows := put (oneWaits payload old).rows 11 (some ⟨payload, 2, true⟩)
+      turn := put (oneWaits payload old).turn 11 user.turn
+      committed := [2, 3] }
+  have hrun : Run limits {} (oneWaits payload old)
+      [.asks 2, .isRefused 2, .looks 2, .locks 2 10,
+       .asks 3, .isRefused 3, .looks 3, .passes 3 10, .seesNone 3, .adds 3 11,
+       .commits 3, .commits 2]
+      w_final := by
+    refine .cons ⟨nobody rfl, .asks (asks := [prod]) (by idle) (by simp [oneWaits, World.empty])⟩
+      (.cons ⟨nobody rfl, .isRefused (call := ⟨[prod], [], .inserts prod 1 0⟩) rfl rfl
+        ⟨10, .inl ⟨rfl, by simp [oneWaits, World.empty]⟩, fun _ => ⟨rfl, rfl⟩⟩⟩
+        (.cons ⟨nobody rfl, look copies rfl rfl rfl rfl (by simp [oneWaits, World.empty])⟩
+          (.cons ⟨nobody rfl, .locks rfl rfl rfl (List.mem_singleton.mpr rfl)
+            ⟨1, .inl ⟨rfl, by simp [oneWaits, World.empty]⟩⟩
+            (by simp [World.isHeld, World.puller, oneWaits, World.empty]) (by simp [prod])⟩
+            (.cons ⟨nobody rfl, .asks (asks := [user]) (by simp [oneWaits, World.empty, put]) (by simp [oneWaits, World.empty])⟩
+              (.cons ⟨nobody rfl, .isRefused (call := ⟨[user], [], .inserts user 1 0⟩)
+                (by simp [put, Call.start, Call.next, World.asked, oneWaits, World.empty]) rfl
+                ⟨10, .inl ⟨rfl, by simp [oneWaits, World.empty]⟩, fun _ => ⟨rfl, rfl⟩⟩⟩
+                (.cons ⟨nobody rfl, look3 _ ⟨[user], [], .looks user 0⟩ (by simp [put, Call.afterInsert]) rfl rfl rfl rfl⟩
+                  (.cons ⟨nobody rfl, .passes (call := ⟨[user], [], .visits user 0 [10] (some 2)⟩) (by simp [put]) rfl
+                    (List.mem_singleton.mpr rfl)
+                    (.inr (.inl ⟨rfl, 2, by simp [oneWaits, World.empty, put], by decide⟩))⟩
+                    (.cons ⟨nobody rfl, .seesNone (call := ⟨[user], [], .visits user 0 [] (some 2)⟩) (by simp [put]) rfl⟩
+                      (.cons ⟨nobody rfl, .adds (call := ⟨[user], [], .inserts user 2 1⟩) (p := user) (n := 2) (round := 1)
+                        (by simp [put, Call.afterLook, rounds]) rfl ⟨by simp [oneWaits, World.empty, put], rfl⟩
+                        (by simp [user])
+                        (fun i row => by by_cases eq : i = 10 <;> simp [oneWaits, World.empty, put, eq] at row)
+                        (by simp [oneWaits, World.empty])⟩
+                        (.cons ⟨nobody rfl, .commits ?_⟩
+                          (.cons ⟨by simp [Event.tx, World.commit, oneWaits, World.empty], .commits ?_⟩ ?_)))))))))))
+    · intro call is
+      simp only [put_same, Option.some.injEq] at is
+      subst is
+      simp [Call.afterInsert, Call.next]
+    · intro call is
+      simp [World.commit, World.without, put] at is
+      subst is
+      rfl
+    · apply Run.end_eq
+      apply World.ext
+      · funext x
+        by_cases h11 : x = 11 <;>
+          simp [w_final, World.commit, World.without, oneWaits, World.empty, put, h11, user]
+      · funext x
+        by_cases h11 : x = 11 <;>
+          simp [w_final, World.commit, World.without, World.puller, oneWaits, World.empty, put, h11]
+      · funext x
+        by_cases h11 : x = 11 <;>
+          simp [w_final, World.commit, World.without, oneWaits, World.empty, put, h11]
+      · funext x
+        simp [w_final, World.commit, World.without, oneWaits, World.empty]
+      · funext x
+        simp [w_final, World.commit, World.without, oneWaits, World.empty]
+      · funext x
+        by_cases h10 : x = 10 <;>
+          simp [w_final, World.commit, World.without, oneWaits, World.empty, put, h10]
+      · funext x
+        simp [w_final, World.commit, World.without, World.puller, oneWaits, World.empty]
+      · rfl
+      · funext x
+        by_cases h2 : x = 2
+        · simp [w_final, World.commit, World.without, oneWaits, World.empty, put, h2]
+        · by_cases h3 : x = 3 <;>
+            simp [w_final, World.commit, World.without, oneWaits, World.empty, put, h2, h3]
+      · rfl
+  refine ⟨_, w_final, hrun, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨⟨1, by simp [w_final, oneWaits, put]⟩, rfl⟩
+  · simp [w_final, oneWaits, put]
+  · exact ⟨⟨2, by simp [w_final, put]⟩, rfl⟩
+  · simp [w_final, put]
+  · simpa [w_final, put] using user.turn_isMet
+
+/-- Helper state for reaching the round limit: row 0 holds copy 1 claimed by worker 0,
+while transaction 2 is at `call`. -/
+private def roundState (p : P) (turn : RowId → Turn) (done : List Tx) (call : Option (Call P)) :
+    World P :=
+  { World.empty with
+    rows := put (fun _ => none) 0 (some ⟨p, 1, true⟩)
+    turn := turn
+    claim := put (fun _ => none) 0 (some 0)
+    calls := put (fun _ => none) 2 call
+    committed := done }
+
+private theorem Run.append {limits : Limits} {rules : Rules} {w w' w'' : World P}
+    {first second : List Event} (one : Run limits rules w first w')
+    (two : Run limits rules w' second w'') : Run limits rules w (first ++ second) w'' := by
+  induction one with
+  | nil => exact two
+  | cons step _ ih => exact .cons step (ih two)
+
+private theorem round_look {limits : Limits} {p : Ask P} {round : Nat}
+    {t : Tx} {call : Call P} {w : World P} (copies : 1 < limits.copies)
+    (called : w.calls t = some call) (here : call.here = .looks p round)
+    (rows : w.rows = put (fun _ => none) 0 (some ⟨p.payload, 1, true⟩))
+    (added : w.added = fun _ => none) (notEnded : ¬ (w.claim 0 = some t ∧ w.isEnded 0)) :
+    Move limits {} w (.looks t)
+      { w with calls := put w.calls t (some { call with here := .visits p round [0] (some 2) }) } := by
+  have sees : ∀ i n, w.sees t i p.payload n ↔ i = 0 ∧ n = 1 := by
+    intro i n
+    simp only [World.sees, rows, added, reduceCtorEq, or_false]
+    by_cases eq : i = 0
+    · subst eq
+      simp only [put_same, Option.some.injEq, Row.mk.injEq, true_and, and_true, eq_comm]
+      exact ⟨fun h => h.1, fun h => ⟨h, fun both => notEnded ⟨both.1.symm, both.2⟩⟩⟩
+    · simp [put, eq]
+  refine .looks (lowest := some 2) called here (fun i => ?_) ⟨by omega, by omega, ?_, fun m low high => ?_⟩
+  · simp only [List.mem_singleton, sees]
+    exact ⟨fun eq => ⟨1, by omega, by omega, eq, rfl⟩, fun ⟨_, _, _, eq, _⟩ => eq⟩
+  · simp [sees]
+  · exact ⟨0, (sees 0 m).mpr ⟨rfl, by omega⟩⟩
+
+/-- One contention round that advances transaction 2 from round `r` to round `r + 1` (or raises
+`.rounds` when `r + 1 = limits.rounds`) while preserving the single claimed row 0. -/
+private theorem round_advance {limits : Limits} (copies : 1 < limits.copies)
+    (rounds : 1 < limits.rounds) (p : Ask P) (unnamed : p.claimed = none)
+    (r : Nat) (turn : RowId → Turn) (done : List Tx)
+    (fresh : ∀ x ∈ done, x ≠ 0 ∧ x ≠ 2 ∧ x < 2 * r + 4) :
+    ∃ (events : List Event) (turn' : RowId → Turn) (done' : List Tx),
+      (∀ x ∈ done', x ≠ 0 ∧ x ≠ 2 ∧ x < 2 * (r + 1) + 4) ∧
+      Run limits {}
+        (roundState p.payload turn done (some ⟨[p], [], .inserts p 2 (r + 1)⟩))
+        events
+        (roundState p.payload turn' done'
+          (some (Call.afterLook limits ⟨[p], [], .visits p (r + 1) [] (some 2)⟩ p (r + 1) false (some 2)))) := by
+  let u : Tx := 2 * r + 4
+  let v : Tx := 2 * r + 5
+  have hu : u ∉ done := fun mem => by have := (fresh u mem).2.2; counting
+  have hv : v ∉ u :: done := by
+    simp only [List.mem_cons, not_or]
+    exact ⟨by counting, fun mem => by have := (fresh v mem).2.2; counting⟩
+  have h2 : 2 ∉ u :: done := by
+    simp only [List.mem_cons, not_or]
+    exact ⟨by counting, fun mem => (fresh 2 mem).2.1 rfl⟩
+  have h2v : 2 ∉ v :: u :: done := by
+    simp only [List.mem_cons, not_or]
+    exact ⟨by counting, by simpa [List.mem_cons, not_or] using h2⟩
+  have hu2 : u ≠ 2 := by counting
+  have hv2 : v ≠ 2 := by counting
+  have hv0 : v ≠ 0 := by counting
+  have hu0 : u ≠ 0 := by counting
+  -- Contender `u` adds row 1 as copy 2 and commits.
+  let w_u_added : World P :=
+    { roundState p.payload turn done (some ⟨[p], [], .inserts p 2 (r + 1)⟩) with
+      rows := put (put (fun _ => none) 0 (some ⟨p.payload, 1, true⟩)) 1 (some ⟨p.payload, 2, true⟩)
+      turn := put turn 1 p.turn
+      committed := u :: done }
+  have step_u : Run limits {}
+      (roundState p.payload turn done (some ⟨[p], [], .inserts p 2 (r + 1)⟩))
+      [.asks u, .isRefused u, .looks u, .passes u 0, .seesNone u, .adds u 1, .commits u]
+      w_u_added := by
+    refine .cons ⟨by simpa [Event.tx, roundState] using hu,
+        .asks (asks := [p]) (by simp [roundState, put, hu2]) (by simp [roundState, put])⟩
+      (.cons ⟨by simpa [Event.tx, roundState] using hu,
+          .isRefused (call := ⟨[p], [], .inserts p 1 0⟩) (by simp [put, Call.start, Call.next, World.asked, roundState, hu2]) rfl
+            ⟨0, .inl ⟨by simp [roundState, put], by simp [roundState, put]⟩,
+             fun _ => ⟨by simp [roundState, World.empty], by simp [roundState, World.empty]⟩⟩⟩
+        (.cons ⟨by simpa [Event.tx, roundState] using hu,
+            round_look (call := ⟨[p], [], .looks p 0⟩) copies (by simp [put, Call.afterInsert]) rfl rfl rfl (by simp [roundState, put])⟩
+          (.cons ⟨by simpa [Event.tx, roundState] using hu,
+              .passes (call := ⟨[p], [], .visits p 0 [0] (some 2)⟩) (by simp [put]) rfl (List.mem_singleton.mpr rfl)
+                (.inl ⟨0, hu0.symm, .inl (by simp [roundState, put])⟩)⟩
+            (.cons ⟨by simpa [Event.tx, roundState] using hu,
+                .seesNone (call := ⟨[p], [], .visits p 0 [] (some 2)⟩) (by simp [put]) rfl⟩
+              (.cons ⟨by simpa [Event.tx, roundState] using hu,
+                  .adds (call := ⟨[p], [], .inserts p 2 1⟩) (p := p) (n := 2) (round := 1)
+                    (by simp [put, Call.afterLook, rounds]) rfl
+                    ⟨by simp [roundState, put], by simp [roundState, World.empty]⟩
+                    (by simp [unnamed])
+                    (fun i row => by by_cases eq : i = 0 <;> simp [roundState, put, eq] at row)
+                    (by simp [roundState, World.empty])⟩
+                (.cons ⟨by simpa [Event.tx, roundState] using hu, .commits ?_⟩ ?_))))))
+    · intro call is
+      simp only [put_same, Option.some.injEq] at is
+      subst is
+      simp [Call.afterInsert, Call.next]
+    · apply Run.end_eq
+      apply World.ext
+      · funext x
+        by_cases h1 : x = 1
+        · simp [w_u_added, World.commit, World.without, roundState, World.empty, put, h1]
+        · simp [w_u_added, World.commit, World.without, World.isEnded, roundState, World.empty, put, h1]
+      · funext x
+        by_cases h1 : x = 1 <;>
+          simp [w_u_added, World.commit, World.without, World.puller, roundState, World.empty, put, h1]
+      · funext x
+        by_cases h1 : x = 1 <;>
+          simp [w_u_added, World.commit, World.without, roundState, World.empty, put, h1]
+      · funext x
+        by_cases h0 : x = 0 <;>
+          simp [w_u_added, World.commit, World.without, roundState, World.empty, put, h0, hu0.symm]
+      · funext x
+        simp [w_u_added, World.commit, World.without, roundState, World.empty, put]
+      · rfl
+      · rfl
+      · rfl
+      · funext x
+        by_cases hxu : x = u
+        · simp [w_u_added, World.commit, World.without, roundState, World.empty, put, hxu, hu2]
+        · by_cases hx2 : x = 2 <;>
+            simp [w_u_added, World.commit, World.without, roundState, World.empty, put, hxu, hx2, hu2.symm]
+      · rfl
+  -- Tx 2 is refused on copy 2, then worker `v` claims row 1, fails it, commits, and cleanup deletes row 1.
+  let w_cleaned : World P :=
+    roundState p.payload (put turn 1 p.turn) (v :: u :: done) (some ⟨[p], [], .looks p (r + 1)⟩)
+  have step_refuse_and_clean : Run limits {} w_u_added
+      [.isRefused 2, .claims v 1, .marks v 1 .failed, .commits v, .cleans 1] w_cleaned := by
+    refine .cons ⟨by simpa [Event.tx, w_u_added] using h2,
+        .isRefused (call := ⟨[p], [], .inserts p 2 (r + 1)⟩) (by simp [w_u_added, roundState, put]) rfl
+          ⟨1, .inl ⟨by simp [w_u_added, put], by simp [w_u_added, roundState, put]⟩,
+           fun _ => ⟨by simp [w_u_added, roundState, World.empty], by simp [w_u_added, roundState, World.empty]⟩⟩⟩
+      (.cons ⟨by simpa [Event.tx, w_u_added] using hv,
+          .claims ⟨p.payload, 2, by simp [w_u_added, put]⟩
+            (by simp [w_u_added, roundState, put])
+            (by simp [w_u_added, roundState, World.empty])
+            (by simp [w_u_added, roundState, World.empty])
+            (by simp [w_u_added, roundState, put, hv2])⟩
+        (.cons ⟨by simpa [Event.tx, w_u_added] using hv,
+            .marks (by simp [put]) (by simp [w_u_added, roundState, World.empty]) (by simp)⟩
+          (.cons ⟨by simpa [Event.tx, w_u_added] using hv,
+              .commits (by intro c is; simp [w_u_added, roundState, put, hv2] at is)⟩
+            (.cons ⟨by simp [Event.tx],
+                .cleans (j := 1) (p := p.payload) (n := 2)
+                  (by simp [World.commit, World.without, World.isEnded, w_u_added, roundState, World.empty, put])⟩ ?_))))
+    apply Run.end_eq
+    apply World.ext
+    · funext x
+      by_cases h1 : x = 1
+      · simp [w_cleaned, roundState, put, h1]
+      · by_cases h0 : x = 0 <;>
+          simp [w_cleaned, roundState, World.commit, World.without, World.isEnded, w_u_added, World.empty, put, h1, h0]
+    · funext x
+      by_cases h1 : x = 1 <;>
+        simp [w_cleaned, roundState, World.commit, World.without, World.newest, World.puller, w_u_added, World.empty, put, h1]
+    · rfl
+    · funext x
+      by_cases h1 : x = 1
+      · simp [w_cleaned, roundState, World.commit, World.without, w_u_added, put, h1]
+      · by_cases h0 : x = 0 <;>
+          simp [w_cleaned, roundState, World.commit, World.without, w_u_added, put, h1, h0, hv0.symm]
+    · funext x
+      by_cases h1 : x = 1 <;>
+        simp [w_cleaned, roundState, World.commit, World.without, w_u_added, World.empty, put, h1]
+    · rfl
+    · rfl
+    · funext a b
+      by_cases ha : a = v <;>
+        simp [w_cleaned, roundState, World.commit, World.without, w_u_added, World.empty, put, ha]
+    · funext x
+      by_cases hxv : x = v
+      · simp [w_cleaned, roundState, World.commit, World.without, w_u_added, put, hxv, hv2]
+      · by_cases hx2 : x = 2 <;>
+          simp [w_cleaned, roundState, World.commit, World.without, w_u_added, put, hxv, hx2, hv2.symm, Call.afterInsert]
+    · rfl
+  -- Tx 2 looks (seeing only row 0 claimed by worker 0), passes row 0, and seesNone.
+  have step_look : Run limits {} w_cleaned [.looks 2, .passes 2 0, .seesNone 2]
+      (roundState p.payload (put turn 1 p.turn) (v :: u :: done)
+        (some (Call.afterLook limits ⟨[p], [], .visits p (r + 1) [] (some 2)⟩ p (r + 1) false (some 2)))) := by
+    refine .cons ⟨by simpa [Event.tx, w_cleaned, roundState] using h2v,
+        round_look (call := ⟨[p], [], .looks p (r + 1)⟩) copies (by simp [w_cleaned, roundState, put]) rfl rfl rfl
+          (by simp [w_cleaned, roundState, put])⟩
+      (.cons ⟨by simpa [Event.tx, w_cleaned, roundState] using h2v,
+          .passes (call := ⟨[p], [], .visits p (r + 1) [0] (some 2)⟩) (by simp [put]) rfl (List.mem_singleton.mpr rfl)
+            (.inl ⟨0, by decide, .inl (by simp [w_cleaned, roundState, put])⟩)⟩
+        (.cons ⟨by simpa [Event.tx, w_cleaned, roundState] using h2v,
+            .seesNone (call := ⟨[p], [], .visits p (r + 1) [] (some 2)⟩) (by simp [put]) rfl⟩ ?_))
+    apply Run.end_eq
+    apply World.ext <;> try rfl
+    funext x
+    by_cases hx2 : x = 2 <;> simp [w_cleaned, roundState, put, hx2]
+  refine ⟨_, put turn 1 p.turn, v :: u :: done, ?_,
+    step_u.append (step_refuse_and_clean.append step_look)⟩
+  intro x mem
+  simp only [List.mem_cons] at mem
+  rcases mem with rfl | rfl | mem
+  · exact ⟨by counting, by counting, by counting⟩
+  · exact ⟨by counting, by counting, by counting⟩
+  · have h := fresh x mem
+    exact ⟨h.1, h.2.1, by counting⟩
+
+/-- Any positive round limit (including the production limit of 1,000 rounds beside 100 copies)
+is reachable from an empty queue: the call ends in `.raised .rounds` and cannot commit. -/
+theorem a_call_reaches_the_round_limit (limits : Limits)
+    (copies : 1 < limits.copies) (rounds : 0 < limits.rounds)
+    (p : Ask P) (unnamed : p.claimed = none) :
+    ∃ (events : List Event) (w : World P) (t : Tx) (call : Call P),
+      Run limits {} World.empty events w ∧ t ∉ w.committed ∧
+      w.calls t = some call ∧ call.here = .raised .rounds ∧
+      (¬ ∃ w', Step limits {} w (.commits t) w') := by
+  -- Start from empty: tx 1 adds row 0 (copy 1) and commits, worker 0 claims row 0,
+  -- and tx 2 completes round 0 (isRefused -> looks -> passes 0 -> seesNone).
+  let w_base : World P := roundState p.payload (put (fun _ => ⟨true, 0, 0, 0⟩) 0 p.turn) [1] none
+  have setup : Run limits {} World.empty [.asks 1, .adds 1 0, .commits 1, .claims 0 0] w_base := by
+    refine .cons ⟨by simp [Event.tx, World.empty], .asks (asks := [p]) (by simp [World.empty]) (by simp [World.empty])⟩
+      (.cons ⟨by simp [Event.tx, World.empty],
+          .adds (call := ⟨[p], [], .inserts p 1 0⟩) (p := p) (n := 1) (round := 0)
+            (by simp [put, Call.start, Call.next, World.asked, World.empty]) rfl ⟨rfl, rfl⟩
+            (by simp [unnamed]) (by simp [World.empty]) (by simp [World.empty])⟩
+        (.cons ⟨by simp [Event.tx, World.empty], .commits ?_⟩
+          (.cons ⟨by simp [Event.tx, World.commit, World.empty],
+              .claims ⟨p.payload, 1, by simp [World.commit, World.empty, put]⟩
+                (by simp [World.commit, World.without, World.empty])
+                (by simp [World.commit, World.without, World.empty])
+                (by simp [World.commit, World.without, World.puller, World.empty])
+                (by simp [World.commit, World.without, World.empty, put])⟩ ?_)))
+    · intro c is
+      simp only [put_same, Option.some.injEq] at is
+      subst is
+      simp [Call.afterInsert, Call.next]
+    · apply Run.end_eq
+      apply World.ext
+      · funext x; by_cases h0 : x = 0 <;> simp [w_base, roundState, World.commit, World.without, World.empty, put, h0]
+      · funext x; by_cases h0 : x = 0 <;> simp [w_base, roundState, World.commit, World.without, World.puller, World.empty, put, h0]
+      · funext x; by_cases h0 : x = 0 <;> simp [w_base, roundState, World.commit, World.without, World.empty, put, h0]
+      · rfl
+      · rfl
+      · rfl
+      · rfl
+      · funext a b; by_cases ha : a = 0 <;> simp [w_base, roundState, World.commit, World.without, World.empty, put, ha]
+      · funext x; by_cases hx1 : x = 1 <;> simp [w_base, roundState, World.commit, World.without, World.empty, put, hx1]
+      · rfl
+  have round0 : Run limits {} w_base [.asks 2, .isRefused 2, .looks 2, .passes 2 0, .seesNone 2]
+      (roundState p.payload (put (fun _ => ⟨true, 0, 0, 0⟩) 0 p.turn) [1]
+        (some (Call.afterLook limits ⟨[p], [], .visits p 0 [] (some 2)⟩ p 0 false (some 2)))) := by
+    refine .cons ⟨by simp [Event.tx, w_base, roundState],
+        .asks (asks := [p]) (by simp [w_base, roundState, put]) (by simp [w_base, roundState, put])⟩
+      (.cons ⟨by simp [Event.tx, w_base, roundState],
+          .isRefused (call := ⟨[p], [], .inserts p 1 0⟩)
+            (by simp [put, Call.start, Call.next, World.asked, w_base, roundState]) rfl
+            ⟨0, .inl ⟨by simp [w_base, roundState, put], by simp [w_base, roundState, put]⟩,
+             fun _ => ⟨by simp [w_base, roundState, World.empty], by simp [w_base, roundState, World.empty]⟩⟩⟩
+        (.cons ⟨by simp [Event.tx, w_base, roundState],
+            round_look (call := ⟨[p], [], .looks p 0⟩) copies (by simp [put, Call.afterInsert]) rfl rfl rfl
+              (by simp [w_base, roundState, put])⟩
+          (.cons ⟨by simp [Event.tx, w_base, roundState],
+              .passes (call := ⟨[p], [], .visits p 0 [0] (some 2)⟩) (by simp [put]) rfl (List.mem_singleton.mpr rfl)
+                (.inl ⟨0, by decide, .inl (by simp [w_base, roundState, put])⟩)⟩
+            (.cons ⟨by simp [Event.tx, w_base, roundState],
+                .seesNone (call := ⟨[p], [], .visits p 0 [] (some 2)⟩) (by simp [put]) rfl⟩ ?_))))
+    apply Run.end_eq
+    apply World.ext <;> try rfl
+    funext x; by_cases hx2 : x = 2 <;> simp [w_base, roundState, put, hx2]
+  by_cases h1 : limits.rounds = 1
+  · let w_end := roundState p.payload (put (fun _ => ⟨true, 0, 0, 0⟩) 0 p.turn) [1]
+      (some (Call.afterLook limits ⟨[p], [], .visits p 0 [] (some 2)⟩ p 0 false (some 2)))
+    have hraised : (Call.afterLook limits ⟨[p], [], .visits p 0 [] (some 2)⟩ p 0 false (some 2)).here = .raised .rounds := by
+      simp [Call.afterLook, h1]
+    refine ⟨_, w_end, 2, _, setup.append round0, by simp [w_end, roundState],
+      by simp [w_end, roundState, put], hraised, ?_⟩
+    exact (a_refused_call_cannot_commit_and_rollback_leaves_queue_unchanged limits w_end 2 _ .rounds
+      (by simp [w_end, roundState]) (by simp [w_end, roundState, put]) hraised).1
+  · have hgt : 1 < limits.rounds := by omega
+    -- Induction: for any k with k + 1 < limits.rounds, reach round k + 1.
+    have reach : ∀ k, k + 1 < limits.rounds →
+        ∃ (events : List Event) (turn : RowId → Turn) (done : List Tx),
+          (∀ x ∈ done, x ≠ 0 ∧ x ≠ 2 ∧ x < 2 * k + 4) ∧
+          Run limits {} World.empty events
+            (roundState p.payload turn done (some ⟨[p], [], .inserts p 2 (k + 1)⟩)) := by
+      intro k hk
+      induction k with
+      | zero =>
+        refine ⟨[.asks 1, .adds 1 0, .commits 1, .claims 0 0] ++
+                [.asks 2, .isRefused 2, .looks 2, .passes 2 0, .seesNone 2],
+                put (fun _ => ⟨true, 0, 0, 0⟩) 0 p.turn, [1], ?_, ?_⟩
+        · intro x mem
+          obtain rfl := List.mem_singleton.mp mem
+          exact ⟨by decide, by decide, by decide⟩
+        · have hstep := setup.append round0
+          simpa [Call.afterLook, hgt] using hstep
+      | succ k ih =>
+        have hk' : k + 1 < limits.rounds := by omega
+        obtain ⟨ev, turn, done, fresh, run_k⟩ := ih hk'
+        obtain ⟨ev', turn', done', fresh', adv⟩ :=
+          round_advance copies hgt p unnamed k turn done fresh
+        have hlt : k + 1 + 1 < limits.rounds := by omega
+        refine ⟨ev ++ ev', turn', done', fresh', run_k.append ?_⟩
+        simpa [Call.afterLook, hlt] using adv
+    obtain ⟨ev, turn, done, fresh, run_last⟩ := reach (limits.rounds - 2) (by omega)
+    obtain ⟨ev', turn', done', fresh', adv⟩ :=
+      round_advance copies hgt p unnamed (limits.rounds - 2) turn done fresh
+    let w_end := roundState p.payload turn' done'
+      (some (Call.afterLook limits ⟨[p], [], .visits p (limits.rounds - 2 + 1) [] (some 2)⟩
+        p (limits.rounds - 2 + 1) false (some 2)))
+    have hnot : ¬ (limits.rounds - 2 + 1 + 1 < limits.rounds) := by omega
+    have hraised : (Call.afterLook limits ⟨[p], [], .visits p (limits.rounds - 2 + 1) [] (some 2)⟩
+        p (limits.rounds - 2 + 1) false (some 2)).here = .raised .rounds := by
+      simp [Call.afterLook, hnot]
+    have hopen : 2 ∉ w_end.committed := fun mem => (fresh' 2 mem).2.1 rfl
+    refine ⟨ev ++ ev', w_end, 2, _, run_last.append adv, hopen,
+      by simp [w_end, roundState, put], hraised, ?_⟩
+    exact (a_refused_call_cannot_commit_and_rollback_leaves_queue_unchanged limits w_end 2 _ .rounds
+      hopen (by simp [w_end, roundState, put]) hraised).1
+
 end Bitmagnet.Queue.EnsureJob

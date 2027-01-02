@@ -323,6 +323,17 @@ covers a call both on its own and alongside other transactions.
   The caller has either claimed no job or named its one unsettled claim. With `due_now`, no other transaction
   holds a job `FOR SHARE`. If the call returns or raises an error, `alone` predicts the jobs it adds or the error
   it raises. The comparison also checks the turns.
+- **`a_refused_call_cannot_commit_and_rollback_leaves_queue_unchanged` and `a_call_reaches_the_round_limit`.**
+  A call that hits either limit (`copies` or `rounds`, including production 100 copies and 1,000 rounds) cannot
+  commit; rolling back is enabled, leaves committed rows and turns untouched, and drops all uncommitted inserts,
+  locks and turn updates. Any positive round limit is reachable from an empty queue.
+- **`a_running_job_alone_cannot_cover_a_call`.** Any row claimed by another worker (or named by the caller)
+  cannot be the waiting job covering a committed call: a distinct waiting job must exist at commit.
+- **`due_now_pull_preserves_earlier_time_and_better_priority` and `a_normal_producer_racing_a_due_now_request`.**
+  `due_now` resets status to `pending` and retries to `0` while keeping earlier `runAfter` and better `priority`,
+  whereas a normal call reusing a waiting job leaves every turn untouched. When a normal producer holds a waiting
+  retry job `FOR SHARE` and races a `due_now` request, the user request adds a fresh due copy while the retry
+  row keeps its original turn after both commit.
 
 **Not true**, each shown by a `known_limit_` theorem:
 

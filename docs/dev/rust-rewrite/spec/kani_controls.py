@@ -65,6 +65,7 @@ CLAIM_SILENCE = "bitmagnet-queue", "src/claim.rs", "claim::proofs"
 RESTING = "bitmagnet-db", "src/bounded/resting.rs", "bounded::resting::proofs"
 PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
 GROUPS = "bitmagnet-queue", "src/cover.rs", "cover::proofs"
+PRODUCER = "bitmagnet-queue", "src/producer_pg.rs", "producer_pg::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
@@ -1036,6 +1037,47 @@ CONTROLS = {
          "torrent.as_bytes()[byte] == bytes[at][byte]",
          ("ProtocolId::from_bytes(*torrent.as_bytes())",
           "{ let mut id = *torrent.as_bytes(); id[19] = 0; ProtocolId::from_bytes(id) }")),
+    ],
+    PRODUCER: [
+        ("a user due-now call drops due_now => true",
+         "ensure_mode_sql_matches_due_now_and_claimed_fingerprint_contract",
+         "user due-now SQL must pass due_now => true and not claimed_fingerprint",
+         ("due_now => true", "due_now => false")),
+        ("a normal producer call passes due_now",
+         "ensure_mode_sql_matches_due_now_and_claimed_fingerprint_contract",
+         "normal producer SQL must not pass due_now or claimed_fingerprint",
+         ("$4::integer[], $5::timestamptz\\\n",
+          "$4::integer[], $5::timestamptz, due_now => true\\\n")),
+        ("a split beside claim drops claimed_fingerprint",
+         "ensure_mode_sql_matches_due_now_and_claimed_fingerprint_contract",
+         "split beside claim SQL must pass claimed_fingerprint and not due_now",
+         ("           claimed_fingerprint => $6::text\\\n",
+          "           due_now => false\\\n")),
+        ("a due-now call accepts a nonzero delay",
+         "due_now_refuses_any_nonzero_delay_and_accepts_all_zero_delays",
+         "due_now must refuse any nonzero delay",
+         ("jobs.iter().any(|job| !job.delay.is_zero())",
+          "jobs.iter().any(|_| false)")),
+        ("duration_interval silently truncates sub-microsecond nanoseconds",
+         "duration_interval_is_exact_microseconds_without_days_months_or_truncation",
+         "sub-microsecond precision must be refused",
+         ("    if submicro_nanoseconds != 0 {\n        return Err(ProducerCheckError::DurationPrecision {",
+          "    if false {\n        return Err(ProducerCheckError::DurationPrecision {")),
+        ("a non-pending status passes producer validation",
+         "job_metadata_and_slot_run_after_preserve_order_and_invariants",
+         "only pending status is accepted",
+         ("    if status != QueueJobStatus::Pending {\n        return Err(ProducerCheckError::StatusNotPending);",
+          "    if false {\n        return Err(ProducerCheckError::StatusNotPending);")),
+        ("slot_offset_micros drops the microsecond slot offset",
+         "job_metadata_and_slot_run_after_preserve_order_and_invariants",
+         "later slot must strictly follow earlier slot",
+         ("    delay_micros\n        .checked_add(offset_us)",
+          "    let _ = offset_us;\n    delay_micros\n        .checked_add(0)")),
+        ("batch insert accepts an over-reported added row count",
+         "batch_insert_classification_and_added_count_are_exact",
+         "reported added count must not exceed planned count",
+         ("if usize::try_from(added).is_ok_and(|n| n <= planned)",
+          "if usize::try_from(added).is_ok_and(|n| n <= planned.saturating_add(1))")),
     ],
     WORKER_STOP: [
         ("transient plan errors are refused instead of retried",
