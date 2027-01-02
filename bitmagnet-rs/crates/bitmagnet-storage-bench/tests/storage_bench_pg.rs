@@ -261,3 +261,121 @@ fn end_to_end_inventory_and_smoke_benchmark_against_disposable_pg() {
         "tampered benchmark missing a query class must fail closed"
     );
 }
+
+#[test]
+#[ignore = "requires disposable PostgreSQL with Goose migrations applied (BITMAGNET_POSTGRES_DSN)"]
+fn file_summary_candidates_pg_footprint_and_explain_comparison() {
+    let dsn = pg_dsn();
+    let work = tempfile::tempdir().expect("tempdir");
+
+    // 1. Negative control: pg-summary-compare without --allow-disposable-dsn MUST refuse.
+    let refused = Command::new(bin_path())
+        .args(["pg-summary-compare", "--dsn", &dsn])
+        .output()
+        .expect("run pg-summary-compare without allow flag");
+    assert!(
+        !refused.status.success(),
+        "pg-summary-compare must refuse without --allow-disposable-dsn"
+    );
+
+    // 2. Positive control: live disposable PG footprint + EXPLAIN (ANALYZE, BUFFERS) comparison.
+    let out_path = work.path().join("pg_summary_compare.json");
+    let run = Command::new(bin_path())
+        .args([
+            "pg-summary-compare",
+            "--dsn",
+            &dsn,
+            "--allow-disposable-dsn",
+            "--confirm-disposable-db",
+            "bitmagnet",
+            "--seed",
+            "802",
+            "--corpus-torrents",
+            "96",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pg-summary-compare");
+    assert!(
+        run.status.success(),
+        "pg-summary-compare failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let report: bitmagnet_storage_bench::pg_summary_compare::PgCandidateComparisonReport =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("read comparison json"))
+            .expect("parse PgCandidateComparisonReport");
+
+    assert_eq!(report.corpus_torrents, 96);
+    assert!(
+        report.parity_verified,
+        "all PostgreSQL candidate layouts must return identical torrent sets"
+    );
+    assert!(
+        report.count_precedence_verified,
+        "count precedence must match authoritative contract on live PostgreSQL rows"
+    );
+    assert!(
+        report.compressed_bytes_admission_verified,
+        "summary-first compressed_bytes must match octet_length(files_data) on live PostgreSQL rows"
+    );
+
+    let base = &report.footprints["current_baseline"];
+    let jsonb_only = &report.footprints["jsonb_membership_only"];
+    let bins = &report.footprints["threshold_bins_3b"];
+    let bitmaps = &report.footprints["occupancy_bitmaps_8b"];
+
+    assert!(base.total_bytes > 0);
+    assert!(jsonb_only.total_bytes > 0);
+    assert!(bins.total_bytes > 0);
+    assert!(bitmaps.total_bytes > 0);
+
+    // Dropping torrent_file_summary + its duplicate GIN MUST strictly reduce real PG index & total bytes!
+    assert!(
+        jsonb_only.indexes_bytes < base.indexes_bytes,
+        "removing duplicate summary GIN must reduce real PostgreSQL indexes_bytes ({} vs {})",
+        jsonb_only.indexes_bytes,
+        base.indexes_bytes
+    );
+    assert!(
+        jsonb_only.total_bytes < base.total_bytes,
+        "removing torrent_file_summary + duplicate GIN must reduce real PostgreSQL total_bytes ({} vs {})",
+        jsonb_only.total_bytes,
+        base.total_bytes
+    );
+
+    // Verify EXPLAIN (ANALYZE, BUFFERS) captured for every candidate and query class,
+    // and that threshold-bin / bitmap candidates decode strictly fewer blobs than baseline
+    // on the same-file `mkv` [1 GiB, 4 GiB] query!
+    let base_sf = report.queries["current_baseline"]
+        .iter()
+        .find(|q| q.query_name == "same_file_mkv_1g_4g")
+        .expect("baseline same_file query");
+    let bmp_sf = report.queries["occupancy_bitmaps_8b"]
+        .iter()
+        .find(|q| q.query_name == "same_file_mkv_1g_4g")
+        .expect("bitmap same_file query");
+    assert_eq!(base_sf.rows_returned, bmp_sf.rows_returned);
+    assert!(
+        bmp_sf.blobs_decoded < base_sf.blobs_decoded,
+        "8-bit bucket bitmap must eliminate blob decodes on aligned [1 GiB, 4 GiB] query ({} vs {})",
+        bmp_sf.blobs_decoded,
+        base_sf.blobs_decoded
+    );
+    for (cand, qlist) in &report.queries {
+        assert_eq!(
+            qlist.len(),
+            4,
+            "candidate {cand} must have 4 PG EXPLAIN queries"
+        );
+        for q in qlist {
+            assert!(
+                !q.root_node_type.is_empty(),
+                "candidate {cand} query {} missing EXPLAIN plan node",
+                q.query_name
+            );
+        }
+    }
+}

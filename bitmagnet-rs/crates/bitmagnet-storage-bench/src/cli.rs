@@ -15,11 +15,13 @@ use anyhow::{bail, Context, Result};
 use bitmagnet_db::{connect, DbConfig};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::benchmark::{run_benchmark, BenchmarkMode, BenchmarkOptions};
+use crate::benchmark::{inspect_target_database, run_benchmark, BenchmarkMode, BenchmarkOptions};
 use crate::inventory::{run_inventory, InventoryOptions};
+use crate::pg_summary_compare::run_pg_candidate_comparison;
 use crate::reconcile::compare_against_historical_baselines;
-use crate::safety::{check_pre_connect, DisposableGuardConfig};
+use crate::safety::{check_pre_connect, verify_disposable_target, DisposableGuardConfig};
 use crate::schema::{BenchmarkReport, CacheState, InventoryReport, SidecarKind};
+use crate::summary_bench::{run_summary_benchmark, SummaryBenchConfig};
 use crate::validation::{validate_benchmark_report, validate_inventory_report};
 use crate::workload::WorkloadTargets;
 
@@ -43,6 +45,10 @@ enum Command {
     Validate(ValidateArgs),
     /// Reconcile a fresh inventory JSON report against historical deployment baselines.
     Reconcile(ReconcileArgs),
+    /// Run the #802 physical file-summary candidate benchmark (train vs held-out vs shifted + Pareto).
+    SummaryBench(SummaryBenchArgs),
+    /// Run live disposable PostgreSQL footprint & EXPLAIN comparison across file-summary candidates (#802).
+    PgSummaryCompare(PgSummaryCompareArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -204,6 +210,53 @@ struct ReconcileArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct SummaryBenchArgs {
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 802)]
+    seed: u64,
+    /// Number of torrents per split (Train, HeldOut, ShiftedDistribution).
+    #[arg(long, default_value_t = 240)]
+    corpus_torrents: usize,
+    /// Number of repeated measurement replicates per split.
+    #[arg(long, default_value_t = 5)]
+    replicates: usize,
+    /// Number of recrawl maintenance updates applied per candidate.
+    #[arg(long, default_value_t = 40)]
+    recrawl_updates: usize,
+    /// Optional JSON output path (prints JSON to stdout when neither --out nor --markdown is set).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional Markdown summary output path.
+    #[arg(long)]
+    markdown: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct PgSummaryCompareArgs {
+    /// PostgreSQL DSN for the disposable database (falls back to BITMAGNET_POSTGRES_DSN).
+    #[arg(long, env = "BITMAGNET_POSTGRES_DSN")]
+    dsn: Option<String>,
+    /// Required safety opt-in confirming the target DSN is a disposable database.
+    #[arg(long, default_value_t = false)]
+    allow_disposable_dsn: bool,
+    /// Optional exact database name confirmation when the disposable DB lacks a marker.
+    #[arg(long)]
+    confirm_disposable_db: Option<String>,
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 802)]
+    seed: u64,
+    /// Number of torrents to seed into isolated disposable `bench802_*` tables.
+    #[arg(long, default_value_t = 96)]
+    corpus_torrents: usize,
+    /// Per-query statement timeout in seconds.
+    #[arg(long, default_value_t = 30)]
+    timeout_secs: u64,
+    /// Output JSON path (prints to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 /// Runs the parsed CLI command and returns a process [`ExitCode`].
 pub async fn run_cli(cli: Cli) -> ExitCode {
     match execute(cli).await {
@@ -330,6 +383,47 @@ async fn execute(cli: Cli) -> Result<()> {
             }
             let comparison = compare_against_historical_baselines(&report);
             emit_json(&comparison, args.out.as_deref())
+        }
+        Command::SummaryBench(args) => {
+            let cfg = SummaryBenchConfig {
+                seed: args.seed,
+                corpus_torrents: args.corpus_torrents,
+                replicates: args.replicates,
+                recrawl_updates: args.recrawl_updates,
+                synthetic: true,
+                live_restore_verified: false,
+            };
+            let report = run_summary_benchmark(&cfg);
+            if let Some(md_path) = args.markdown.as_deref() {
+                if let Some(parent) = md_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("create parent dir {}", parent.display()))?;
+                }
+                std::fs::write(md_path, report.to_markdown())
+                    .with_context(|| format!("write markdown to {}", md_path.display()))?;
+            }
+            if args.out.is_some() || args.markdown.is_none() {
+                emit_json(&report, args.out.as_deref())?;
+            }
+            Ok(())
+        }
+        Command::PgSummaryCompare(args) => {
+            let guard = DisposableGuardConfig {
+                allow_disposable_dsn: args.allow_disposable_dsn,
+                confirm_disposable_db: args.confirm_disposable_db,
+                expected_goose_version: None,
+            };
+            check_pre_connect(&guard, args.dsn.as_deref())
+                .context("disposable database pre-connect guard refused execution")?;
+            let pool = open_pool(args.dsn.as_deref()).await?;
+            let timeout = Duration::from_secs(args.timeout_secs.max(5));
+            let facts = inspect_target_database(&pool, timeout).await?;
+            verify_disposable_target(&guard, &facts)
+                .context("disposable database safety guard refused pg-summary-compare")?;
+            let report =
+                run_pg_candidate_comparison(&pool, args.seed, args.corpus_torrents, timeout)
+                    .await?;
+            emit_json(&report, args.out.as_deref())
         }
     }
 }

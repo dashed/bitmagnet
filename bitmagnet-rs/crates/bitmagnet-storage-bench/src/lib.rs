@@ -1,13 +1,17 @@
-//! Offline read-only snapshot storage footprint inventory and repeatable
-//! disposable-restore benchmark + deterministic smoke workload harness (#795).
+//! Offline read-only snapshot storage footprint inventory, repeatable
+//! disposable-restore benchmark + deterministic smoke workload harness (#795),
+//! and physical file-summary candidate benchmark & Pareto evaluation (#802).
 
 mod benchmark;
 mod cli;
 mod inventory;
+pub mod pg_summary_compare;
 mod reconcile;
 mod safety;
 mod schema;
 mod stats;
+pub mod summary_bench;
+pub mod summary_candidates;
 mod validation;
 mod workload;
 

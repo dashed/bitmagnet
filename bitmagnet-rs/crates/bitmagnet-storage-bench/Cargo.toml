@@ -20,6 +20,7 @@ bitmagnet-dht-crawler = { path = "../bitmagnet-dht-crawler" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
+bitmagnet-storage-opt = { path = "../bitmagnet-storage-opt" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap.workspace = true
 fastrand.workspace = true
@@ -37,6 +38,7 @@ url.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 tempfile = "3"
 
 [lints]
