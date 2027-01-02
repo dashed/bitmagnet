@@ -1426,13 +1426,15 @@ failed before.
 
 Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
 fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
-`src/stage_places.rs` divides it with `bitmagnet-stage-places`, for stages that need
-places in the proportions 1 : 2 : 4. Those are the proportions of Go's numbers, not
-measured ones. The answer is the split in whole places with the fastest brake, and the
-smallest of those. So a place that would not help stays unused.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, using the measured
+steady-state `work_seconds / torrents_persisted` proportions `2,784 : 236 : 1,569`
+(~60.7% : 5.1% : 34.2%, `4,589` slot-seconds per saved torrent from a 12.1-hour run of
+`25,109` persisted torrents, excluding `hand_on_seconds` and `held_back_seconds`). The
+answer is the split in whole places with the fastest brake, and the smallest of those. So
+a place that would not help stays unused.
 
-Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
-each unit of `DHT_CRAWLER_SCALING_FACTOR`.
+Without a budget each stage still gets what Go gives it (proportions 1 : 2 : 4), which is
+10, 20 and 40 places for each unit of `DHT_CRAWLER_SCALING_FACTOR`.
 
 A number for one stage replaces Go's, and the other stages keep theirs:
 `DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and

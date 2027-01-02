@@ -868,9 +868,10 @@ down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 a
 - **That the crawler reaches it.** The run that does so has steady work of equal length, and nothing goes wrong.
 
 **In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, no stage has a `most`, and
-`held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
-split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
-without a budget.
+`held` is `2,784 : 236 : 1,569` slot-seconds per saved torrent, measured as steady-state
+`work_seconds / torrents_persisted` over a 12.1-hour run (`25,109` persisted torrents, excluding hand-on and held-back
+wait time). Without a budget, `without_budget` retains Go's `1 : 2 : 4` proportions for scaling-factor parity. Numbers
+for single stages are possible only without a budget.
 
 ## Torrents that are still what was read
 
