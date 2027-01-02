@@ -1128,6 +1128,42 @@ CONTROLS = {
         ("the first pause is as long as the second", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "settlement == Settlement::Pause",
          ("pause::seconds(pauses)", "pause::seconds(pauses.saturating_add(1))")),
+        ("a processed row is accepted as waiting", "only_pending_or_retry_rows_can_be_claimed",
+         "waiting == expected",
+         ("QueueJobStatus::Processed | QueueJobStatus::Failed => None,",
+          "QueueJobStatus::Processed => Some(Self::Pending),\n            QueueJobStatus::Failed => None,")),
+        ("a refused batch enqueue is settled as processed",
+         "every_handler_outcome_for_both_workers_chooses_a_legal_settlement",
+         "settlement == expected",
+         ("Self::Complete | Self::Split | Self::BatchEnqueued => Said::Done,\n"
+          "            Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,",
+          "Self::Complete | Self::Split | Self::BatchEnqueued | Self::BatchRefused => Said::Done,\n"
+          "            Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,")),
+        ("a handler timeout is left unchanged instead of retried",
+         "every_handler_outcome_for_both_workers_chooses_a_legal_settlement",
+         "settlement == expected",
+         ("Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,\n"
+          "            Self::FailNow => Said::Never,\n"
+          "            Self::Abstain => Said::Leave,",
+          "Self::BatchRefused | Self::Fail | Self::Panicked => Said::Again,\n"
+          "            Self::FailNow => Said::Never,\n"
+          "            Self::Abstain | Self::TimedOut => Said::Leave,")),
+        ("a handler panic is settled as processed",
+         "every_handler_outcome_for_both_workers_chooses_a_legal_settlement",
+         "settlement == expected",
+         ("Self::Complete | Self::Split | Self::BatchEnqueued => Said::Done,\n"
+          "            Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,",
+          "Self::Complete | Self::Split | Self::BatchEnqueued | Self::Panicked => Said::Done,\n"
+          "            Self::BatchRefused | Self::Fail | Self::TimedOut => Said::Again,")),
+        ("a split is settled as failed instead of processed",
+         "every_handler_outcome_for_both_workers_chooses_a_legal_settlement",
+         "settlement == expected",
+         ("Self::Complete | Self::Split | Self::BatchEnqueued => Said::Done,\n"
+          "            Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,\n"
+          "            Self::FailNow => Said::Never,",
+          "Self::Complete | Self::BatchEnqueued => Said::Done,\n"
+          "            Self::BatchRefused | Self::Fail | Self::TimedOut | Self::Panicked => Said::Again,\n"
+          "            Self::Split | Self::FailNow => Said::Never,")),
     ],
     PAUSE: [
         ("there is no pause", "a_pause_takes_ten_minutes_to_a_day", "TEN_MINUTES <= pause && pause <= A_DAY",
@@ -1273,6 +1309,11 @@ CONTROLS = {
          "the worker may report processed iff held.end committed a Processed settlement on an active claim",
          ("        Settlement::Unchanged | Settlement::Pause { .. } => SettledOutcome::Abstained(payload),",
           "        Settlement::Unchanged | Settlement::Pause { .. } => SettledOutcome::Processed(payload),")),
+        ("an abstained job reports the incremented retry count",
+         "abstained_settlement_preserves_stored_retries_and_settled_reports_run_retries",
+         "an abstained job must report its unchanged stored retry count",
+         ("            Self::Abstained(_) => stored_retries,",
+          "            Self::Abstained(_) => active_retries,")),
     ],
     RACER: [
         ("no connection is kept for second statements",

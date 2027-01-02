@@ -102,5 +102,6 @@ edits = [
 caught_by = [
   { program = "queue_unit", test = "claim::tests::claim_work_reporting_path_distinguishes_committed_from_timeout_cancel_and_lost_commit_reply", message = "lost commit reply must never report completion" },
   { program = "queue_pg", test = "claim_reporting::lost_commit_reply_never_reports_processed", message = "lost commit reply must never report completion" },
+  { program = "queue_pg", test = "claim_reporting::batch_worker_lost_commit_reply_and_timeout_report_exact_outcome_and_atomic_state", message = "lost commit reply must never report completion" },
   { program = "worker", driver = "three_silences_at_the_commit", ends = "diverges", at = "polls" },
 ]

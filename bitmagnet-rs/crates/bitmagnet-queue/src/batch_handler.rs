@@ -31,7 +31,7 @@ impl BatchReport {
     /// How many jobs are planned.
     #[must_use]
     pub fn jobs(&self) -> u64 {
-        self.child_jobs + u64::from(self.continued)
+        self.child_jobs.saturating_add(u64::from(self.continued))
     }
 }
 
