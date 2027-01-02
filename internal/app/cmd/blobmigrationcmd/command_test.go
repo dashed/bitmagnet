@@ -83,9 +83,21 @@ func validCleanupGateInput(t *testing.T) (cleanupGateInput, consistency.Verifica
 		},
 		rawVerificationRecord: encoded,
 		validationCtx:         vctx,
-		flags:                 search.FeatureFlags{DropCompatibleReads: true},
-		confirmFlag:           true,
-		allowFinalRetirement:  true,
+		dbCompatibility: consistency.ObservedDatabaseState{
+			Record: &consistency.CompatibilityRecord{
+				RecordVersion:      consistency.CompatibilityRecordVersion,
+				Generation:         consistency.GenerationBlobOnlyFence,
+				Stage:              consistency.StageFinalValidation,
+				WritersDrained:     true,
+				PeakOverlapChecked: true,
+				BackupVerified:     true,
+				UpdatedAt:          now.Add(-1 * time.Minute),
+			},
+			TorrentFilesExists: true,
+		},
+		flags:                search.FeatureFlags{DropCompatibleReads: true},
+		confirmFlag:          true,
+		allowFinalRetirement: true,
 	}, rec
 }
 
@@ -102,8 +114,23 @@ func TestEvaluateCleanupGates(t *testing.T) {
 		assertGatePassed(t, gates, "3 valid without blob")
 		assertGatePassed(t, gates, "Full parity verification record valid")
 		assertGatePassed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is true")
+		assertGatePassed(t, gates, "Database compatibility generation 2 (stage=final_validation) ready for retirement")
 		assertGatePassed(t, gates, "--confirm flag provided")
 		assertGatePassed(t, gates, "Final torrent_files retirement enabled")
+	})
+
+	t.Run("local flag alone cannot authorize retirement without database compatibility generation", func(t *testing.T) {
+		t.Parallel()
+
+		in, _ := validCleanupGateInput(t)
+		in.dbCompatibility = consistency.ObservedDatabaseState{
+			Record:             nil,
+			TorrentFilesExists: true,
+		}
+		gates, ok := evaluateCleanupGates(in)
+		assert.False(t, ok)
+		assertGatePassed(t, gates, "SEARCH_FEATURES_DROP_COMPATIBLE_READS is true")
+		assertGateFailed(t, gates, "local flags alone cannot authorize retirement")
 	})
 
 	t.Run("keeps final retirement disabled by default even when all prerequisite gates pass", func(t *testing.T) {

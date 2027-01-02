@@ -35,6 +35,7 @@ pub struct Catalog {
     time_limit: Duration,
     lists: Rooms,
     counts: Rooms,
+    allow_legacy_fallback: bool,
 }
 
 /// A tag, and how many torrents have it.
@@ -63,7 +64,15 @@ impl Catalog {
             time_limit,
             lists: Rooms::for_lists(),
             counts: Rooms::for_counts(),
+            allow_legacy_fallback: true,
         }
+    }
+
+    /// Enforce drop-compatible blob-only reads (no `torrent_files` fallback even while the table exists).
+    #[must_use]
+    pub const fn with_drop_compatible_reads(mut self, enabled: bool) -> Self {
+        self.allow_legacy_fallback = !enabled;
+        self
     }
 
     /// All about one torrent but for its files, or nothing if there is no such torrent.
@@ -94,7 +103,7 @@ impl Catalog {
         let began = Instant::now();
         let room = self.lists.one(began + self.time_limit / 4).await?;
         let reader = Reader::until(&self.pool, began + self.time_limit);
-        stored_files::read(room, reader, info_hash, take).await
+        stored_files::read(room, reader, info_hash, self.allow_legacy_fallback, take).await
     }
 
     /// The ten tags that most torrents have, of those that start with `prefix` and are not in

@@ -1474,3 +1474,307 @@ test known_limit_a_late_commit_for_real {
     disabled_every = 0;
     expect = invariant(State::the_watermark_is_true);
 }
+
+// --- Retirement-era reconciliation, fence-and-rebuild, and compatibility generation (#801) ---
+//
+// Proves that a recent watermark alone is insufficient across:
+//   - long-running transactions older than follower lag (late MVCC commits)
+//   - delete/recreate sequences
+//   - pruned tombstones in `deleted_torrents`
+//   - content-only updates (changes to `content` that do not bump `torrents`/`torrent_contents`)
+//   - interrupted Parquet/Tantivy compaction
+//   - stale compatibility generations (DB generation moved ahead of follower)
+//
+// Each drift class either requires periodic reconciliation of committed state (late commits,
+// delete/recreate, content-only updates) or a fence-and-rebuild (pruned tombstones, interrupted
+// compaction, stale compatibility generation) before the follower may treat a recent watermark
+// as consistent.
+
+type FollowMode =
+    | ReconcileAndFence
+    | TrustWatermarkLateCommit
+    | TrustWatermarkContentChange
+    | TrustWatermarkPrunedTombstone
+    | TrustWatermarkInterruptedCompaction
+    | TrustWatermarkStaleGeneration
+    | NeverReconciles
+
+struct RetirementFollowState {
+    db_generation: 1..=2,
+    follower_generation: 1..=2,
+    watermark_recent: Bool,
+    late_commit_missed: Bool,
+    delete_recreate_drift: Bool,
+    pruned_tombstone_missed: Bool,
+    content_only_missed: Bool,
+    compaction_interrupted: Bool,
+    fenced: Bool,
+    served_stale_as_current: Bool,
+    faults_injected: 0..=2,
+}
+
+impl RetirementFollowState {
+    action init() -> RetirementFollowState {
+        RetirementFollowState {
+            db_generation: 1,
+            follower_generation: 1,
+            watermark_recent: true,
+            late_commit_missed: false,
+            delete_recreate_drift: false,
+            pruned_tombstone_missed: false,
+            content_only_missed: false,
+            compaction_interrupted: false,
+            fenced: false,
+            served_stale_as_current: false,
+            faults_injected: 0,
+        }
+    }
+
+    fn needs_fence_rebuild(self) -> Bool {
+        self.db_generation != self.follower_generation
+        || self.pruned_tombstone_missed
+        || self.compaction_interrupted
+    }
+
+    fn needs_reconcile(self) -> Bool {
+        self.late_commit_missed
+        || self.delete_recreate_drift
+        || self.content_only_missed
+    }
+
+    fn has_any_drift(self) -> Bool {
+        self.needs_fence_rebuild() || self.needs_reconcile()
+    }
+
+    // Long-running transaction older than follower lag commits behind the watermark.
+    action late_mvcc_commit(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && !self.late_commit_missed;
+        Self {
+            ..self,
+            late_commit_missed: true,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // Torrent deleted and recreated across windows, leaving stale/missing index state until reconciled.
+    action delete_and_recreate(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && !self.delete_recreate_drift;
+        Self {
+            ..self,
+            delete_recreate_drift: true,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // Tombstone pruned in `deleted_torrents` before follower observed it; requires fence-and-rebuild.
+    action prune_tombstone(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && !self.pruned_tombstone_missed;
+        Self {
+            ..self,
+            pruned_tombstone_missed: true,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // `content` table changes (e.g. title update) without touching `torrents`/`torrent_contents`.
+    action content_only_update(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && !self.content_only_missed;
+        Self {
+            ..self,
+            content_only_missed: true,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // Compaction interrupted mid-flight; requires fence-and-rebuild before claiming consistency.
+    action interrupt_compaction(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && !self.compaction_interrupted;
+        Self {
+            ..self,
+            compaction_interrupted: true,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // Database advances compatibility generation (e.g., Gen 1 -> Gen 2/3) ahead of follower.
+    action advance_db_generation(self) -> RetirementFollowState {
+        require self.faults_injected < 2 && self.db_generation == 1;
+        Self {
+            ..self,
+            db_generation: 2,
+            faults_injected: self.faults_injected + 1,
+        }
+    }
+
+    // Follower ticks using only its recent watermark.
+    // Safe design refuses to certify consistency (fences or awaits reconcile); bug modes trust
+    // the recent watermark despite an unhealed failure mode.
+    action tick_watermark_only(self, mode: FollowMode) -> RetirementFollowState {
+        require self.watermark_recent && !self.fenced;
+        let bug_late = mode == TrustWatermarkLateCommit && self.late_commit_missed;
+        let bug_content = mode == TrustWatermarkContentChange && self.content_only_missed;
+        let bug_pruned = mode == TrustWatermarkPrunedTombstone && self.pruned_tombstone_missed;
+        let bug_compact =
+            mode == TrustWatermarkInterruptedCompaction && self.compaction_interrupted;
+        let bug_gen =
+            mode == TrustWatermarkStaleGeneration
+            && self.db_generation != self.follower_generation;
+        if bug_late || bug_content || bug_pruned || bug_compact || bug_gen {
+            Self {
+                ..self,
+                served_stale_as_current: true,
+            }
+        } else if self.needs_fence_rebuild() {
+            // Safe design fences the follower immediately on hard drift / stale generation.
+            Self {
+                ..self,
+                fenced: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    // Periodic reconciliation sweep compares committed PostgreSQL rows against the index,
+    // healing late MVCC commits, delete/recreate drift, and content-only metadata updates.
+    action reconcile_committed(self) -> RetirementFollowState {
+        require self.needs_reconcile() && !self.needs_fence_rebuild();
+        Self {
+            ..self,
+            late_commit_missed: false,
+            delete_recreate_drift: false,
+            content_only_missed: false,
+        }
+    }
+
+    // Fence and full rebuild: upgrades follower compatibility generation and rebuilds from
+    // committed PostgreSQL state, clearing pruned-tombstone, compaction, and generation drift.
+    action fence_and_rebuild(self) -> RetirementFollowState {
+        require self.needs_fence_rebuild();
+        Self {
+            ..self,
+            follower_generation: self.db_generation,
+            late_commit_missed: false,
+            delete_recreate_drift: false,
+            pruned_tombstone_missed: false,
+            content_only_missed: false,
+            compaction_interrupted: false,
+            fenced: false,
+            watermark_recent: true,
+        }
+    }
+
+    action next_with(self, mode: FollowMode) -> RetirementFollowState {
+        any {
+            self.late_mvcc_commit(),
+            self.delete_and_recreate(),
+            self.prune_tombstone(),
+            self.content_only_update(),
+            self.interrupt_compaction(),
+            self.advance_db_generation(),
+            self.tick_watermark_only(mode),
+            self.reconcile_committed(),
+            self.fence_and_rebuild(),
+        }
+    }
+
+    action next_safe(self) -> RetirementFollowState {
+        self.next_with(ReconcileAndFence)
+    }
+
+    action next_bug_late_commit(self) -> RetirementFollowState {
+        self.next_with(TrustWatermarkLateCommit)
+    }
+
+    action next_bug_content_change(self) -> RetirementFollowState {
+        self.next_with(TrustWatermarkContentChange)
+    }
+
+    action next_bug_pruned_tombstone(self) -> RetirementFollowState {
+        self.next_with(TrustWatermarkPrunedTombstone)
+    }
+
+    action next_bug_interrupted_compaction(self) -> RetirementFollowState {
+        self.next_with(TrustWatermarkInterruptedCompaction)
+    }
+
+    action next_bug_stale_generation(self) -> RetirementFollowState {
+        self.next_with(TrustWatermarkStaleGeneration)
+    }
+
+    action next_never_reconciles(self) -> RetirementFollowState {
+        any {
+            self.late_mvcc_commit(),
+            self.delete_and_recreate(),
+            self.prune_tombstone(),
+            self.content_only_update(),
+            self.interrupt_compaction(),
+            self.advance_db_generation(),
+            self.tick_watermark_only(NeverReconciles),
+        }
+    }
+
+    fn no_stale_serve_on_recent_watermark(self) -> Bool {
+        !self.served_stale_as_current
+    }
+
+    fn eventually_consistent() -> Temporal {
+        eventually(
+            always(
+                fn(s: RetirementFollowState) {
+                    !s.has_any_drift() && !s.fenced && !s.served_stale_as_current
+                }
+            )
+        )
+    }
+}
+
+model retirement_reconcile_and_fence {
+    ..pages;
+    init = RetirementFollowState::init;
+    next = RetirementFollowState::next_safe;
+    invariants = [RetirementFollowState::no_stale_serve_on_recent_watermark];
+    step_properties = [];
+    properties = [RetirementFollowState::eventually_consistent];
+    fairness = [
+        weakly_fair(fn(s: RetirementFollowState) { s.reconcile_committed() }),
+        weakly_fair(fn(s: RetirementFollowState) { s.fence_and_rebuild() }),
+    ];
+    deadlock = false;
+}
+
+model bug_recent_watermark_ignores_late_commit {
+    ..retirement_reconcile_and_fence;
+    next = RetirementFollowState::next_bug_late_commit;
+    properties = [];
+    fairness = [];
+    expect = invariant(RetirementFollowState::no_stale_serve_on_recent_watermark);
+}
+
+model bug_recent_watermark_ignores_content_change {
+    ..bug_recent_watermark_ignores_late_commit;
+    next = RetirementFollowState::next_bug_content_change;
+}
+
+model bug_recent_watermark_ignores_pruned_tombstone {
+    ..bug_recent_watermark_ignores_late_commit;
+    next = RetirementFollowState::next_bug_pruned_tombstone;
+}
+
+model bug_recent_watermark_ignores_interrupted_compaction {
+    ..bug_recent_watermark_ignores_late_commit;
+    next = RetirementFollowState::next_bug_interrupted_compaction;
+}
+
+model bug_recent_watermark_ignores_stale_generation {
+    ..bug_recent_watermark_ignores_late_commit;
+    next = RetirementFollowState::next_bug_stale_generation;
+}
+
+model bug_never_reconciles_or_rebuilds {
+    ..retirement_reconcile_and_fence;
+    next = RetirementFollowState::next_never_reconciles;
+    invariants = [];
+    fairness = [];
+    expect = property(RetirementFollowState::eventually_consistent);
+}

@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_db::{PgPool, Racer};
+use bitmagnet_db::{
+    admit_compatibility_generation, BinaryCompatibility, CompatibilityError, CompatibilityRecord,
+    PgPool, Racer,
+};
 use bitmagnet_search_query::{SearchBuildConfig, SearchResult};
 use bitmagnet_search_serve::{
     gate, spawn_health_poller_with_metrics, Client, Composer, ComposerConfig, Disabled,
@@ -109,6 +112,29 @@ impl Service {
         metrics: Arc<PathsearchMetrics>,
     ) -> std::result::Result<Self, StartError> {
         Self::open(pool, settings.wiring()?, metrics)
+    }
+
+    /// Verify that this server's local search flags are compatible with PostgreSQL's
+    /// database-visible `torrent_files` compatibility generation.
+    ///
+    /// Fails closed when the database is at Gen 2 (`blob_only`/`final_validation`) or
+    /// Gen 3 (`retired`) and an ignored or stale local flag still leaves
+    /// `file_extensions_jsonb` disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompatibilityError`] if the database generation is newer than this binary
+    /// supports, inconsistent with table presence, or forbids legacy `torrent_files` access.
+    pub async fn admit_compatibility(
+        pool: &PgPool,
+        settings: &Settings,
+    ) -> std::result::Result<CompatibilityRecord, CompatibilityError> {
+        let drop_compatible = settings
+            .wiring()
+            .map(|w| w.rules.build.file_extensions_jsonb)
+            .unwrap_or(false);
+        let binary = BinaryCompatibility::retired_ready("bitmagnet-service", drop_compatible, true);
+        admit_compatibility_generation(pool, &binary).await
     }
 
     /// How long one search may take.

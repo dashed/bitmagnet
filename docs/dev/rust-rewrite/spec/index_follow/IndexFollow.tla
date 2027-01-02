@@ -37,26 +37,40 @@ AllPages == {<<w, p>> : w \in Windows, p \in 1..MostPages}
 \* has listed. A power cut can keep a file and lose its entry in the list.
 MostLeft == 2
 
-VARIABLES loop, window, page, indexed, saved, known, readable, broken, left
-vars == <<loop, window, page, indexed, saved, known, readable, broken, left>>
+VARIABLES loop, window, page, indexed, saved, known, readable, broken, left, reconcile
+vars == <<loop, window, page, indexed, saved, known, readable, broken, left, reconcile>>
 files == <<indexed, saved, readable>>
+
+DefaultReconcile == [
+    dbGen |-> 1,
+    followerGen |-> 1,
+    lateCommit |-> FALSE,
+    deleteRecreate |-> FALSE,
+    prunedTombstone |-> FALSE,
+    contentDrift |-> FALSE,
+    compactionBroken |-> FALSE,
+    fenced |-> FALSE,
+    servedStale |-> FALSE,
+    faults |-> 0
+]
 
 Init ==
     /\ loop = "waiting" /\ window = 0 /\ page = 0
     /\ indexed = {} /\ saved = 0 /\ known = 0
     /\ readable = TRUE /\ broken = FALSE
     /\ left = [listed |-> FALSE, unlisted |-> 0]
+    /\ reconcile = DefaultReconcile
 
 ---------------------------------------------------------------------------
 \* The outside world
 
-Break == ~broken /\ broken' = TRUE /\ UNCHANGED <<loop, window, page, files, known, left>>
-Repair == broken /\ broken' = FALSE /\ UNCHANGED <<loop, window, page, files, known, left>>
+Break == ~broken /\ broken' = TRUE /\ UNCHANGED <<loop, window, page, files, known, left, reconcile>>
+Repair == broken /\ broken' = FALSE /\ UNCHANGED <<loop, window, page, files, known, left, reconcile>>
 
 Ends ==
     /\ loop # "down"
     /\ loop' = "down" /\ window' = 0 /\ page' = 0
-    /\ UNCHANGED <<files, known, broken>>
+    /\ UNCHANGED <<files, known, broken, reconcile>>
 
 Kill ==
     /\ Ends
@@ -72,13 +86,13 @@ PowerCut ==
 Spoil ==
     /\ loop = "down" /\ readable
     /\ readable' = FALSE
-    /\ UNCHANGED <<loop, window, page, indexed, saved, known, broken, left>>
+    /\ UNCHANGED <<loop, window, page, indexed, saved, known, broken, left, reconcile>>
 
 \* An operator writes an older time into the file, and the changes since then run again.
 Rewind(w) ==
     /\ loop = "down" /\ w <= saved
     /\ saved' = w /\ readable' = TRUE
-    /\ UNCHANGED <<loop, window, page, indexed, known, broken, left>>
+    /\ UNCHANGED <<loop, window, page, indexed, known, broken, left, reconcile>>
 
 ---------------------------------------------------------------------------
 \* The loop
@@ -93,51 +107,51 @@ Start ==
     /\ loop = "down" /\ readable
     /\ loop' = "waiting" /\ known' = saved
     /\ CleanUp(left)
-    /\ UNCHANGED <<window, page, files, broken>>
+    /\ UNCHANGED <<window, page, files, broken, reconcile>>
 
 \* The code refuses to start with a file that it cannot read. Before, it did this.
 StartAtThePresent ==
     /\ SkipsSpoiled /\ loop = "down" /\ ~readable
     /\ loop' = "waiting" /\ known' = Len(Pages) /\ saved' = Len(Pages) /\ readable' = TRUE
     /\ CleanUp(left)
-    /\ UNCHANGED <<window, page, indexed, broken>>
+    /\ UNCHANGED <<window, page, indexed, broken, reconcile>>
 
 Open ==
     /\ loop = "waiting" /\ known < Len(Pages)
     /\ loop' = "reading" /\ window' = known + 1 /\ page' = 0
     /\ saved' = IF SavesFirst THEN known + 1 ELSE saved
-    /\ UNCHANGED <<indexed, known, readable, broken, left>>
+    /\ UNCHANGED <<indexed, known, readable, broken, left, reconcile>>
 
 Refused == PageLimit > 0 /\ Pages[window] > PageLimit
 
 ReadPage ==
     /\ loop = "reading" /\ ~broken /\ ~Refused /\ page < Pages[window]
     /\ loop' = "applying"
-    /\ UNCHANGED <<window, page, files, known, broken, left>>
+    /\ UNCHANGED <<window, page, files, known, broken, left, reconcile>>
 
 ReadNoMore ==
     /\ loop = "reading" /\ ~broken /\ ~Refused /\ page = Pages[window]
     /\ loop' = "saving"
-    /\ UNCHANGED <<window, page, files, known, broken, left>>
+    /\ UNCHANGED <<window, page, files, known, broken, left, reconcile>>
 
 Commit ==
     /\ loop = "applying" /\ ~broken
     /\ loop' = "reading" /\ page' = page + 1
     /\ indexed' = indexed \cup {<<window, page + 1>>}
-    /\ UNCHANGED <<window, saved, readable, known, broken, left>>
+    /\ UNCHANGED <<window, saved, readable, known, broken, left, reconcile>>
 
 Save ==
     /\ loop = "saving" /\ ~broken
     /\ loop' = "waiting" /\ saved' = window /\ known' = window
     /\ window' = 0 /\ page' = 0
-    /\ UNCHANGED <<indexed, readable, broken, left>>
+    /\ UNCHANGED <<indexed, readable, broken, left, reconcile>>
 
 \* An error ends the tick. The next one opens the same window again.
 EndTick ==
     /\ window' = 0 /\ page' = 0
     /\ IF GoesOn THEN loop' = "waiting" /\ saved' = window /\ known' = window
                  ELSE loop' = "waiting" /\ UNCHANGED <<saved, known>>
-    /\ UNCHANGED <<readable, broken>>
+    /\ UNCHANGED <<readable, broken, reconcile>>
 
 Refuse == loop = "reading" /\ ~broken /\ Refused /\ EndTick /\ UNCHANGED <<indexed, left>>
 ReadFails == loop = "reading" /\ broken /\ EndTick /\ UNCHANGED <<indexed, left>>
@@ -161,7 +175,7 @@ SaveUnanswered ==
     /\ loop = "saving" /\ broken
     /\ loop' = "waiting" /\ saved' = window
     /\ window' = 0 /\ page' = 0
-    /\ UNCHANGED <<indexed, readable, known, broken, left>>
+    /\ UNCHANGED <<indexed, readable, known, broken, left, reconcile>>
 
 ---------------------------------------------------------------------------
 LoopStep ==
@@ -197,4 +211,139 @@ SavedIsNotBehind == loop # "down" => known <= saved
 
 \* When the dependencies work again and the process stays up, the backlog ends.
 Drains == <>[](~broken /\ loop # "down") => <>(saved = Len(Pages))
+
+---------------------------------------------------------------------------
+\* Retirement-era reconciliation, fence-and-rebuild, and compatibility generation (#801).
+\* Preserves all existing LoopStep / Spec / IndexFollowTrace configs untouched while
+\* verifying that a recent watermark alone is insufficient across late MVCC commits,
+\* delete/recreate, pruned tombstones, content-only updates, interrupted compaction,
+\* and stale compatibility generations.
+
+NeedsFenceRebuild ==
+    \/ reconcile.dbGen # reconcile.followerGen
+    \/ reconcile.prunedTombstone
+    \/ reconcile.compactionBroken
+
+NeedsReconcile ==
+    \/ reconcile.lateCommit
+    \/ reconcile.deleteRecreate
+    \/ reconcile.contentDrift
+
+HasAnyDrift == NeedsFenceRebuild \/ NeedsReconcile
+
+baseVars == <<loop, window, page, indexed, saved, known, readable, broken, left>>
+
+InjectLateCommit ==
+    /\ reconcile.faults < 2 /\ ~reconcile.lateCommit
+    /\ reconcile' = [reconcile EXCEPT !.lateCommit = TRUE, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+InjectDeleteRecreate ==
+    /\ reconcile.faults < 2 /\ ~reconcile.deleteRecreate
+    /\ reconcile' = [reconcile EXCEPT !.deleteRecreate = TRUE, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+InjectPrunedTombstone ==
+    /\ reconcile.faults < 2 /\ ~reconcile.prunedTombstone
+    /\ reconcile' = [reconcile EXCEPT !.prunedTombstone = TRUE, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+InjectContentDrift ==
+    /\ reconcile.faults < 2 /\ ~reconcile.contentDrift
+    /\ reconcile' = [reconcile EXCEPT !.contentDrift = TRUE, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+InjectInterruptedCompaction ==
+    /\ reconcile.faults < 2 /\ ~reconcile.compactionBroken
+    /\ reconcile' = [reconcile EXCEPT !.compactionBroken = TRUE, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+InjectGenerationBump ==
+    /\ reconcile.faults < 2 /\ reconcile.dbGen = 1
+    /\ reconcile' = [reconcile EXCEPT !.dbGen = 2, !.faults = @ + 1]
+    /\ UNCHANGED baseVars
+
+TickWatermarkOnly(mode) ==
+    /\ ~reconcile.fenced
+    /\ IF (mode = "LateCommit" /\ reconcile.lateCommit)
+          \/ (mode = "ContentChange" /\ reconcile.contentDrift)
+          \/ (mode = "PrunedTombstone" /\ reconcile.prunedTombstone)
+          \/ (mode = "InterruptedCompaction" /\ reconcile.compactionBroken)
+          \/ (mode = "StaleGeneration" /\ reconcile.dbGen # reconcile.followerGen)
+       THEN reconcile' = [reconcile EXCEPT !.servedStale = TRUE]
+       ELSE IF NeedsFenceRebuild
+            THEN reconcile' = [reconcile EXCEPT !.fenced = TRUE]
+            ELSE UNCHANGED reconcile
+    /\ UNCHANGED baseVars
+
+ReconcileCommitted ==
+    /\ NeedsReconcile /\ ~NeedsFenceRebuild
+    /\ reconcile' = [reconcile EXCEPT
+        !.lateCommit = FALSE,
+        !.deleteRecreate = FALSE,
+        !.contentDrift = FALSE]
+    /\ UNCHANGED baseVars
+
+FenceAndRebuild ==
+    /\ NeedsFenceRebuild
+    /\ reconcile' = [reconcile EXCEPT
+        !.followerGen = reconcile.dbGen,
+        !.lateCommit = FALSE,
+        !.deleteRecreate = FALSE,
+        !.prunedTombstone = FALSE,
+        !.contentDrift = FALSE,
+        !.compactionBroken = FALSE,
+        !.fenced = FALSE]
+    /\ UNCHANGED baseVars
+
+RetirementFaults ==
+    \/ InjectLateCommit
+    \/ InjectDeleteRecreate
+    \/ InjectPrunedTombstone
+    \/ InjectContentDrift
+    \/ InjectInterruptedCompaction
+    \/ InjectGenerationBump
+
+RetirementNext(mode) ==
+    \/ RetirementFaults
+    \/ TickWatermarkOnly(mode)
+    \/ ReconcileCommitted
+    \/ FenceAndRebuild
+
+RetirementNextNoReconcile ==
+    \/ RetirementFaults
+    \/ TickWatermarkOnly("Safe")
+
+RetirementSpec ==
+    /\ Init
+    /\ [][RetirementNext("Safe")]_vars
+    /\ WF_vars(ReconcileCommitted)
+    /\ WF_vars(FenceAndRebuild)
+
+BugLateCommitWatermarkOnlySpec ==
+    /\ Init
+    /\ [][RetirementNext("LateCommit")]_vars
+
+BugContentChangeWatermarkOnlySpec ==
+    /\ Init
+    /\ [][RetirementNext("ContentChange")]_vars
+
+BugPrunedTombstoneWatermarkOnlySpec ==
+    /\ Init
+    /\ [][RetirementNext("PrunedTombstone")]_vars
+
+BugInterruptedCompactionWatermarkOnlySpec ==
+    /\ Init
+    /\ [][RetirementNext("InterruptedCompaction")]_vars
+
+BugStaleGenerationWatermarkOnlySpec ==
+    /\ Init
+    /\ [][RetirementNext("StaleGeneration")]_vars
+
+BugNeverReconcilesSpec ==
+    /\ Init
+    /\ [][RetirementNextNoReconcile]_vars
+
+NoStaleServeOnRecentWatermark == ~reconcile.servedStale
+EventuallyConsistent == <>[](~HasAnyDrift /\ ~reconcile.fenced /\ ~reconcile.servedStale)
 =============================================================================

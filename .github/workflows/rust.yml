@@ -398,6 +398,24 @@ jobs:
       - name: Inventory storage and run deterministic smoke benchmark against disposable PostgreSQL (#795)
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-storage-bench --test storage_bench_pg -- --ignored --test-threads=1
+      - name: Rehearse torrent_files retirement lifecycle on isolated disposable PostgreSQL (#801)
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          rehearsal_db="bitmagnet_retirement_rehearsal"
+          restore_db="bitmagnet_retirement_restore"
+          admin_dsn="postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"
+          psql "$admin_dsn" -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS $rehearsal_db;" \
+            -c "CREATE DATABASE $rehearsal_db;" \
+            -c "DROP DATABASE IF EXISTS $restore_db;" \
+            -c "CREATE DATABASE $restore_db;"
+          "$(go env GOPATH)/bin/goose" -dir ../migrations postgres \
+            "postgres://postgres:postgres@localhost:5432/$rehearsal_db?sslmode=disable" up
+          "$(go env GOPATH)/bin/goose" -dir ../migrations postgres \
+            "postgres://postgres:postgres@localhost:5432/$restore_db?sslmode=disable" up
+          BITMAGNET_RETIREMENT_REHEARSAL_DSN="postgres://postgres:postgres@localhost:5432/$rehearsal_db?sslmode=disable" \
+          BITMAGNET_RETIREMENT_RESTORE_DSN="postgres://postgres:postgres@localhost:5432/$restore_db?sslmode=disable" \
+            cargo test -p bitmagnet-service --test torrent_files_retirement_pg -- --ignored --test-threads=1 --nocapture
       - name: Keep the list of the tests that ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

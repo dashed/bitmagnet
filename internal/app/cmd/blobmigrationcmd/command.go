@@ -1049,13 +1049,29 @@ func (p Params) cleanupCmdWithOptions(allowFinalRetirement bool) *cli.Command {
 					return fenceErr
 				}
 
-				gates, allPass = p.checkCleanupGatesInTx(ctx, tx, txDao, allowFinalRetirement)
+				var vctx consistency.ValidationContext
+				gates, allPass, vctx = p.checkCleanupGatesInTx(ctx, tx, txDao, allowFinalRetirement)
 				if !allPass {
 					return nil
 				}
 
 				if dropErr := tx.Exec("DROP TABLE IF EXISTS torrent_files").Error; dropErr != nil {
 					return fmt.Errorf("DROP TABLE failed: %w", dropErr)
+				}
+
+				retiredRec := consistency.CompatibilityRecord{
+					RecordVersion:      consistency.CompatibilityRecordVersion,
+					Generation:         consistency.GenerationRetired,
+					Stage:              consistency.StageRetired,
+					WritersDrained:     true,
+					PeakOverlapChecked: true,
+					BackupVerified:     true,
+					UpdatedAt:          vctx.Now,
+					SchemaVersion:      vctx.SchemaVersion,
+					Database:           vctx.Database,
+				}
+				if writeErr := consistency.WriteCompatibilityRecord(ctx.Context, tx, retiredRec); writeErr != nil {
+					return fmt.Errorf("recording retired compatibility generation: %w", writeErr)
 				}
 
 				return nil
@@ -1104,6 +1120,8 @@ type cleanupGateInput struct {
 	rawVerificationRecord string
 	validationCtx         consistency.ValidationContext
 	validationCtxErr      error
+	dbCompatibility       consistency.ObservedDatabaseState
+	dbCompatibilityErr    error
 	flags                 search.FeatureFlags
 	confirmFlag           bool
 	allowFinalRetirement  bool
@@ -1114,24 +1132,29 @@ func (Params) checkCleanupGatesInTx(
 	tx *gorm.DB,
 	d *dao.Query,
 	allowFinalRetirement bool,
-) ([]gate, bool) {
+) ([]gate, bool, consistency.ValidationContext) {
 	status, _ := getKV(ctx, d, kvKeyStatus)
 	rawRec, _ := getKV(ctx, d, kvKeyVerificationRecord)
 	eligibility, eligErr := consistency.CheckEligibility(ctx.Context, tx)
 
 	vctx, vctxErr := captureValidationContext(ctx.Context, tx)
+	dbCompat, dbCompatErr := consistency.ReadObservedDatabaseState(ctx.Context, tx)
 
-	return evaluateCleanupGates(cleanupGateInput{
+	gates, allPass := evaluateCleanupGates(cleanupGateInput{
 		status:                status,
 		eligibility:           eligibility,
 		eligibilityErr:        eligErr,
 		rawVerificationRecord: rawRec,
 		validationCtx:         vctx,
 		validationCtxErr:      vctxErr,
+		dbCompatibility:       dbCompat,
+		dbCompatibilityErr:    dbCompatErr,
 		flags:                 search.FeatureFlagsValue(),
 		confirmFlag:           ctx.Bool("confirm"),
 		allowFinalRetirement:  allowFinalRetirement,
 	})
+
+	return gates, allPass, vctx
 }
 
 func captureValidationContext(
@@ -1169,7 +1192,7 @@ func captureValidationContext(
 
 // evaluateCleanupGates is the single authoritative cleanup gate evaluator.
 func evaluateCleanupGates(in cleanupGateInput) ([]gate, bool) {
-	gates := make([]gate, 0, 6)
+	gates := make([]gate, 0, 7)
 
 	allPassed := true
 
@@ -1213,14 +1236,23 @@ func evaluateCleanupGates(in cleanupGateInput) ([]gate, bool) {
 		fail(desc)
 	}
 
-	// Gate 5: --confirm flag.
+	// Gate 5: database-visible compatibility generation is at Gen 2 (final_validation)
+	// with drained writers, peak-overlap capacity verified, and backup verified.
+	// Local flags alone cannot authorize retirement.
+	if desc, ok := evaluateCompatibilityGenerationGate(in); ok {
+		pass(desc)
+	} else {
+		fail(desc)
+	}
+
+	// Gate 6: --confirm flag.
 	if in.confirmFlag {
 		pass("--confirm flag provided")
 	} else {
 		fail("--confirm flag required for destructive operation")
 	}
 
-	// Gate 6: final retirement prerequisite interlock.
+	// Gate 7: final retirement prerequisite interlock.
 	if in.allowFinalRetirement {
 		pass("Final torrent_files retirement enabled")
 	} else {
@@ -1228,6 +1260,42 @@ func evaluateCleanupGates(in cleanupGateInput) ([]gate, bool) {
 	}
 
 	return gates, allPassed
+}
+
+func evaluateCompatibilityGenerationGate(in cleanupGateInput) (string, bool) {
+	if in.dbCompatibilityErr != nil {
+		return fmt.Sprintf("Failed to read database compatibility generation: %v", in.dbCompatibilityErr), false
+	}
+
+	eff, err := consistency.ResolveEffectiveDatabaseState(in.dbCompatibility)
+	if err != nil {
+		return err.Error(), false
+	}
+
+	if err := consistency.CanTransitionStage(eff, consistency.StageRetired, consistency.TransitionPrereqs{
+		BackfillComplete:   true,
+		FullParityVerified: true,
+		ShadowReadsPassed:  true,
+		WritersDrained:     eff.WritersDrained,
+		PeakOverlapChecked: eff.PeakOverlapChecked,
+		BackupVerified:     eff.BackupVerified,
+	}); err != nil {
+		return fmt.Sprintf(
+			"Database compatibility generation is %d (stage=%s): %v (local flags alone cannot authorize retirement)",
+			eff.Generation,
+			eff.Stage,
+			err,
+		), false
+	}
+
+	return fmt.Sprintf(
+		"Database compatibility generation %d (stage=%s) ready for retirement (writers_drained=%t, peak_overlap_checked=%t, backup_verified=%t)",
+		eff.Generation,
+		eff.Stage,
+		eff.WritersDrained,
+		eff.PeakOverlapChecked,
+		eff.BackupVerified,
+	), true
 }
 
 func evaluateVerificationRecordGate(in cleanupGateInput) (string, bool) {
