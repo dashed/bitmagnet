@@ -1,0 +1,1308 @@
+{
+  "schema_version": 1,
+  "issue": "dashed/bitmagnet#804",
+  "parent_issue": "dashed/bitmagnet#793",
+  "audited_migration_head": "00048_reprocess_batch_requests.sql",
+  "tables": [
+    "torrents",
+    "torrents_torrent_sources",
+    "torrent_contents",
+    "torrent_file_summary"
+  ],
+  "live_indexes": [
+    {
+      "name": "torrents_pkey",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["info_hash"],
+      "unique": true,
+      "constraint_kind": "primary_key",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 20,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "api_import", "api_changes", "process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["primary_key", "on_conflict_target", "fk_target", "first_save", "import", "batch_lookup", "deletion", "recovery_keyset_cursor"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs",
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs",
+        "bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs",
+        "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs",
+        "bitmagnet-rs/crates/bitmagnet-processor/src/load.rs",
+        "bitmagnet-rs/crates/bitmagnet-db/src/stream.rs",
+        "internal/dhtcrawler/persist.go"
+      ],
+      "notes": "Authoritative primary key, ON CONFLICT (info_hash) arbitrator, parent FK target for 7 child tables, and keyset backfill cursor."
+    },
+    {
+      "name": "torrents_name_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["name"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 37,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup", "rare_admin"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Wide text B-tree; supports ORDER BY torrents.name on joined torrent_contents search. Kept in conservative/balanced budgets; evaluate removal only in tight-storage budgets with explicit ORDER BY name regression."
+    },
+    {
+      "name": "torrents_size_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["size"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 38,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["rare_admin"],
+      "callers": [],
+      "notes": "Superseded by torrent_contents.size and torrent_contents_size_idx (00018). Neither Go nor Rust search filters or sorts on torrents.size."
+    },
+    {
+      "name": "torrents_created_at_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["created_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 43,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["rare_admin", "recovery"],
+      "callers": [],
+      "notes": "Append-correlated immutable timestamp; no hot served query filters/sorts torrents.created_at. Suitable for BRIN replacement."
+    },
+    {
+      "name": "torrents_files_status_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["files_status"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00002_files_status.sql",
+      "migration_line": 7,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["rare_admin", "recovery"],
+      "callers": [],
+      "notes": "4-value enum; low selectivity on common values ('single', 'multi'). Candidate for partial index WHERE files_status IN ('no_info', 'over_threshold') if admin/recovery scans need it."
+    },
+    {
+      "name": "torrents_extension_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["extension"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00002_files_status.sql",
+      "migration_line": 13,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/criteria_torrent_file_extension.go"
+      ],
+      "notes": "Required for single-file TorrentFileExtensionCriteria (torrents.extension IN (...)). Generated column is NULL for all non-single-file torrents; partial index WHERE extension IS NOT NULL eliminates NULL bloat while preserving exact index scans."
+    },
+    {
+      "name": "torrents_file_extensions_idx",
+      "table": "torrents",
+      "method": "gin",
+      "columns": ["file_extensions"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00022_blob_indexes.sql",
+      "migration_line": 4,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/criteria_torrent_file_extension.go"
+      ],
+      "notes": "Required for multi-file extension filtering under GateFileExtensionsJSONB / DropCompatibleReads (torrents.file_extensions @> '[\"ext\"]'::jsonb)."
+    },
+    {
+      "name": "torrents_info_hash_v1_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["info_hash_v1"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00023_v2_infohash.sql",
+      "migration_line": 47,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "go_legacy"],
+      "workload_roles": ["batch_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+      ],
+      "notes": "Owned by #803 (secondary identity indexes). Used by OTHER_HASH_SQL (WHERE info_hash_v1 = ANY($1))."
+    },
+    {
+      "name": "torrents_info_hash_v2_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["info_hash_v2"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00023_v2_infohash.sql",
+      "migration_line": 50,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "go_legacy"],
+      "workload_roles": ["batch_lookup", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs",
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs",
+        "internal/dhtcrawler/persist.go"
+      ],
+      "notes": "Owned by #803 (secondary identity indexes). MUST remain an ordered B-tree (cannot be HASH) because OTHER_HASH_SQL executes WHERE info_hash_v2 >= asked.hash ORDER BY info_hash_v2 LIMIT 1. Partial B-tree WHERE info_hash_v2 IS NOT NULL is compatible."
+    },
+    {
+      "name": "torrents_updated_at_info_hash_idx",
+      "table": "torrents",
+      "method": "btree",
+      "columns": ["updated_at", "info_hash"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00024_l1_l2_l3_follow_contract.sql",
+      "migration_line": 17,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "search_follower"],
+      "workload_roles": ["follower_cursor", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-db/src/changes.rs",
+        "bitmagnet-rs/crates/bitmagnet-search/src/follow.rs"
+      ],
+      "notes": "Required L1->L2/L3 incremental follower cursor index for (updated_at, info_hash) > ($3, $4) ORDER BY updated_at ASC, info_hash ASC."
+    },
+    {
+      "name": "torrents_torrent_sources_pkey",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["source", "info_hash"],
+      "unique": true,
+      "constraint_kind": "primary_key",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 57,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "api_import", "api_changes", "process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["primary_key", "on_conflict_target", "first_save", "rescrape", "import", "batch_lookup", "fk_cascade_torrent_sources"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs",
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs",
+        "bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs",
+        "internal/dhtcrawler/persist.go",
+        "internal/importer/importer.go"
+      ],
+      "notes": "Primary key enforcing source uniqueness and arbitrating ON CONFLICT (source, info_hash) and ON CONFLICT (info_hash, source). Swapping PK key order to (info_hash, source) in P3 satisfies all ON CONFLICT targets AND renders torrents_torrent_sources_info_hash_idx redundant."
+    },
+    {
+      "name": "torrents_torrent_sources_info_hash_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["info_hash"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 59,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "api_changes", "process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["fk_cascade", "batch_lookup", "deletion", "search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs",
+        "bitmagnet-rs/crates/bitmagnet-processor/src/writer_load.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/query.rs",
+        "internal/processor/save_current.go",
+        "internal/blocking/manager.go",
+        "internal/database/search/facet_torrent_source.go"
+      ],
+      "notes": "CRITICAL under current PK (source, info_hash): serves torrents ON DELETE CASCADE, deletion source locking, processor source snapshots, and search source hydration/EXISTS. Can ONLY be dropped if PK is migrated to (info_hash, source)."
+    },
+    {
+      "name": "torrents_torrent_sources_import_id_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["import_id"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 60,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_import", "go_legacy"],
+      "workload_roles": ["rare_admin"],
+      "callers": [],
+      "notes": "Full B-tree indexing NULL for >99% of rows (all DHT scrapes have import_id IS NULL). Replace with partial index WHERE import_id IS NOT NULL."
+    },
+    {
+      "name": "torrents_torrent_sources_seeders_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["seeders"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 61,
+      "blocks_hot_on_scrape": true,
+      "roles": ["dht_crawler", "go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "HIGH WRITE-AMP: zero global callers (search sorts torrent_contents.seeders; hydration aggregates max(seeders) by info_hash), yet every DHT scrape updates seeders and is blocked from PostgreSQL HOT updates."
+    },
+    {
+      "name": "torrents_torrent_sources_leechers_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["leechers"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 62,
+      "blocks_hot_on_scrape": true,
+      "roles": ["dht_crawler", "go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "HIGH WRITE-AMP: zero global callers, yet every DHT scrape updates leechers and is blocked from PostgreSQL HOT updates."
+    },
+    {
+      "name": "torrents_torrent_sources_created_at_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["created_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 63,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["rare_admin"],
+      "callers": [],
+      "notes": "Append-correlated immutable timestamp; no hot served query filters/sorts created_at. Safe to replace with BRIN or drop."
+    },
+    {
+      "name": "torrents_torrent_sources_updated_at_idx",
+      "table": "torrents_torrent_sources",
+      "method": "btree",
+      "columns": ["updated_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00004_indexes.sql",
+      "migration_line": 6,
+      "blocks_hot_on_scrape": true,
+      "roles": ["dht_crawler", "api_import", "go_legacy"],
+      "workload_roles": ["metrics"],
+      "callers": [
+        "internal/metrics/torrentmetrics/client.go"
+      ],
+      "notes": "SUBTLE HOT-UPDATE BLOCKER: used only by Go torrentMetrics dashboard (WHERE updated_at >= ...), NOT by triage or search followers. Because rescrapes update old heap rows in-place, physical correlation breaks so BRIN is UNSOUND. Dropping it (with metrics-rollup trade-off) or splitting volatile scrape state unlocks 100% HOT updates on scrape."
+    },
+    {
+      "name": "torrent_contents_pkey",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["id"],
+      "unique": true,
+      "constraint_kind": "primary_key",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 190,
+      "blocks_hot_on_scrape": false,
+      "roles": ["process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["primary_key", "on_conflict_target", "batch_lookup", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/query.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/processor/persist.go"
+      ],
+      "notes": "Primary key over generated id text, ON CONFLICT (id) target, hydration lookup key, and total-order tie-breaker."
+    },
+    {
+      "name": "torrent_contents_info_hash_content_type_content_source_conten_key",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["info_hash", "content_type", "content_source", "content_id"],
+      "unique": true,
+      "constraint_kind": "unique",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 214,
+      "blocks_hot_on_scrape": false,
+      "roles": ["process_torrent", "api_changes", "api_read", "go_legacy"],
+      "workload_roles": ["unique_constraint", "fk_cascade", "batch_lookup", "deletion", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-processor/src/load.rs",
+        "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs"
+      ],
+      "notes": "UNIQUE constraint AND the sole index leading on torrent_contents.info_hash (required for torrents ON DELETE CASCADE and processor hydration/locking)."
+    },
+    {
+      "name": "torrent_contents_content_type_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["content_type"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 221,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/facets.rs",
+        "internal/database/search/criteria_torrent_content_type.go"
+      ],
+      "notes": "Prefix of torrent_contents_content_type_updated_at_idx, but narrower leaf pages for content_type-only facet counts; prefix match alone does not prove redundancy without physical benchmark."
+    },
+    {
+      "name": "torrent_contents_content_source_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["content_source"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 222,
+      "blocks_hot_on_scrape": false,
+      "roles": ["process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["fk_cascade_metadata_sources"],
+      "callers": [],
+      "notes": "Leading column of torrent_contents_content_source_content_id_idx (which already covers metadata_sources ON DELETE CASCADE and content_source filters); kept in P1, drop candidate in P2."
+    },
+    {
+      "name": "torrent_contents_content_id_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["content_id"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 223,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["rare_admin"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"
+      ],
+      "notes": "CanonicalIdentifier queries (content_source, content_id) via composite index; ContentCollection only checks content_id IS NOT NULL. Partial WHERE content_id IS NOT NULL or drop candidate in P2."
+    },
+    {
+      "name": "torrent_contents_content_source_content_id_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["content_source", "content_id"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 224,
+      "blocks_hot_on_scrape": false,
+      "roles": ["process_torrent", "api_read", "go_legacy"],
+      "workload_roles": ["fk_cascade", "search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/criteria_content_identifier.go"
+      ],
+      "notes": "Serves CanonicalIdentifier lookups (source + id) and supports content / metadata_sources ON DELETE CASCADE."
+    },
+    {
+      "name": "torrent_contents_video_resolution_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["video_resolution"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 230,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/facets.rs"
+      ],
+      "notes": "Video resolution facet/filter. Partial WHERE video_resolution IS NOT NULL possible if IS NULL filter uses seq/content_type scan; kept full when IS NULL facet bucket is supported."
+    },
+    {
+      "name": "torrent_contents_video_source_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["video_source"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 231,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/facets.rs"
+      ],
+      "notes": "Video source facet/filter."
+    },
+    {
+      "name": "torrent_contents_video_codec_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["video_codec"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 232,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/facets.rs"
+      ],
+      "notes": "Video codec facet/filter."
+    },
+    {
+      "name": "torrent_contents_video_modifier_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["video_modifier"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 233,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/facets.rs"
+      ],
+      "notes": "Overwhelmingly NULL (>95% of rows). Partial index WHERE video_modifier IS NOT NULL serves VideoModifierIn at tiny size."
+    },
+    {
+      "name": "torrent_contents_video_3d_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["video_3d"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 234,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs"
+      ],
+      "notes": "Overwhelmingly NULL (>99% of rows). Partial index WHERE video_3d IS NOT NULL serves Video3DIn at <1% of current size."
+    },
+    {
+      "name": "torrent_contents_release_group_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["release_group"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00001_init.sql",
+      "migration_line": 235,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "Zero filter or sort callers in Go or Rust (projected only and tokenized into tsv)."
+    },
+    {
+      "name": "torrent_contents_updated_at_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["updated_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00004_indexes.sql",
+      "migration_line": 4,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "search_follower", "go_legacy"],
+      "workload_roles": ["follower_cursor", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-db/src/changes.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Required follower cursor index for CONTENTS_SQL and ORDER BY updated_at. Upgrading to composite (updated_at, info_hash) in P2 eliminates tie-break sorts."
+    },
+    {
+      "name": "torrent_contents_content_type_updated_at_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["content_type", "updated_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00004_indexes.sql",
+      "migration_line": 5,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter", "ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Supports content_type filtered updated_at ordering."
+    },
+    {
+      "name": "torrent_contents_content_type_tsv_idx",
+      "table": "torrent_contents",
+      "method": "gin",
+      "columns": ["content_type", "tsv"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00011_indexes.sql",
+      "migration_line": 10,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/query.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/newest.rs",
+        "internal/database/search/search_torrent_content.go"
+      ],
+      "notes": "Required PostgreSQL full-text search GIN index (coordinated with #805)."
+    },
+    {
+      "name": "torrent_contents_content_type_languages_idx",
+      "table": "torrent_contents",
+      "method": "gin",
+      "columns": ["content_type", "languages"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00011_indexes.sql",
+      "migration_line": 11,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/facet_torrent_content_language.go"
+      ],
+      "notes": "Required GIN index for torrent_contents.languages ?| array[...] language filtering."
+    },
+    {
+      "name": "torrent_contents_seeders_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["seeders"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00017_ordering_fields.sql",
+      "migration_line": 12,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "Superseded by torrent_contents_seeders_coalesce_idx (00018): both Go and Rust order strictly by coalesce(torrent_contents.seeders, -1), never bare seeders."
+    },
+    {
+      "name": "torrent_contents_leechers_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["leechers"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00017_ordering_fields.sql",
+      "migration_line": 13,
+      "blocks_hot_on_scrape": false,
+      "roles": ["go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "Superseded by torrent_contents_leechers_coalesce_idx (00018): both Go and Rust order strictly by coalesce(torrent_contents.leechers, -1), never bare leechers."
+    },
+    {
+      "name": "torrent_contents_published_at_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["published_at"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00017_ordering_fields.sql",
+      "migration_line": 14,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup", "search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/newest.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Required default browse order (published_at DESC), Torznab newest race (Way::ByDate), and PublishedAt range filter."
+    },
+    {
+      "name": "torrent_contents_size_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["size"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00018_ordering_fields.sql",
+      "migration_line": 6,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup", "search_filter"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/criteria.rs",
+        "internal/database/search/criteria_torrent_content_size.go"
+      ],
+      "notes": "Required for SizeRange filters and ORDER BY torrent_contents.size."
+    },
+    {
+      "name": "torrent_contents_coalesce_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["coalesce(files_count, 0)"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00018_ordering_fields.sql",
+      "migration_line": 7,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Expression index matching ORDER BY COALESCE(torrent_contents.files_count, 0)."
+    },
+    {
+      "name": "torrent_contents_seeders_coalesce_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["coalesce(seeders, -1)"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00018_ordering_fields.sql",
+      "migration_line": 9,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Expression index matching ORDER BY coalesce(torrent_contents.seeders, -1) (including FIND-2 PopularitySortDefault)."
+    },
+    {
+      "name": "torrent_contents_leechers_coalesce_idx",
+      "table": "torrent_contents",
+      "method": "btree",
+      "columns": ["coalesce(leechers, -1)"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00018_ordering_fields.sql",
+      "migration_line": 10,
+      "blocks_hot_on_scrape": false,
+      "roles": ["api_read", "go_legacy"],
+      "workload_roles": ["ordered_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs",
+        "internal/database/search/order_torrent_content.go"
+      ],
+      "notes": "Expression index matching ORDER BY coalesce(torrent_contents.leechers, -1)."
+    },
+    {
+      "name": "torrent_file_summary_pkey",
+      "table": "torrent_file_summary",
+      "method": "btree",
+      "columns": ["info_hash"],
+      "unique": true,
+      "constraint_kind": "primary_key",
+      "predicate": null,
+      "migration": "migrations/00021_blob_storage.sql",
+      "migration_line": 8,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "api_read", "go_legacy"],
+      "workload_roles": ["primary_key", "on_conflict_target", "fk_cascade", "batch_lookup"],
+      "callers": [
+        "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-query/src/files.rs",
+        "bitmagnet-rs/crates/bitmagnet-search-serve/src/pg.rs",
+        "internal/dhtcrawler/persist.go",
+        "internal/database/search/search_file_counts.go",
+        "internal/blobmigration/queue/handler.go"
+      ],
+      "notes": "Primary key, ON CONFLICT (info_hash) target, torrents ON DELETE CASCADE index, and summary-first file-count lookup key."
+    },
+    {
+      "name": "torrent_file_summary_extensions_idx",
+      "table": "torrent_file_summary",
+      "method": "gin",
+      "columns": ["extensions"],
+      "unique": false,
+      "constraint_kind": "none",
+      "predicate": null,
+      "migration": "migrations/00022_blob_indexes.sql",
+      "migration_line": 5,
+      "blocks_hot_on_scrape": false,
+      "roles": ["dht_crawler", "go_legacy"],
+      "workload_roles": ["none"],
+      "callers": [],
+      "notes": "100% duplicated GIN index alongside torrents_file_extensions_idx: zero Go or Rust queries filter torrent_file_summary.extensions."
+    }
+  ],
+  "obligations": [
+    {
+      "id": "pk_torrents",
+      "kind": "primary_key",
+      "table": "torrents",
+      "columns": ["info_hash"],
+      "required_method": "btree",
+      "description": "PRIMARY KEY (info_hash) on torrents"
+    },
+    {
+      "id": "on_conflict_torrents_info_hash",
+      "kind": "on_conflict_target",
+      "table": "torrents",
+      "columns": ["info_hash"],
+      "required_method": "btree",
+      "description": "ON CONFLICT (info_hash) in pg_torrent_batch_writer, importer, Go persist"
+    },
+    {
+      "id": "follower_cursor_torrents",
+      "kind": "follower_cursor",
+      "table": "torrents",
+      "columns": ["updated_at", "info_hash"],
+      "required_method": "btree",
+      "description": "L1->L2/L3 incremental follow cursor (updated_at, info_hash) in bitmagnet-db/src/changes.rs"
+    },
+    {
+      "id": "ordered_lookup_torrents_v2_prefix",
+      "kind": "ordered_lookup",
+      "table": "torrents",
+      "columns": ["info_hash_v2"],
+      "required_method": "btree",
+      "description": "Ordered B-tree probe WHERE info_hash_v2 >= asked.hash ORDER BY info_hash_v2 LIMIT 1 in pg_torrent_triage_lookup.rs"
+    },
+    {
+      "id": "batch_lookup_torrents_v1",
+      "kind": "batch_lookup",
+      "table": "torrents",
+      "columns": ["info_hash_v1"],
+      "required_method": "any_equality",
+      "description": "Batched v1 other-hash lookup WHERE info_hash_v1 = ANY($1) in pg_torrent_triage_lookup.rs"
+    },
+    {
+      "id": "search_torrents_single_extension",
+      "kind": "active_search_predicate",
+      "table": "torrents",
+      "columns": ["extension"],
+      "required_method": "btree",
+      "description": "Single-file extension filter torrents.extension IN (...) (partial WHERE extension IS NOT NULL allowed)"
+    },
+    {
+      "id": "search_torrents_multi_file_extensions",
+      "kind": "active_search_predicate",
+      "table": "torrents",
+      "columns": ["file_extensions"],
+      "required_method": "gin",
+      "description": "Drop-compatible multi-file JSONB extension containment torrents.file_extensions @> '[\"ext\"]'::jsonb"
+    },
+    {
+      "id": "pk_sources",
+      "kind": "primary_key",
+      "table": "torrents_torrent_sources",
+      "columns": ["source", "info_hash"],
+      "required_method": "btree",
+      "description": "Unique primary key over {source, info_hash} in either key order"
+    },
+    {
+      "id": "on_conflict_sources_scrape",
+      "kind": "on_conflict_target",
+      "table": "torrents_torrent_sources",
+      "columns": ["info_hash", "source"],
+      "required_method": "btree",
+      "description": "ON CONFLICT (info_hash, source) in pg_source_batch_writer.rs and internal/dhtcrawler/persist.go"
+    },
+    {
+      "id": "on_conflict_sources_import",
+      "kind": "on_conflict_target",
+      "table": "torrents_torrent_sources",
+      "columns": ["source", "info_hash"],
+      "required_method": "btree",
+      "description": "ON CONFLICT (source, info_hash) in bitmagnet-importer/src/rows.rs"
+    },
+    {
+      "id": "fk_cascade_sources_info_hash",
+      "kind": "fk_cascade",
+      "table": "torrents_torrent_sources",
+      "columns": ["info_hash"],
+      "required_method": "btree",
+      "description": "Leading info_hash index for torrents ON DELETE CASCADE, deletion locks, processor snapshots, and search hydration"
+    },
+    {
+      "id": "pk_torrent_contents",
+      "kind": "primary_key",
+      "table": "torrent_contents",
+      "columns": ["id"],
+      "required_method": "btree",
+      "description": "PRIMARY KEY (id) on torrent_contents"
+    },
+    {
+      "id": "unique_torrent_contents_identity",
+      "kind": "unique_constraint",
+      "table": "torrent_contents",
+      "columns": ["info_hash", "content_type", "content_source", "content_id"],
+      "required_method": "btree",
+      "description": "UNIQUE (info_hash, content_type, content_source, content_id) on torrent_contents"
+    },
+    {
+      "id": "fk_cascade_torrent_contents_info_hash",
+      "kind": "fk_cascade",
+      "table": "torrent_contents",
+      "columns": ["info_hash"],
+      "required_method": "btree",
+      "description": "Leading info_hash index for torrents ON DELETE CASCADE and processor hydration on torrent_contents"
+    },
+    {
+      "id": "fk_cascade_torrent_contents_content_source",
+      "kind": "fk_cascade",
+      "table": "torrent_contents",
+      "columns": ["content_source"],
+      "required_method": "btree",
+      "description": "Leading content_source index for metadata_sources ON DELETE CASCADE and CanonicalIdentifier lookup"
+    },
+    {
+      "id": "follower_cursor_torrent_contents",
+      "kind": "follower_cursor",
+      "table": "torrent_contents",
+      "columns": ["updated_at"],
+      "required_method": "btree",
+      "description": "Leading updated_at B-tree for follower cursor CONTENTS_SQL in bitmagnet-db/src/changes.rs"
+    },
+    {
+      "id": "search_torrent_contents_fts",
+      "kind": "active_search_predicate",
+      "table": "torrent_contents",
+      "columns": ["content_type", "tsv"],
+      "required_method": "gin",
+      "description": "GIN index on (content_type, tsv) for PostgreSQL full-text search"
+    },
+    {
+      "id": "search_torrent_contents_languages",
+      "kind": "active_search_predicate",
+      "table": "torrent_contents",
+      "columns": ["content_type", "languages"],
+      "required_method": "gin",
+      "description": "GIN index on (content_type, languages) for language array overlap"
+    },
+    {
+      "id": "ordered_lookup_torrent_contents_published_at",
+      "kind": "ordered_lookup",
+      "table": "torrent_contents",
+      "columns": ["published_at"],
+      "required_method": "btree",
+      "description": "Default browse order published_at DESC and Torznab newest Way::ByDate"
+    },
+    {
+      "id": "ordered_lookup_torrent_contents_size",
+      "kind": "ordered_lookup",
+      "table": "torrent_contents",
+      "columns": ["size"],
+      "required_method": "btree",
+      "description": "SizeRange predicate and ORDER BY torrent_contents.size"
+    },
+    {
+      "id": "ordered_lookup_torrent_contents_files_count_coalesce",
+      "kind": "ordered_lookup",
+      "table": "torrent_contents",
+      "columns": ["coalesce(files_count, 0)"],
+      "required_method": "btree",
+      "description": "Expression index matching ORDER BY COALESCE(torrent_contents.files_count, 0)"
+    },
+    {
+      "id": "ordered_lookup_torrent_contents_seeders_coalesce",
+      "kind": "ordered_lookup",
+      "table": "torrent_contents",
+      "columns": ["coalesce(seeders, -1)"],
+      "required_method": "btree",
+      "description": "Expression index matching ORDER BY coalesce(torrent_contents.seeders, -1)"
+    },
+    {
+      "id": "ordered_lookup_torrent_contents_leechers_coalesce",
+      "kind": "ordered_lookup",
+      "table": "torrent_contents",
+      "columns": ["coalesce(leechers, -1)"],
+      "required_method": "btree",
+      "description": "Expression index matching ORDER BY coalesce(torrent_contents.leechers, -1)"
+    },
+    {
+      "id": "pk_torrent_file_summary",
+      "kind": "primary_key",
+      "table": "torrent_file_summary",
+      "columns": ["info_hash"],
+      "required_method": "btree",
+      "description": "PRIMARY KEY (info_hash) and ON CONFLICT (info_hash) target on torrent_file_summary"
+    },
+    {
+      "id": "brin_correlation_no_mutable_updated_at",
+      "kind": "brin_physical_correlation",
+      "table": "torrents_torrent_sources",
+      "columns": ["updated_at"],
+      "required_method": "not_brin",
+      "description": "BRIN on torrents_torrent_sources(updated_at) is unsound because rescrapes update old heap pages in place, destroying physical correlation"
+    }
+  ],
+  "candidate_portfolios": [
+    {
+      "id": "P0_baseline_no_change",
+      "budget_tier": "zero_migration_risk",
+      "description": "Current 42-index schema at migration 00048 without changes.",
+      "drop_indexes": [],
+      "add_indexes": [],
+      "expected_hot_updates_on_scrape": false,
+      "expected_regressions": ["None (retains 7 unused/duplicate indexes and blocks HOT updates on torrents_torrent_sources)."]
+    },
+    {
+      "id": "P1_conservative_safe_drops",
+      "budget_tier": "strict_zero_regression",
+      "description": "Drop 7 non-constraint, non-FK, non-conflict indexes with zero served callers across Go and Rust.",
+      "drop_indexes": [
+        "torrent_file_summary_extensions_idx",
+        "torrent_contents_seeders_idx",
+        "torrent_contents_leechers_idx",
+        "torrent_contents_release_group_idx",
+        "torrents_torrent_sources_seeders_idx",
+        "torrents_torrent_sources_leechers_idx",
+        "torrents_size_idx"
+      ],
+      "add_indexes": [],
+      "expected_hot_updates_on_scrape": false,
+      "expected_regressions": [
+        "Ad-hoc manual SQL filtering on torrents.size, torrent_contents.release_group, bare torrent_contents.seeders/leechers, or global torrents_torrent_sources.seeders/leechers loses index acceleration; zero Go/Rust runtime regressions.",
+        "torrents_torrent_sources_updated_at_idx still blocks HOT updates on scrape until P3/P4."
+      ]
+    },
+    {
+      "id": "P2_sparse_composite_balanced",
+      "budget_tier": "balanced_storage_and_latency",
+      "description": "P1 drops plus partial indexes for NULL-heavy columns, BRIN on append-correlated created_at, composite follower cursor on torrent_contents(updated_at, info_hash), and drop of redundant content_source single-column prefix.",
+      "drop_indexes": [
+        "torrent_file_summary_extensions_idx",
+        "torrent_contents_seeders_idx",
+        "torrent_contents_leechers_idx",
+        "torrent_contents_release_group_idx",
+        "torrents_torrent_sources_seeders_idx",
+        "torrents_torrent_sources_leechers_idx",
+        "torrents_size_idx",
+        "torrents_created_at_idx",
+        "torrents_torrent_sources_created_at_idx",
+        "torrents_torrent_sources_import_id_idx",
+        "torrents_extension_idx",
+        "torrent_contents_video_3d_idx",
+        "torrent_contents_video_modifier_idx",
+        "torrent_contents_content_source_idx",
+        "torrent_contents_updated_at_idx"
+      ],
+      "add_indexes": [
+        {
+          "name": "torrents_created_at_brin_idx",
+          "table": "torrents",
+          "method": "brin",
+          "columns": ["created_at"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        },
+        {
+          "name": "torrents_torrent_sources_created_at_brin_idx",
+          "table": "torrents_torrent_sources",
+          "method": "brin",
+          "columns": ["created_at"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        },
+        {
+          "name": "torrents_torrent_sources_import_id_nonnull_idx",
+          "table": "torrents_torrent_sources",
+          "method": "btree",
+          "columns": ["import_id"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "import_id IS NOT NULL"
+        },
+        {
+          "name": "torrents_extension_nonnull_idx",
+          "table": "torrents",
+          "method": "btree",
+          "columns": ["extension"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "extension IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_video_3d_nonnull_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["video_3d"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "video_3d IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_video_modifier_nonnull_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["video_modifier"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "video_modifier IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_updated_at_info_hash_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["updated_at", "info_hash"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        }
+      ],
+      "expected_hot_updates_on_scrape": false,
+      "expected_regressions": [
+        "Criteria::IsNull(VideoModifier/Video3D) cannot use partial IS NOT NULL indexes (falls back to content_type/table scan, already faster than scanning >95% NULL rows in a B-tree).",
+        "BRIN on created_at has coarser block-level filtering for point-in-time admin queries."
+      ]
+    },
+    {
+      "id": "P3_key_order_hot_scrape",
+      "budget_tier": "minimal_write_amp_metrics_off",
+      "description": "P2 plus swapping torrents_torrent_sources PK to (info_hash, source) (eliminating separate info_hash B-tree) and dropping torrents_torrent_sources_updated_at_idx to unlock 100% HOT updates on DHT scrapes.",
+      "drop_indexes": [
+        "torrent_file_summary_extensions_idx",
+        "torrent_contents_seeders_idx",
+        "torrent_contents_leechers_idx",
+        "torrent_contents_release_group_idx",
+        "torrents_torrent_sources_seeders_idx",
+        "torrents_torrent_sources_leechers_idx",
+        "torrents_size_idx",
+        "torrents_created_at_idx",
+        "torrents_torrent_sources_created_at_idx",
+        "torrents_torrent_sources_import_id_idx",
+        "torrents_extension_idx",
+        "torrent_contents_video_3d_idx",
+        "torrent_contents_video_modifier_idx",
+        "torrent_contents_content_source_idx",
+        "torrent_contents_updated_at_idx",
+        "torrents_torrent_sources_pkey",
+        "torrents_torrent_sources_info_hash_idx",
+        "torrents_torrent_sources_updated_at_idx"
+      ],
+      "add_indexes": [
+        {
+          "name": "torrents_created_at_brin_idx",
+          "table": "torrents",
+          "method": "brin",
+          "columns": ["created_at"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        },
+        {
+          "name": "torrents_torrent_sources_created_at_brin_idx",
+          "table": "torrents_torrent_sources",
+          "method": "brin",
+          "columns": ["created_at"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        },
+        {
+          "name": "torrents_torrent_sources_import_id_nonnull_idx",
+          "table": "torrents_torrent_sources",
+          "method": "btree",
+          "columns": ["import_id"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "import_id IS NOT NULL"
+        },
+        {
+          "name": "torrents_extension_nonnull_idx",
+          "table": "torrents",
+          "method": "btree",
+          "columns": ["extension"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "extension IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_video_3d_nonnull_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["video_3d"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "video_3d IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_video_modifier_nonnull_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["video_modifier"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": "video_modifier IS NOT NULL"
+        },
+        {
+          "name": "torrent_contents_updated_at_info_hash_idx",
+          "table": "torrent_contents",
+          "method": "btree",
+          "columns": ["updated_at", "info_hash"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        },
+        {
+          "name": "torrents_torrent_sources_info_hash_source_pkey",
+          "table": "torrents_torrent_sources",
+          "method": "btree",
+          "columns": ["info_hash", "source"],
+          "unique": true,
+          "constraint_kind": "primary_key",
+          "predicate": null
+        }
+      ],
+      "expected_hot_updates_on_scrape": true,
+      "expected_regressions": [
+        "Go torrentMetrics dashboard query (WHERE updated_at >= ... on torrents_torrent_sources) degrades to seq scan unless replaced by a periodic metrics rollup or volatile-split table.",
+        "Rare admin DELETE FROM torrent_sources WHERE key = ... loses leading source index (seq scan of torrents_torrent_sources)."
+      ]
+    }
+  ],
+  "negative_control_portfolios": [
+    {
+      "id": "invalid_drop_sources_pkey",
+      "description": "Drops torrents_torrent_sources_pkey without replacement",
+      "drop_indexes": ["torrents_torrent_sources_pkey"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["pk_sources", "on_conflict_sources_scrape", "on_conflict_sources_import"]
+    },
+    {
+      "id": "invalid_drop_sources_info_hash_under_source_first_pk",
+      "description": "Drops torrents_torrent_sources_info_hash_idx while PK remains (source, info_hash)",
+      "drop_indexes": ["torrents_torrent_sources_info_hash_idx"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["fk_cascade_sources_info_hash"]
+    },
+    {
+      "id": "invalid_hash_index_on_v2_info_hash",
+      "description": "Replaces ordered B-tree torrents_info_hash_v2_idx with a HASH index (breaks >= ... ORDER BY info_hash_v2 LIMIT 1)",
+      "drop_indexes": ["torrents_info_hash_v2_idx"],
+      "add_indexes": [
+        {
+          "name": "torrents_info_hash_v2_hash_idx",
+          "table": "torrents",
+          "method": "hash",
+          "columns": ["info_hash_v2"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        }
+      ],
+      "expected_rejected_obligations": ["ordered_lookup_torrents_v2_prefix"]
+    },
+    {
+      "id": "invalid_drop_torrents_follower_cursor",
+      "description": "Drops torrents_updated_at_info_hash_idx breaking L1->L2/L3 follow cursor",
+      "drop_indexes": ["torrents_updated_at_info_hash_idx"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["follower_cursor_torrents"]
+    },
+    {
+      "id": "invalid_drop_coalesced_seeders_keep_raw",
+      "description": "Drops torrent_contents_seeders_coalesce_idx while keeping raw torrent_contents_seeders_idx",
+      "drop_indexes": ["torrent_contents_seeders_coalesce_idx"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["ordered_lookup_torrent_contents_seeders_coalesce"]
+    },
+    {
+      "id": "invalid_brin_on_mutable_source_updated_at",
+      "description": "Replaces torrents_torrent_sources_updated_at_idx with BRIN despite in-place rescrape updates destroying physical correlation",
+      "drop_indexes": ["torrents_torrent_sources_updated_at_idx"],
+      "add_indexes": [
+        {
+          "name": "torrents_torrent_sources_updated_at_brin_idx",
+          "table": "torrents_torrent_sources",
+          "method": "brin",
+          "columns": ["updated_at"],
+          "unique": false,
+          "constraint_kind": "none",
+          "predicate": null
+        }
+      ],
+      "expected_rejected_obligations": ["brin_correlation_no_mutable_updated_at"]
+    },
+    {
+      "id": "invalid_drop_jsonb_extensions_gin",
+      "description": "Drops torrents_file_extensions_idx breaking DropCompatibleReads multi-file extension filter",
+      "drop_indexes": ["torrents_file_extensions_idx"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["search_torrents_multi_file_extensions"]
+    },
+    {
+      "id": "invalid_drop_torrent_contents_unique_constraint",
+      "description": "Drops torrent_contents unique identity constraint (also sole leading info_hash index)",
+      "drop_indexes": ["torrent_contents_info_hash_content_type_content_source_conten_key"],
+      "add_indexes": [],
+      "expected_rejected_obligations": ["unique_torrent_contents_identity", "fk_cascade_torrent_contents_info_hash"]
+    }
+  ]
+}
