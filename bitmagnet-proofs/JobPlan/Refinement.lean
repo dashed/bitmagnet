@@ -16,6 +16,13 @@ job-planning and deterministic work-splitting transition system:
    and terminal failures for `n ≥ 1`, `≤ 1` for `n = 0`), exact distinct-torrent conservation,
    first-occurrence order preservation, and option/priority/workflow/pause preservation back to the
    translated crate.
+4. `outcome_accounting_refines_spec` proves forward simulation of the multi-step queue
+   outcome-accounting transition system (`ConcreteReachable` simulating `AbstractReachable`),
+   tracking confirmed dispositions (`saved`, `deleted`, `gone`), explicit terminal failures
+   (`failedForGood`), and active queued jobs across arbitrary sequences of translated
+   `Job.after_write` and `Job.stopped` steps, preserving global torrent conservation
+   (`QueueState.Conserves`) and guaranteeing every requested torrent reaches a confirmed or
+   explicitly failed outcome when the queue drains.
 -/
 
 @[expose] public section
@@ -507,5 +514,268 @@ theorem deterministic_split_refines_spec {O : Type} {s₀ s : ConcreteSplitState
     simp only [absSplitState, ← List.map_append, List.mem_map] at hy
     obtain ⟨z, hz, rfl⟩ := hy
     exact ⟨z, hz, hopt, hprio⟩
+
+/-! ## Multi-step outcome-accounting transition system (#247) -/
+
+/-- Whether a per-occurrence fate represents a confirmed terminal outcome (`saved`, `deleted`, or
+already `gone`). -/
+def fateIsConfirmed : JobPlan.Fate → Bool
+  | .saved | .deleted | .gone => true
+  | _ => false
+
+/-- Whether a per-occurrence fate represents an explicit terminal failure (`failedForGood`). -/
+def fateIsFailed : JobPlan.Fate → Bool
+  | .failedForGood => true
+  | _ => false
+
+/-- Torrents in `named` whose paired fate in `fates` is confirmed (`saved`, `deleted`, `gone`). -/
+def confirmedOf {Hash : Type} (named : List Hash) (fates : List JobPlan.Fate) : List Hash :=
+  ((named.zip fates).filter fun x => fateIsConfirmed x.2).map Prod.fst
+
+/-- Torrents in `named` whose paired fate in `fates` is `failedForGood`. -/
+def failedOf {Hash : Type} (named : List Hash) (fates : List JobPlan.Fate) : List Hash :=
+  ((named.zip fates).filter fun x => fateIsFailed x.2).map Prod.fst
+
+/-- Abstract queue state for multi-step torrent outcome accounting. -/
+structure QueueState (Hash : Type) where
+  /-- Originally requested torrents. -/
+  wanted : List Hash
+  /-- Torrents confirmed saved, deleted, or already gone. -/
+  confirmed : List Hash
+  /-- Torrents that reached an explicit terminal failure. -/
+  failed : List Hash
+  /-- Active jobs still queued (each a list of torrent hashes). -/
+  active : List (List Hash)
+
+/-- Initial state with a single queued parent job `named`. -/
+def QueueState.init {Hash : Type} (named : List Hash) : QueueState Hash :=
+  { wanted := named, confirmed := [], failed := [], active := [named] }
+
+/-- A torrent is accounted for if it is confirmed, terminally failed, or present in an active job. -/
+def QueueState.Accounted {Hash : Type} (s : QueueState Hash) (h : Hash) : Prop :=
+  h ∈ s.confirmed ∨ h ∈ s.failed ∨ ∃ j ∈ s.active, h ∈ j
+
+/-- Global conservation invariant: every requested torrent is accounted for, and no unrelated
+torrent ever enters `confirmed`, `failed`, or any active job. -/
+def QueueState.Conserves {Hash : Type} (s : QueueState Hash) : Prop :=
+  (∀ h ∈ s.wanted, s.Accounted h) ∧
+  (∀ h ∈ s.confirmed, h ∈ s.wanted) ∧
+  (∀ h ∈ s.failed, h ∈ s.wanted) ∧
+  (∀ j ∈ s.active, ∀ h ∈ j, h ∈ s.wanted)
+
+/-- Next active job list after applying `verdict` to job `j` positioned between `pre` and `post`. -/
+def nextActive {Hash : Type} (pre : List (List Hash)) (j : List Hash) (post : List (List Hash))
+    (verdict : JobPlan.Verdict Hash) : List (List Hash) :=
+  match verdict with
+  | .done cs => pre ++ cs.map JobPlan.Child.torrents ++ post
+  | .again | .leave => pre ++ j :: post
+  | .failed => pre ++ post
+
+/-- Next queue state produced by settling active job `j` (between `pre` and `post`) with `plan`. -/
+def applyPlan {Hash : Type} (s : QueueState Hash) (pre : List (List Hash)) (j : List Hash)
+    (post : List (List Hash)) (p : JobPlan.Plan Hash) : QueueState Hash :=
+  { wanted := s.wanted
+    confirmed := s.confirmed ++ confirmedOf j p.fates
+    failed := s.failed ++ failedOf j p.fates
+    active := nextActive pre j post p.verdict }
+
+/-- One abstract step: settle any active job `j` using any plan `p` satisfying `p.Accounts j`. -/
+inductive AbstractStep {Hash : Type} : QueueState Hash → QueueState Hash → Prop where
+  | settle {s : QueueState Hash} {pre : List (List Hash)} {j : List Hash} {post : List (List Hash)}
+      {p : JobPlan.Plan Hash}
+      (hactive : s.active = pre ++ j :: post)
+      (hacc : p.Accounts j) :
+      AbstractStep s (applyPlan s pre j post p)
+
+/-- States reachable in zero or more abstract steps from a single parent job `named`. -/
+inductive AbstractReachable {Hash : Type} (named : List Hash) : QueueState Hash → Prop where
+  | start : AbstractReachable named (QueueState.init named)
+  | step {s s' : QueueState Hash} :
+      AbstractReachable named s → AbstractStep s s' → AbstractReachable named s'
+
+/-- One concrete step driven by the Aeneas-translated `bitmagnet_job_plan` crate (`Job.after_write`
+or `Job.stopped`). -/
+inductive ConcreteStep (O : Type) : QueueState RawHash → QueueState RawHash → Prop where
+  | afterWrite {s : QueueState RawHash} {pre : List (List RawHash)} {j : Slice RawHash}
+      {post : List (List RawHash)} {priority : I32} {options : O}
+      {seen : Slice (RawHash × Seen)} {p : Plan O}
+      (hactive : s.active = pre ++ j.val :: post)
+      (hrun : bitmagnet_job_plan.afterWrite j priority options seen = ok p) :
+      ConcreteStep O s (applyPlan s pre j.val post p.means)
+  | stopped {s : QueueState RawHash} {pre : List (List RawHash)} {j : Slice RawHash}
+      {post : List (List RawHash)} {priority : I32} {options : O}
+      {stop : Stop} {consumer : Consumer} {p : Plan O}
+      (hactive : s.active = pre ++ j.val :: post)
+      (hrun : bitmagnet_job_plan.stopped j priority options stop consumer = ok p) :
+      ConcreteStep O s (applyPlan s pre j.val post p.means)
+
+/-- States reachable in zero or more concrete steps of the translated crate from `named`. -/
+inductive ConcreteReachable (O : Type) (named : List RawHash) : QueueState RawHash → Prop where
+  | start : ConcreteReachable O named (QueueState.init named)
+  | step {s s' : QueueState RawHash} :
+      ConcreteReachable O named s → ConcreteStep O s s' → ConcreteReachable O named s'
+
+private theorem init_conserves {Hash : Type} (named : List Hash) :
+    (QueueState.init named).Conserves := by
+  refine ⟨fun h hh => .inr (.inr ⟨named, by simp [QueueState.init], hh⟩),
+    by simp [QueueState.init], by simp [QueueState.init], ?_⟩
+  intro j hj h hh
+  simp only [QueueState.init, List.mem_singleton] at hj
+  exact hj ▸ hh
+
+private theorem mem_confirmedOf_subset {Hash : Type} {j : List Hash} {fates : List JobPlan.Fate}
+    {h : Hash} (hh : h ∈ confirmedOf j fates) : h ∈ j := by
+  simp only [confirmedOf, List.mem_map, List.mem_filter] at hh
+  obtain ⟨⟨a, f⟩, ⟨hzip, _⟩, rfl⟩ := hh
+  exact (List.of_mem_zip hzip).1
+
+private theorem mem_failedOf_subset {Hash : Type} {j : List Hash} {fates : List JobPlan.Fate}
+    {h : Hash} (hh : h ∈ failedOf j fates) : h ∈ j := by
+  simp only [failedOf, List.mem_map, List.mem_filter] at hh
+  obtain ⟨⟨a, f⟩, ⟨hzip, _⟩, rfl⟩ := hh
+  exact (List.of_mem_zip hzip).1
+
+private theorem abstractStep_conserves {Hash : Type} {s s' : QueueState Hash}
+    (hcons : s.Conserves) (hstep : AbstractStep s s') : s'.Conserves := by
+  obtain ⟨hacc_all, hconf_sub, hfail_sub, hact_sub⟩ := hcons
+  cases hstep with
+  | @settle pre j post p hactive hacc =>
+    have hj_sub : ∀ h ∈ j, h ∈ s.wanted := fun h hh =>
+      hact_sub j (by simp [hactive]) h hh
+    have hpre_sub : ∀ k ∈ pre, ∀ h ∈ k, h ∈ s.wanted := fun k hk h hh =>
+      hact_sub k (by simp [hactive, hk]) h hh
+    have hpost_sub : ∀ k ∈ post, ∀ h ∈ k, h ∈ s.wanted := fun k hk h hh =>
+      hact_sub k (by simp [hactive, hk]) h hh
+    have hpre_in : ∀ k ∈ pre, k ∈ nextActive pre j post p.verdict := fun k hk => by
+      cases p.verdict <;> simp [nextActive, hk]
+    have hpost_in : ∀ k ∈ post, k ∈ nextActive pre j post p.verdict := fun k hk => by
+      cases p.verdict <;> simp [nextActive, hk]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro h hw
+      rcases hacc_all h hw with hc | hf | ⟨k, hk, hmem⟩
+      · exact .inl (List.mem_append_left _ hc)
+      · exact .inr (.inl (List.mem_append_left _ hf))
+      · rw [hactive] at hk
+        simp only [List.mem_append, List.mem_cons] at hk
+        rcases hk with hpre | rfl | hpost
+        · exact .inr (.inr ⟨k, hpre_in k hpre, hmem⟩)
+        · obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hmem
+          have hfi : i < p.fates.length := by rw [hacc.one_each]; exact hi
+          have hzip : (k[i], p.fates[i]) ∈ k.zip p.fates :=
+            List.mem_iff_getElem.2 ⟨i, by simp [List.length_zip]; omega, by simp⟩
+          have hholds := hacc.holds (k[i], p.fates[i]) hzip
+          cases hfate : p.fates[i] with
+          | saved | deleted | gone =>
+            refine .inl (List.mem_append_right _ ?_)
+            simp only [confirmedOf, List.mem_map, List.mem_filter]
+            exact ⟨(k[i], p.fates[i]), ⟨hzip, by simp [hfate, fateIsConfirmed]⟩, rfl⟩
+          | failedForGood =>
+            refine .inr (.inl (List.mem_append_right _ ?_))
+            simp only [failedOf, List.mem_map, List.mem_filter]
+            exact ⟨(k[i], p.fates[i]), ⟨hzip, by simp [hfate, fateIsFailed]⟩, rfl⟩
+          | inParent =>
+            rw [hfate] at hholds
+            simp only [JobPlan.Plan.Holds] at hholds
+            refine .inr (.inr ⟨k, ?_, List.getElem_mem hi⟩)
+            rcases hholds with hv | hv <;> simp [applyPlan, nextActive, hv]
+          | inChild childIdx =>
+            rw [hfate] at hholds
+            simp only [JobPlan.Plan.Holds] at hholds
+            obtain ⟨c, hc_get, hc_mem⟩ := (hholds childIdx).2 rfl
+            cases hv : p.verdict with
+            | done cs =>
+              rw [hv] at hc_get
+              simp only [JobPlan.Verdict.children] at hc_get
+              have hc_in : c ∈ cs := List.mem_of_getElem? hc_get
+              exact .inr (.inr ⟨c.torrents, by simp [applyPlan, nextActive, hv, List.mem_map_of_mem hc_in], hc_mem⟩)
+            | again | leave | failed =>
+              rw [hv] at hc_get
+              simp [JobPlan.Verdict.children] at hc_get
+        · exact .inr (.inr ⟨k, hpost_in k hpost, hmem⟩)
+    · intro h hh
+      simp only [applyPlan, List.mem_append] at hh
+      rcases hh with hh | hh
+      · exact hconf_sub h hh
+      · exact hj_sub h (mem_confirmedOf_subset hh)
+    · intro h hh
+      simp only [applyPlan, List.mem_append] at hh
+      rcases hh with hh | hh
+      · exact hfail_sub h hh
+      · exact hj_sub h (mem_failedOf_subset hh)
+    · intro k hk h hh
+      cases hv : p.verdict with
+      | done cs =>
+        simp only [applyPlan, nextActive, hv, List.mem_append, List.mem_map] at hk
+        rcases hk with (hpre | ⟨c, hc, rfl⟩) | hpost
+        · exact hpre_sub k hpre h hh
+        · have hc_sub := (hacc.children c (by simp [JobPlan.Verdict.children, hv, hc])).2.2
+          exact hj_sub h (hc_sub h hh)
+        · exact hpost_sub k hpost h hh
+      | again | leave =>
+        simp only [applyPlan, nextActive, hv, List.mem_append, List.mem_cons] at hk
+        rcases hk with hpre | rfl | hpost
+        · exact hpre_sub k hpre h hh
+        · exact hj_sub h hh
+        · exact hpost_sub k hpost h hh
+      | failed =>
+        simp only [applyPlan, nextActive, hv, List.mem_append] at hk
+        rcases hk with hpre | hpost
+        · exact hpre_sub k hpre h hh
+        · exact hpost_sub k hpost h hh
+
+private theorem abstractReachable_conserves {Hash : Type} {named : List Hash} {s : QueueState Hash}
+    (h : AbstractReachable named s) : s.Conserves := by
+  induction h with
+  | start => exact init_conserves named
+  | step _ hstep ih => exact abstractStep_conserves ih hstep
+
+private theorem concreteStep_refines {O : Type} {s s' : QueueState RawHash}
+    (hstep : ConcreteStep O s s') : AbstractStep s s' := by
+  cases hstep with
+  | @afterWrite pre j post priority options seen p hactive hrun =>
+    have hacc := nothing_is_lost_after_a_write (named := j) (priority := priority)
+      (options := options) (seen := seen)
+    rw [hrun, spec_ok] at hacc
+    exact AbstractStep.settle hactive hacc.1
+  | @stopped pre j post priority options stop consumer p hactive hrun =>
+    have hacc := nothing_is_lost_without_a_write (named := j) (priority := priority)
+      (options := options) (stop := stop) (consumer := consumer)
+    rw [hrun, spec_ok] at hacc
+    exact AbstractStep.settle hactive hacc.1
+
+private theorem concreteReachable_simulates {O : Type} {named : List RawHash}
+    {s : QueueState RawHash} (h : ConcreteReachable O named s) : AbstractReachable named s := by
+  induction h with
+  | start => exact .start
+  | step _ hstep ih => exact .step ih (concreteStep_refines hstep)
+
+private theorem abstractReachable_wanted {Hash : Type} {named : List Hash} {s : QueueState Hash}
+    (h : AbstractReachable named s) : s.wanted = named := by
+  induction h with
+  | start => rfl
+  | step _ hstep ih =>
+    cases hstep
+    exact ih
+
+/-- **Multi-step transition-system refinement of torrent outcome accounting:**
+Every state reachable by any sequence of concrete `Job.after_write` and `Job.stopped` executions of
+the Aeneas-translated `bitmagnet_job_plan` crate simulates a reachable state of the abstract
+outcome-accounting transition system, preserves global conservation (`s.Conserves`: no requested
+torrent is lost and no unrelated torrent is introduced), and guarantees that whenever the active
+queue drains every requested torrent is confirmed (`saved`/`deleted`/`gone`) or explicitly
+`failedForGood`. -/
+theorem outcome_accounting_refines_spec {O : Type} {named : List RawHash}
+    {s : QueueState RawHash} (h : ConcreteReachable O named s) :
+    AbstractReachable named s ∧
+    s.Conserves ∧
+    (s.active = [] → ∀ h ∈ named, h ∈ s.confirmed ∨ h ∈ s.failed) := by
+  have habs := concreteReachable_simulates h
+  have hcons := abstractReachable_conserves habs
+  have hwanted := abstractReachable_wanted habs
+  refine ⟨habs, hcons, fun hempty x hx => ?_⟩
+  rcases hcons.1 x (hwanted ▸ hx) with hc | hf | ⟨j, hj, _⟩
+  · exact .inl hc
+  · exact .inr hf
+  · simp [hempty] at hj
 
 end bitmagnet_job_plan

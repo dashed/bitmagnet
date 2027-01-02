@@ -106,7 +106,7 @@ caught_by = [
 name = "a lock that is not free in time fails the job"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "        if matches!(error, BlockError::Locked { .. }) {\n", new = "        if false {\n" },
+  { old = "            matches!(error, BlockError::Locked { .. }),\n", new = "            false,\n" },
 ]
 caught_by = [
   { program = "worker_pg", test = "a_job_waits_for_a_locked_filter_without_losing_a_run", message = "the job did not wait for the filter" },

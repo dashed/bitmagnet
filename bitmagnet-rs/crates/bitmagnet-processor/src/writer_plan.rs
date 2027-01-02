@@ -1714,6 +1714,152 @@ mod tests {
         assert_eq!(forward, reverse);
     }
 
+    /// A mixed parent where A is saved, B fails, C changed after it was read, D is intentionally
+    /// deleted, and E is already blocked (with duplicate occurrences of A and C) produces exact
+    /// per-occurrence fates, child identities, and child options; all-success and standalone
+    /// deletion controls settle `Complete` with zero follow-up jobs.
+    #[test]
+    fn mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control() {
+        const HASH_E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let hash = |hex: &str| hex.parse::<InfoHash>().expect("fixture hash");
+        let params = ProcessTorrentParams {
+            classify_mode: 1,
+            classifier_workflow: String::new(),
+            info_hashes: ids(&[HASH_A, HASH_B, HASH_C, HASH_D, HASH_E, HASH_A, HASH_C]).into(),
+            ..supported_params()
+        };
+        let mut mixed_plan = plan(WriteSet::default());
+        mixed_plan.failures = WriterFailures {
+            causes: vec![WriterFailureCause::Classifier {
+                info_hash: HASH_B.to_owned(),
+                rendered_error: "classifier B failed".to_owned(),
+            }],
+        };
+        mixed_plan.done = BTreeSet::from([hash(HASH_E)]);
+        let written = Written {
+            saved: vec![hash(HASH_A)],
+            deleted: vec![hash(HASH_D)],
+            changed: vec![hash(HASH_C)],
+            gone: Vec::new(),
+            scraped: 0,
+        };
+
+        let seen = mixed_plan.seen(&written).expect("one answer per torrent");
+        // `ProcessTorrentParams.info_hashes` coalesces duplicate hashes via `ProtocolIdSet`,
+        // while `Job::new` also tracks raw duplicate occurrences without duplicating children.
+        let raw_with_duplicates: Vec<bitmagnet_job_plan::Hash> =
+            [HASH_A, HASH_B, HASH_C, HASH_D, HASH_E, HASH_A, HASH_C]
+                .into_iter()
+                .map(|hex| *hash(hex).as_bytes())
+                .collect();
+        let raw_ended =
+            bitmagnet_job_plan::Job::new(&raw_with_duplicates, 7, &params).after_write(&seen);
+        assert_eq!(
+            raw_ended.fates(),
+            [
+                bitmagnet_job_plan::Fate::Saved,
+                bitmagnet_job_plan::Fate::InChild(0),
+                bitmagnet_job_plan::Fate::InChild(1),
+                bitmagnet_job_plan::Fate::Deleted,
+                bitmagnet_job_plan::Fate::Gone,
+                bitmagnet_job_plan::Fate::Saved,
+                bitmagnet_job_plan::Fate::InChild(1),
+            ]
+        );
+        let ended = job_plan(&params, 7).after_write(&seen);
+        assert_eq!(
+            ended.fates(),
+            [
+                bitmagnet_job_plan::Fate::Saved,
+                bitmagnet_job_plan::Fate::InChild(0),
+                bitmagnet_job_plan::Fate::InChild(1),
+                bitmagnet_job_plan::Fate::Deleted,
+                bitmagnet_job_plan::Fate::Gone,
+            ]
+        );
+        let verdict = bitmagnet_queue::verdict_of(&ended, String::new(), job_of);
+        let bitmagnet_queue::JobVerdict::Split(children) = verdict else {
+            panic!("mixed outcome must split into retry and changed children, got {verdict:?}");
+        };
+        assert_eq!(children.len(), 2, "expected failed child and changed child");
+
+        let expected_failed = ProcessTorrentParams {
+            classifier_workflow: "default".to_owned(),
+            info_hashes: ids(&[HASH_B]).into(),
+            ..params.clone()
+        };
+        let expected_changed = ProcessTorrentParams {
+            classifier_workflow: String::new(),
+            info_hashes: ids(&[HASH_C]).into(),
+            ..params.clone()
+        };
+        assert_eq!(
+            children[0].payload,
+            serde_json::to_string(&expected_failed).expect("encode failed child")
+        );
+        assert_eq!(
+            (children[0].priority, children[0].delay),
+            (0, Duration::ZERO)
+        );
+        assert_eq!(
+            children[1].payload,
+            serde_json::to_string(&expected_changed).expect("encode changed child")
+        );
+        assert_eq!(
+            (children[1].priority, children[1].delay),
+            (7, Duration::from_secs(5))
+        );
+
+        // All-success control: saved + intentionally deleted + already blocked settles Complete.
+        let control_params = ProcessTorrentParams {
+            info_hashes: ids(&[HASH_A, HASH_D, HASH_E, HASH_A]).into(),
+            ..params.clone()
+        };
+        let mut control_plan = plan(WriteSet::default());
+        control_plan.done = BTreeSet::from([hash(HASH_E)]);
+        let control_written = Written {
+            saved: vec![hash(HASH_A)],
+            deleted: vec![hash(HASH_D)],
+            changed: Vec::new(),
+            gone: Vec::new(),
+            scraped: 0,
+        };
+        let control_seen = control_plan
+            .seen(&control_written)
+            .expect("one answer per control torrent");
+        let control_ended = job_plan(&control_params, 7).after_write(&control_seen);
+        assert_eq!(
+            control_ended.fates(),
+            [
+                bitmagnet_job_plan::Fate::Saved,
+                bitmagnet_job_plan::Fate::Deleted,
+                bitmagnet_job_plan::Fate::Gone,
+            ]
+        );
+        assert_eq!(
+            bitmagnet_queue::verdict_of(&control_ended, String::new(), job_of),
+            bitmagnet_queue::JobVerdict::Complete
+        );
+
+        // Standalone intentional deletion settles Complete with no follow-up jobs.
+        let delete_params = ProcessTorrentParams {
+            info_hashes: ids(&[HASH_D]).into(),
+            ..params
+        };
+        let delete_plan = plan(WriteSet::default());
+        let delete_written = Written {
+            deleted: vec![hash(HASH_D)],
+            ..Written::default()
+        };
+        let delete_ended = job_plan(&delete_params, 7)
+            .after_write(&delete_plan.seen(&delete_written).expect("deleted seen"));
+        assert_eq!(delete_ended.fates(), [bitmagnet_job_plan::Fate::Deleted]);
+        assert_eq!(
+            bitmagnet_queue::verdict_of(&delete_ended, String::new(), job_of),
+            bitmagnet_queue::JobVerdict::Complete
+        );
+    }
+
     #[test]
     fn persistence_projection_requires_an_exact_unique_supported_keyset() {
         let loaded = [loaded(HASH_A)];

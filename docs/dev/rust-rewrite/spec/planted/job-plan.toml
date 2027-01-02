@@ -7,6 +7,9 @@ cargo = "-p bitmagnet-job-plan --test specification"
 [programs.processor]
 cargo = "-p bitmagnet-processor --lib"
 
+[programs.queue]
+cargo = "-p bitmagnet-queue --lib"
+
 [[bugs]]
 name = "a torrent that had changed counts as saved"
 file = "crates/bitmagnet-job-plan/src/lib.rs"
@@ -15,7 +18,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
-  { proof = "fate_spec", loses = ["nothing_is_lost_after_a_write", "a_saved_b_failed_c_changed"] },
+  { proof = "fate_spec", loses = ["nothing_is_lost_after_a_write", "a_saved_b_failed_c_changed", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -26,7 +29,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
-  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write"] },
+  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -37,7 +40,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = ": the children that have" },
-  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write"] },
+  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -49,7 +52,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
-  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write", "a_saved_b_failed_c_changed"] },
+  { proof = "after_write_spec", loses = ["nothing_is_lost_after_a_write", "a_saved_b_failed_c_changed", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -60,7 +63,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
-  { proof = "after_write_spec", loses = ["again_only_if_all_failed", "what_failed_is_smaller"] },
+  { proof = "after_write_spec", loses = ["again_only_if_all_failed", "what_failed_is_smaller", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -71,7 +74,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it is not done" },
-  { proof = "after_write_spec", loses = ["again_only_if_all_failed", "a_saved_b_failed_c_changed"] },
+  { proof = "after_write_spec", loses = ["again_only_if_all_failed", "a_saved_b_failed_c_changed", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -82,7 +85,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "[] with []: it is not done" },
-  { proof = "are_all_spec", loses = ["again_only_if_all_failed", "what_is_fine_goes_through"] },
+  { proof = "are_all_spec", loses = ["again_only_if_all_failed", "what_is_fine_goes_through", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -93,7 +96,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
-  { proof = "answer_spec", loses = ["what_nobody_mentions_is_not_done", "nothing_is_lost_after_a_write"] },
+  { proof = "answer_spec", loses = ["what_nobody_mentions_is_not_done", "nothing_is_lost_after_a_write", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -105,7 +108,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_of_which_nothing_was_written_stays", message = "it does not run again" },
-  { proof = "stopped_spec", loses = ["an_unknown_commit_runs_again", "whole_job_stops_never_split", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+  { proof = "stopped_spec", loses = ["an_unknown_commit_runs_again", "whole_job_stops_never_split", "job_plan_refines_spec", "deterministic_split_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -116,7 +119,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "another_kind_of_worker_may_do_what_this_one_refuses", message = "it is not left" },
-  { proof = "stopped_spec", loses = ["fails_only_if_nothing_is_left"] },
+  { proof = "stopped_spec", loses = ["fails_only_if_nothing_is_left", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -127,7 +130,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
-  { proof = "without_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "all_refused_fails_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+  { proof = "without_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "all_refused_fails_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -138,7 +141,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = "it has not failed" },
-  { proof = "one_by_one_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "singleton_and_repeated_hashes_fail_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+  { proof = "one_by_one_spec", loses = ["a_split_is_smaller", "splitting_ends", "splitting_is_well_founded", "singleton_and_repeated_hashes_fail_without_splitting", "job_plan_refines_spec", "deterministic_split_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -149,7 +152,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
-  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "mixed_refusal_splits_into_refused_and_rest", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "mixed_refusal_splits_into_refused_and_rest", "job_plan_refines_spec", "deterministic_split_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -160,7 +163,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
-  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "a_split_is_smaller", "split_preserves_order_and_coalescing", "job_plan_refines_spec", "deterministic_split_refines_spec"] },
+  { proof = "without_spec", loses = ["nothing_is_lost_without_a_write", "a_split_is_smaller", "split_preserves_order_and_coalescing", "job_plan_refines_spec", "deterministic_split_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -171,7 +174,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "each_torrent_is_there_once_and_in_order", message = "the torrents of" },
-  { proof = "new_spec", loses = ["each_torrent_is_there_once"] },
+  { proof = "new_spec", loses = ["each_torrent_is_there_once", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -182,7 +185,7 @@ edits = [
 ]
 caught_by = [
   { program = "specification", test = "each_torrent_is_there_once_and_in_order", message = "the torrents of" },
-  { proof = "is_same_spec", loses = ["each_torrent_is_there_once"] },
+  { proof = "is_same_spec", loses = ["each_torrent_is_there_once", "job_plan_refines_spec", "outcome_accounting_refines_spec"] },
 ]
 
 [[bugs]]
@@ -242,4 +245,85 @@ edits = [
 ]
 caught_by = [
   { program = "processor", test = "writer_plan::tests::a_torrent_with_two_answers_is_an_error", message = "Ok([" },
+]
+
+[[bugs]]
+name = "a changed torrent is lost by marking it saved in WriterPlan::seen"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Saved)," },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a failed torrent and a changed torrent are substituted while preserving child counts"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Failed)," },
+  { old = "(std::slice::from_ref(info_hash), Seen::Failed)", new = "(std::slice::from_ref(info_hash), Seen::Changed)" },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "an intentional deletion is reported as changed instead of deleted in WriterPlan::seen"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "(&written.deleted, Seen::Deleted),", new = "(&written.deleted, Seen::Changed)," },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "child options drop the retry pause for changed torrents"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = ".with_delay(Duration::from_secs(child.pause()));", new = ".with_delay(Duration::ZERO);" },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "child options ignore the child priority"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = ".with_priority(child.priority())", new = ".with_priority(0)" },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "child options drop classify_mode from parent request"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "classify_mode: request.classify_mode,", new = "classify_mode: 0," },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::mixed_outcome_accounts_for_saved_failed_changed_deleted_and_all_success_control", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "verdict_of fails every completed job"
+file = "crates/bitmagnet-queue/src/plan_verdict.rs"
+edits = [
+  { old = "Ok(jobs) if jobs.is_empty() => JobVerdict::Complete,", new = "Ok(jobs) if jobs.is_empty() => JobVerdict::Fail(text)," },
+]
+caught_by = [
+  { program = "queue", test = "plan_verdict::tests::a_job_ends_as_its_plan_says", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "verdict_of drops follow-up children and reports Complete"
+file = "crates/bitmagnet-queue/src/plan_verdict.rs"
+edits = [
+  { old = "Ok(jobs) => JobVerdict::Split(jobs),", new = "Ok(_jobs) => JobVerdict::Complete," },
+]
+caught_by = [
+  { program = "queue", test = "plan_verdict::tests::each_child_is_a_job", message = "two torrents make two jobs" },
 ]
