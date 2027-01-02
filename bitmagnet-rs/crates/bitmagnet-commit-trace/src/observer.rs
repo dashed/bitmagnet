@@ -35,9 +35,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use bitmagnet_db::Reader;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
+use bitmagnet_db::place::Settled;
+use bitmagnet_db::{BoundedError, BoundedPool, Commit as WriteCommit, DbError, Reader};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{AssertSqlSafe, PgConnection, Row};
+use tokio::time::Instant;
 
 /// How long [`Observer::look`] waits for open transactions to end.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -115,6 +117,22 @@ pub enum ObserverError {
     Unnumbered { relation: String },
     #[error(transparent)]
     History(#[from] HistoryError),
+}
+
+impl From<BoundedError> for ObserverError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+impl From<DbError> for ObserverError {
+    fn from(error: DbError) -> Self {
+        match error {
+            DbError::Sqlx(error) => Self::Database(error),
+            DbError::Bounded(error) => Self::Database(error.into()),
+            other => Self::Database(sqlx::Error::Protocol(other.to_string())),
+        }
+    }
 }
 
 /// Why a history cannot be all that happened.
@@ -263,9 +281,10 @@ pub struct Observer {
     options: PgConnectOptions,
     tables: Vec<String>,
     patience: Duration,
-    connection: PgConnection,
-    /// For [`Self::reader`]. It connects when something is read.
-    pool: PgPool,
+    /// Bounded connection pool for the observer's own schema and look queries.
+    observer_pool: BoundedPool,
+    /// For [`Self::reader`] and [`Self::history`]. Connects lazily on first read.
+    reader_pool: BoundedPool,
     start: Image,
     commits: Vec<Commit>,
     /// Writes undone up to the last look.
@@ -282,44 +301,65 @@ impl Observer {
     /// If it is another database, or PostgreSQL refuses.
     pub async fn start(url: &str, database: &str, tables: &[&str]) -> Result<Self, ObserverError> {
         let options = PgConnectOptions::from_str(url)?;
-        let mut connection =
-            PgConnection::connect_with(&options.clone().application_name("observer")).await?;
-        let found: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut connection)
-            .await?;
+        let observer_pool = BoundedPool::connect_options_until(
+            options.clone().application_name("observer"),
+            1,
+            Instant::now() + ANSWER_WITHIN,
+        )
+        .await?;
+        let found: String = observer_pool
+            .reader(Instant::now() + ANSWER_WITHIN)
+            .fetch_one(sqlx::query("SELECT current_database()"))
+            .await?
+            .try_get(0)?;
         if found != database {
+            let _ = observer_pool.close(Instant::now() + ANSWER_WITHIN).await;
             return Err(ObserverError::WrongDatabase {
                 expected: database.to_owned(),
                 found,
             });
         }
+        let owned_tables: Vec<String> = tables.iter().map(|table| (*table).to_owned()).collect();
         // One transaction, whose CREATE TRIGGER keeps writers out until it commits: nothing is
         // written between the first image and the first trigger.
-        let mut tx = connection.begin().await?;
-        run(&mut tx, format!("SET LOCAL lock_timeout = '10s'; {REMOVE}")).await?;
-        let render = RENDER.map(|setting| format!("SET {setting}")).join(" ");
-        run(&mut tx, SCHEMA.replace("{RENDER}", &render)).await?;
-        for table in tables {
-            run(
-                &mut tx,
-                format!(
-                    "CREATE TRIGGER committed_effects AFTER INSERT OR UPDATE OR DELETE ON {table} \
-                     FOR EACH ROW EXECUTE FUNCTION committed_effects.record('{table}')"
-                ),
-            )
-            .await?;
-        }
-        let tables: Vec<String> = tables.iter().map(|table| (*table).to_owned()).collect();
-        let start = read(&mut tx, &tables).await?;
-        tx.commit().await?;
-        let pool = (PgPoolOptions::new().max_connections(1))
-            .connect_lazy_with(options.clone().application_name("reader"));
+        let start = match observer_pool
+            .write(Instant::now() + ANSWER_WITHIN)
+            .await?
+            .step(Settled, async |mut tx, ()| {
+                run(&mut tx, format!("SET LOCAL lock_timeout = '10s'; {REMOVE}")).await?;
+                let render = RENDER.map(|setting| format!("SET {setting}")).join(" ");
+                run(&mut tx, SCHEMA.replace("{RENDER}", &render)).await?;
+                for table in &owned_tables {
+                    run(
+                        &mut tx,
+                        format!(
+                            "CREATE TRIGGER committed_effects AFTER INSERT OR UPDATE OR DELETE ON {table} \
+                             FOR EACH ROW EXECUTE FUNCTION committed_effects.record('{table}')"
+                        ),
+                    )
+                    .await?;
+                }
+                read(&mut tx, &owned_tables)
+                    .await
+                    .map_err(BoundedError::from)
+            })
+            .await?
+            .commit()
+            .await
+        {
+            WriteCommit::Done(start) => start,
+            WriteCommit::RolledBack(error) | WriteCommit::Unknown(error) => {
+                return Err(error.into());
+            }
+        };
+        let reader_pool =
+            BoundedPool::connect_lazy_with(options.clone().application_name("reader"), 1);
         Ok(Self {
             options,
-            tables,
+            tables: owned_tables,
             patience: PATIENCE,
-            connection,
-            pool,
+            observer_pool,
+            reader_pool,
             start,
             commits: Vec::new(),
             undone: 0,
@@ -341,7 +381,7 @@ impl Observer {
 
     /// For what no row of a table shows.
     pub(crate) fn reader(&self) -> Reader<'_> {
-        Reader::until(&self.pool, tokio::time::Instant::now() + ANSWER_WITHIN)
+        self.reader_pool.reader(Instant::now() + ANSWER_WITHIN)
     }
 
     /// The rows before the first commit.
@@ -358,14 +398,18 @@ impl Observer {
     /// If PostgreSQL fails, or a write was committed without a number.
     pub async fn look(&mut self) -> Result<Look, ObserverError> {
         let open = self.wait_for_open_transactions().await?;
-        let rows = sqlx::query(
-            "SELECT c.position, c.author, w.relation, w.old, w.new \
-             FROM committed_effects.writes w LEFT JOIN committed_effects.commits c USING (xid) \
-             WHERE c.position IS NULL OR c.position > $1 ORDER BY c.position, w.attempt",
-        )
-        .bind(i64::try_from(self.commits.len()).expect("a count of commits"))
-        .fetch_all(&mut self.connection)
-        .await?;
+        let rows = self
+            .observer_pool
+            .reader(Instant::now() + ANSWER_WITHIN)
+            .fetch_all(
+                sqlx::query(
+                    "SELECT c.position, c.author, w.relation, w.old, w.new \
+                     FROM committed_effects.writes w LEFT JOIN committed_effects.commits c USING (xid) \
+                     WHERE c.position IS NULL OR c.position > $1 ORDER BY c.position, w.attempt",
+                )
+                .bind(i64::try_from(self.commits.len()).expect("a count of commits")),
+            )
+            .await?;
         let mut commits: Vec<Commit> = Vec::new();
         for row in rows {
             let relation: String = row.try_get("relation")?;
@@ -389,13 +433,16 @@ impl Observer {
         let undone = if open {
             None
         } else {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT (SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
-                         FROM committed_effects.attempts) \
-                      - (SELECT count(*) FROM committed_effects.writes)",
-            )
-            .fetch_one(&mut self.connection)
-            .await?;
+            let total: i64 = self
+                .observer_pool
+                .reader(Instant::now() + ANSWER_WITHIN)
+                .fetch_one(sqlx::query(
+                    "SELECT (SELECT CASE WHEN is_called THEN last_value ELSE 0 END \
+                             FROM committed_effects.attempts) \
+                          - (SELECT count(*) FROM committed_effects.writes)",
+                ))
+                .await?
+                .try_get(0)?;
             let since = total - self.undone;
             self.undone = total;
             Some(since)
@@ -405,15 +452,18 @@ impl Observer {
 
     /// Whether one is still open when the patience is at its end.
     async fn wait_for_open_transactions(&mut self) -> Result<bool, ObserverError> {
-        let deadline = tokio::time::Instant::now() + self.patience;
+        let deadline = Instant::now() + self.patience;
         loop {
-            let open: i64 = sqlx::query_scalar(OPEN)
-                .fetch_one(&mut self.connection)
-                .await?;
+            let open: i64 = self
+                .observer_pool
+                .reader(Instant::now() + ANSWER_WITHIN)
+                .fetch_one(sqlx::query(OPEN))
+                .await?
+                .try_get(0)?;
             if open == 0 {
                 return Ok(false);
             }
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(true);
             }
             #[expect(
@@ -431,19 +481,34 @@ impl Observer {
     ///
     /// If PostgreSQL refuses, for one because a transaction that has written does not end.
     pub async fn restart(&mut self) -> Result<(), ObserverError> {
-        let mut tx = self.connection.begin().await?;
+        let tables = &self.tables;
         // TRUNCATE waits for whoever has written, and keeps writers out until this commits.
-        run(
-            &mut tx,
-            "SET LOCAL lock_timeout = '10s'; \
-             TRUNCATE committed_effects.writes, committed_effects.commits; \
-             UPDATE committed_effects.clock SET position = 0; \
-             ALTER SEQUENCE committed_effects.attempts RESTART"
-                .to_owned(),
-        )
-        .await?;
-        self.start = read(&mut tx, &self.tables).await?;
-        tx.commit().await?;
+        let start = match self
+            .observer_pool
+            .write(Instant::now() + ANSWER_WITHIN)
+            .await?
+            .step(Settled, async |mut tx, ()| {
+                run(
+                    &mut tx,
+                    "SET LOCAL lock_timeout = '10s'; \
+                     TRUNCATE committed_effects.writes, committed_effects.commits; \
+                     UPDATE committed_effects.clock SET position = 0; \
+                     ALTER SEQUENCE committed_effects.attempts RESTART"
+                        .to_owned(),
+                )
+                .await?;
+                read(&mut tx, tables).await.map_err(BoundedError::from)
+            })
+            .await?
+            .commit()
+            .await
+        {
+            WriteCommit::Done(start) => start,
+            WriteCommit::RolledBack(error) | WriteCommit::Unknown(error) => {
+                return Err(error.into());
+            }
+        };
+        self.start = start;
         self.commits.clear();
         self.undone = 0;
         Ok(())
@@ -457,17 +522,15 @@ impl Observer {
     /// If the commits do not lead to what the database holds.
     pub async fn history(&mut self) -> Result<History, ObserverError> {
         self.look().await?;
-        let mut independent =
-            PgConnection::connect_with(&self.options.clone().application_name("reader")).await?;
-        let mut tx = independent.begin().await?;
-        run(
-            &mut tx,
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY".to_owned(),
-        )
-        .await?;
-        let end = read(&mut tx, &self.tables).await?;
-        tx.rollback().await?;
-        independent.close().await?;
+        let snapshot = self.reader().snapshot().await?;
+        let (end, snapshot) = snapshot
+            .work(async |mut tx| {
+                read(&mut tx, &self.tables)
+                    .await
+                    .map_err(BoundedError::from)
+            })
+            .await?;
+        snapshot.end().await?;
         let history = History {
             start: self.start.clone(),
             commits: self.commits.clone(),
@@ -484,10 +547,25 @@ impl Observer {
     /// As [`Self::history`].
     pub async fn finish(mut self) -> Result<History, ObserverError> {
         let history = self.history().await;
-        run(&mut self.connection, "SET lock_timeout = '10s'".to_owned()).await?;
-        run(&mut self.connection, REMOVE.to_owned()).await?;
-        self.connection.close().await?;
-        self.pool.close().await;
+        let removed = self
+            .observer_pool
+            .write(Instant::now() + ANSWER_WITHIN)
+            .await?
+            .step(Settled, async |mut tx, ()| {
+                run(&mut tx, format!("SET LOCAL lock_timeout = '10s'; {REMOVE}")).await?;
+                Ok::<_, BoundedError>(())
+            })
+            .await?
+            .commit()
+            .await;
+        if let WriteCommit::RolledBack(error) | WriteCommit::Unknown(error) = removed {
+            return Err(error.into());
+        }
+        let _ = self
+            .observer_pool
+            .close(Instant::now() + ANSWER_WITHIN)
+            .await;
+        let _ = self.reader_pool.close(Instant::now() + ANSWER_WITHIN).await;
         history
     }
 }

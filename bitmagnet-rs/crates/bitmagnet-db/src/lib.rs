@@ -3,7 +3,8 @@
 //!
 //! * [`DbConfig`] — connection settings, from `BITMAGNET_POSTGRES_*` env vars
 //!   or explicit fields (mirrors `internal/database/postgres.Config`).
-//! * [`connect`] / [`ping`] — build a [`PgPool`] and health-check it.
+//! * [`BoundedPool`] / [`connect`] / [`ping`] — build a bounded pool (or [`PgPool`])
+//!   and health-check it within an in-process deadline.
 //! * [`stream_torrents_with_files`] + [`TorrentWithBlob`] — keyset-paginated
 //!   read of torrents together with their compressed `files_data` blob.
 //! * [`stream_torrents_for_index`] + [`TorrentForIndexPage`] — keyset-paginated
@@ -74,7 +75,7 @@ pub use goose::{
     GooseHeadMismatch, PgAdmissionError, NEWEST_MIGRATION,
 };
 pub use pauses::Pauses;
-pub use pool::{connect, ping};
+pub use pool::{connect, ping, BoundedPool};
 pub use racer::{Racer, Second, SecondEnds, Statement};
 pub use reader::{Reader, Snapshot};
 pub use rights::{check_rights, RightsError};

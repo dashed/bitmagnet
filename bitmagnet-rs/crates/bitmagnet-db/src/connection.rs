@@ -53,6 +53,9 @@ impl Connection {
     /// [`NoConnection::InTime`] at `until`.
     pub(crate) async fn from(pool: &PgPool, until: Instant) -> Result<Self, NoConnection> {
         LazyLock::force(&SILENT);
+        if until <= Instant::now() {
+            return Err(NoConnection::InTime);
+        }
         for at_once in [1, usize::MAX] {
             let open = from_fn(|| pool.try_acquire()).take(at_once).collect();
             let answers = timeout_at(until, first_that_answers(open)).await;

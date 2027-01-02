@@ -1,0 +1,7 @@
+% Only Connection in bitmagnet-db handles raw pooled connections, and nobody opens an unbounded PgListener.
+%
+% sqlx asks a returned PoolConnection without a limit, and PgListener waits on PostgreSQL without one.
+% checks/pool_calls.py enforces the remaining PgPool call sites via MIR.
+door("sqlx::pool::PoolConnection", "crates/bitmagnet-db/src/connection.rs").
+door("sqlx::postgres::PgListener", "nobody").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
