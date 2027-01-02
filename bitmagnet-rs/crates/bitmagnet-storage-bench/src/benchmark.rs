@@ -216,7 +216,10 @@ pub(crate) async fn run_benchmark(
     Ok(report)
 }
 
-async fn inspect_target_database(pool: &PgPool, timeout: Duration) -> Result<TargetDatabaseFacts> {
+pub(crate) async fn inspect_target_database(
+    pool: &PgPool,
+    timeout: Duration,
+) -> Result<TargetDatabaseFacts> {
     let applied_goose_head = match read_goose_applied_head(pool).await {
         Ok(head) => head.map(|h| h.version),
         Err(_) => None,
