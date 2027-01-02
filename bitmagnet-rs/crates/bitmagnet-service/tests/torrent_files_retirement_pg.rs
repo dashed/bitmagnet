@@ -154,7 +154,7 @@ async fn seed_dual_write_torrent(
     .bind(has_video)
     .bind(has_subtitle)
     .bind(has_audio)
-    .bind(blob.len() as i32)
+    .bind(blob.len() as i64)
     .execute(pool)
     .await
     .expect("insert torrent_file_summary");
@@ -327,16 +327,21 @@ async fn rehearse_full_torrent_files_retirement_lifecycle_on_disposable_pg() {
     .await;
 
     // Attach torrent_contents rows so search queries exercise full catalog reads.
-    for (hash, title) in [
-        (hash_movie, "Feature Film 2027"),
-        (hash_album, "Lossless Album"),
+    for (hash, content_type, search_text, files) in [
+        (hash_movie, "movie", "Feature Film 2027", &movie_files),
+        (hash_album, "music", "Lossless Album", &album_files),
     ] {
+        let total_size: i64 = files.iter().map(|f| f.size as i64).sum();
         sqlx::query(
-            "INSERT INTO torrent_contents (info_hash, content_type, title, created_at, updated_at) \
-             VALUES ($1, 'movie'::\"ContentType\", $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            "INSERT INTO torrent_contents \
+             (info_hash, content_type, languages, tsv, size, files_count, published_at, created_at, updated_at) \
+             VALUES ($1, $2, '[]'::jsonb, to_tsvector('simple', $3), $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         )
         .bind(hash.as_slice())
-        .bind(title)
+        .bind(content_type)
+        .bind(search_text)
+        .bind(total_size)
+        .bind(files.len() as i32)
         .execute(&pool)
         .await
         .expect("insert torrent_contents");
@@ -555,11 +560,15 @@ async fn rehearse_full_torrent_files_retirement_lifecycle_on_disposable_pg() {
     ];
     // Blob-only ingest (write_legacy_rows = false): succeeds with no torrent_files table!
     seed_dual_write_torrent(&pool, hash_post, "Post Drop Episode", &post_files, false).await;
+    let post_total_size: i64 = post_files.iter().map(|f| f.size as i64).sum();
     sqlx::query(
-        "INSERT INTO torrent_contents (info_hash, content_type, title, created_at, updated_at) \
-         VALUES ($1, 'tv_show'::\"ContentType\", 'Post Drop Episode', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO torrent_contents \
+         (info_hash, content_type, languages, tsv, size, files_count, published_at, created_at, updated_at) \
+         VALUES ($1, 'tv_show', '[]'::jsonb, to_tsvector('simple', 'Post Drop Episode'), $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
     )
     .bind(hash_post.as_slice())
+    .bind(post_total_size)
+    .bind(post_files.len() as i32)
     .execute(&pool)
     .await
     .expect("classify post-drop torrent");
