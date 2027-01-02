@@ -321,9 +321,9 @@ export type Questions = {
   suggestTags: [{ exclude: string[]; prefix: string }, TagSuggestion[]];
   torrent: [{ infoHash: string }, TorrentDetail | null];
   torrentFiles: [{ infoHash: string; limit: number }, TorrentFiles];
-  /** It has no "from the beginning": to read all torrents would take too long. */
+  /** `lastSeconds`: `null` is from the beginning (with `day` buckets). */
   torrentMetrics: [
-    { bucketDuration: MetricsBucketDuration; lastSeconds: number; source: string | null },
+    { bucketDuration: MetricsBucketDuration; lastSeconds: number | null; source: string | null },
     { buckets: TorrentMetricsBucket[]; sources: { key: string; name: string }[] },
   ];
   version: [null, string];

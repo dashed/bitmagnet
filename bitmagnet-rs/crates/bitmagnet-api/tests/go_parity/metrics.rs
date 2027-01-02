@@ -331,7 +331,8 @@ async fn compare_jobs(
     Ok(())
 }
 
-/// Whether torrents can be counted for this time. Go counts them for any.
+/// Whether torrents can be counted for this time. Minute and hour buckets read each row and are
+/// limited to eight days; day buckets read the maintained daily rollups and accept any time span.
 fn a_few_days(asked: &Asked, moments: &[DateTime<Utc>]) -> bool {
     let until = asked.until.map_or_else(Utc::now, |until| moments[until]);
     let from = asked.from.map(|from| moments[from]);
@@ -347,7 +348,8 @@ async fn compare_torrents(
 ) -> Result<()> {
     const PATH: &str = "/api/torrents/metrics";
     let requests = both(asked, moments, &[("sources", "source", &asked.sources)]);
-    if !a_few_days(asked, moments) {
+    let long_time = !a_few_days(asked, moments);
+    if long_time && asked.bucket != "day" {
         let (status, rust) = sides.servers().ask_rust(PATH, &requests.1).await?;
         let refused = json!([400, "invalid_request"]);
         let answer = json!([status.as_u16(), rust["error"]["code"]]);
@@ -355,6 +357,10 @@ async fn compare_torrents(
         reached.count(true, "torrents of a long time");
         return Ok(());
     }
+    reached.count(
+        long_time && asked.bucket == "day",
+        "daily torrents of a long time",
+    );
     reached.count(asked.until.is_none(), "torrents until now");
     let (go, rust) = answers(sides, TORRENTS, PATH, requests).await?;
     let buckets = go["torrent"]["metrics"]["buckets"].as_array();
@@ -413,6 +419,7 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("two jobs in a bucket", 30),
     ("jobs by time and queue", 30),
     ("torrents of a long time", 200),
+    ("daily torrents of a long time", 100),
     ("torrents until now", 50),
     ("no torrent", 100),
     ("new torrents", 100),

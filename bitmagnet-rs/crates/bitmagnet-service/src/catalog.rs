@@ -3,6 +3,7 @@
 //! Each read sees the database at one moment, changes nothing, and ends at a time limit, in
 //! PostgreSQL too.
 
+mod daily_counts;
 mod detail;
 mod metrics;
 mod queue_jobs;
@@ -139,15 +140,25 @@ impl Catalog {
 
     /// How many torrents came from which source at which time.
     ///
-    /// One request at a time may ask this. The others wait for a quarter of the time limit.
+    /// Queries that read `torrents_torrent_sources` run one at a time, with others waiting for a
+    /// quarter of the time limit. Whole-day queries read the maintained daily rollups directly
+    /// once ready.
     ///
     /// # Errors
     ///
     /// As [`Self::job_metrics`], and [`Error::Busy`] if others have needed PostgreSQL for too long.
     pub async fn torrent_metrics(&self, query: TorrentMetricsQuery) -> Result<Vec<TorrentBucket>> {
         let began = Instant::now();
+        let until = began + self.time_limit;
+        if !query.needs_raw_room() {
+            if let metrics::DailyRead::Buckets(buckets) =
+                metrics::torrents_without_room(Reader::until(&self.pool, until), &query).await?
+            {
+                return Ok(buckets);
+            }
+        }
         let room = self.counts.one(began + self.time_limit / 4).await?;
-        let (pool, until) = (self.pool.clone(), began + self.time_limit);
+        let pool = self.pool.clone();
         room.query(async move { metrics::torrents(Reader::until(&pool, until), &query).await })
             .await
     }

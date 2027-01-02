@@ -1721,11 +1721,12 @@ export interface components {
       bucket: components["schemas"]["BucketLength"];
       /**
        * Format: date-time
-       * @description Only torrents that a source had at this time or later. No more than eight days before `until`, or
-       *     before now without one: each torrent of that time is read, so all of them would take too long.
+       * @description Only torrents that a source had at this time or later. Optional for `day` buckets;
+       *     required and no more than eight days before `until`, or before now without one, for
+       *     `minute` and `hour` buckets.
        * @example 2024-01-31T12:00:00.123456Z
        */
-      from: string;
+      from?: string | null;
       /**
        * Format: date-time
        * @description Only torrents that a source had for the last time at this time or earlier.

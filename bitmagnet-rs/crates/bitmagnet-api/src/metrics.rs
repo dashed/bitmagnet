@@ -70,9 +70,10 @@ pub(crate) struct QueueMetricsRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TorrentMetricsRequest {
     bucket: BucketLength,
-    /// Only torrents that a source had at this time or later. No more than eight days before `until`, or
-    /// before now without one: each torrent of that time is read, so all of them would take too long.
-    from: Moment,
+    /// Only torrents that a source had at this time or later. Optional for `day` buckets;
+    /// required and no more than eight days before `until`, or before now without one, for
+    /// `minute` and `hour` buckets.
+    from: Option<Moment>,
     /// Only torrents that a source had for the last time at this time or earlier.
     until: Option<Moment>,
     /// The keys of the sources.
@@ -178,7 +179,7 @@ impl TryFrom<TorrentMetricsRequest> for TorrentMetricsQuery {
     type Error = Failure;
 
     fn try_from(request: TorrentMetricsRequest) -> Result<Self, Failure> {
-        let span = span(Some(request.from), request.until)?;
+        let span = span(request.from, request.until)?;
         let query = Self::new(request.bucket.into(), span, texts(request.source));
         query.map_err(|error| Failure {
             field: Some("from".to_owned()),

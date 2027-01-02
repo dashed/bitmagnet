@@ -17,6 +17,7 @@ import styles from "./MetricsControls.module.css";
 export type MetricsControlsProps<Timeframe extends MetricTimeframe> = {
   autoRefresh: MetricAutoRefreshInterval;
   bucketDuration: MetricsBucketDuration;
+  bucketDurations?: readonly MetricsBucketDuration[];
   bucketMultiplier?: MetricBucketMultiplier;
   bucketMultiplierPlaceholder?: number;
   disabled?: boolean;
@@ -47,6 +48,7 @@ export type MetricsFilterProps = {
 export function MetricsControls<Timeframe extends MetricTimeframe>({
   autoRefresh,
   bucketDuration,
+  bucketDurations = metricBucketDurations,
   bucketMultiplier,
   bucketMultiplierPlaceholder,
   disabled = false,
@@ -74,11 +76,11 @@ export function MetricsControls<Timeframe extends MetricTimeframe>({
   );
   const bucketDurationOptions = useMemo(
     () =>
-      metricBucketDurations.map((value) => ({
+      bucketDurations.map((value) => ({
         label: t(`metrics.bucketDurations.${value}`),
         value,
       })),
-    [t],
+    [bucketDurations, t],
   );
   const autoRefreshOptions = useMemo(
     () =>
@@ -128,7 +130,7 @@ export function MetricsControls<Timeframe extends MetricTimeframe>({
         label={t("metrics.controls.bucketDuration")}
         onChange={(value) => {
           if (value) {
-            onBucketDurationChange(value as MetricsBucketDuration);
+            onBucketDurationChange(value);
           }
         }}
         value={bucketDuration}

@@ -12,6 +12,8 @@ GRANT SELECT ON
   queue_jobs,
   torrent_contents,
   torrent_file_summary,
+  torrent_source_daily_counts,
+  torrent_source_daily_counts_state,
   torrent_sources,
   torrent_tags,
   torrents,
