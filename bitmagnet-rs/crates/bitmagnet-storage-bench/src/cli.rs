@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use bitmagnet_db::{connect, DbConfig};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::adaptive_bench::{run_adaptive_benchmark, AdaptiveBenchConfig};
 use crate::benchmark::{inspect_target_database, run_benchmark, BenchmarkMode, BenchmarkOptions};
 use crate::internal_keys::{evaluate_key_representations, KeyCorpusProfile};
 use crate::inventory::{run_inventory, InventoryOptions};
@@ -52,6 +53,8 @@ enum Command {
     PgSummaryCompare(PgSummaryCompareArgs),
     /// Run the #808 offline narrower internal keys cost & tradeoff evaluator.
     InternalKeysEval(InternalKeysEvalArgs),
+    /// Run the #807 offline adaptive file-list encoding and data placement evaluator.
+    AdaptiveBench(AdaptiveBenchArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -277,6 +280,28 @@ struct InternalKeysEvalArgs {
     out: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+struct AdaptiveBenchArgs {
+    /// Deterministic RNG seed.
+    #[arg(long, default_value_t = 807)]
+    seed: u64,
+    /// Number of training torrents used to train shared ZSTD dictionaries.
+    #[arg(long, default_value_t = 240)]
+    train_torrents: usize,
+    /// Number of unseen evaluation torrents measured across all codecs and placements.
+    #[arg(long, default_value_t = 320)]
+    eval_torrents: usize,
+    /// Maximum shared dictionary size in bytes.
+    #[arg(long, default_value_t = 32_768)]
+    dict_max_bytes: usize,
+    /// Repeated decode/paging measurement replicates.
+    #[arg(long, default_value_t = 5)]
+    replicates: usize,
+    /// Output JSON path (prints to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
 /// Runs the parsed CLI command and returns a process [`ExitCode`].
 pub async fn run_cli(cli: Cli) -> ExitCode {
     match execute(cli).await {
@@ -456,6 +481,18 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
             };
             let report = evaluate_key_representations(&corpus);
+            emit_json(&report, args.out.as_deref())
+        }
+        Command::AdaptiveBench(args) => {
+            let cfg = AdaptiveBenchConfig {
+                seed: args.seed,
+                train_torrents: args.train_torrents,
+                eval_torrents: args.eval_torrents,
+                dict_max_bytes: args.dict_max_bytes,
+                replicates: args.replicates,
+                ..AdaptiveBenchConfig::default()
+            };
+            let report = run_adaptive_benchmark(&cfg)?;
             emit_json(&report, args.out.as_deref())
         }
     }

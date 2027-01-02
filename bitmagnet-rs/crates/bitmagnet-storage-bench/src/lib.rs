@@ -1,7 +1,10 @@
 //! Offline read-only snapshot storage footprint inventory, repeatable
 //! disposable-restore benchmark + deterministic smoke workload harness (#795),
-//! and physical file-summary candidate benchmark & Pareto evaluation (#802).
+//! physical file-summary candidate benchmark & Pareto evaluation (#802), and
+//! adaptive file-list encoding & data placement evaluator (#807).
 
+pub mod adaptive_bench;
+pub mod adaptive_codec;
 mod benchmark;
 mod cli;
 pub mod internal_keys;
