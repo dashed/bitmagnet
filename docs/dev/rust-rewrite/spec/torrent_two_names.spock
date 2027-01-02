@@ -496,6 +496,300 @@ model bug_skips_everything {
     expect = invariant(State::what_we_do_not_have_is_asked_for);
 }
 
+// ---- Sparse torrent identity indexes (#803): two-statement triage interleavings
+//
+// Statement 1 (`LOOKUP_SQL`) checks `torrents.info_hash = ANY($2)`. For misses, Statement 2
+// (`OTHER_HASH_SQL`) runs at a LATER snapshot under `READ COMMITTED`. Between the two statements
+// another crawler may commit a pure-v1, pure-v2, hybrid-under-v1, hybrid-under-v2, or legacy
+// NULL-v1 row. The sparse secondary statement must combine:
+//   (a) primary branch restricted to `info_hash_v1 = info_hash`
+//   (b) genuine alias branch via partial index (`info_hash_v1 IS NOT NULL AND info_hash_v1 <> info_hash`)
+//   (c) v2 prefix branch via partial non-unique index (`info_hash_v2 IS NOT NULL`)
+//
+// Dropping (a) misses a concurrent pure-v1 insert after a primary miss. Dropping `info_hash_v1 = info_hash`
+// from (a) falsely treats a NULL-v1 row as having a matching `info_hash_v1`.
+
+type CrawlerId =
+    | C1
+    | C2
+
+type RowKind =
+    | PureV1
+    | PureV2
+    | HybridUnderV1
+    | HybridUnderV2
+    | NullV1Legacy
+
+struct DbRow {
+    torrent: Torrent,
+    kind: RowKind,
+}
+
+type SparseMode =
+    | SparseThreeBranch
+    | BrokenAliasOnly
+    | BrokenAssumePrimaryV1
+
+type CrawlerPhase =
+    | Idle
+    | WaitingSecondary(Hash)
+    | Fetching(Hash)
+
+fn row_pk(row: DbRow) -> Hash {
+    match row.kind {
+        PureV1 => Hash { torrent: row.torrent, name: One },
+        HybridUnderV1 => Hash { torrent: row.torrent, name: One },
+        NullV1Legacy => Hash { torrent: row.torrent, name: One },
+        PureV2 => Hash { torrent: row.torrent, name: Other },
+        HybridUnderV2 => Hash { torrent: row.torrent, name: Other },
+    }
+}
+
+fn row_v1(row: DbRow) -> Option<Hash> {
+    match row.kind {
+        PureV1 => Some(Hash { torrent: row.torrent, name: One }),
+        HybridUnderV1 => Some(Hash { torrent: row.torrent, name: One }),
+        HybridUnderV2 => Some(Hash { torrent: row.torrent, name: One }),
+        PureV2 => None,
+        NullV1Legacy => None,
+    }
+}
+
+fn row_v2(row: DbRow) -> Option<Hash> {
+    match row.kind {
+        PureV2 => Some(Hash { torrent: row.torrent, name: Other }),
+        HybridUnderV1 => Some(Hash { torrent: row.torrent, name: Other }),
+        HybridUnderV2 => Some(Hash { torrent: row.torrent, name: Other }),
+        PureV1 => None,
+        NullV1Legacy => None,
+    }
+}
+
+fn full_secondary_matches(db: Set<DbRow>, h: Hash) -> Bool {
+    exists row in db {
+        row_v1(row) == Some(h) || row_v2(row) == Some(h)
+    }
+}
+
+fn sparse_secondary_matches(mode: SparseMode, db: Set<DbRow>, h: Hash) -> Bool {
+    let branch_b = exists row in db {
+        row_v1(row) == Some(h) && row_v1(row) != Some(row_pk(row))
+    };
+    let branch_c = exists row in db {
+        row_v2(row) == Some(h)
+    };
+    match mode {
+        SparseThreeBranch => {
+            let branch_a = exists row in db {
+                row_pk(row) == h && row_v1(row) == Some(row_pk(row))
+            };
+            branch_a || branch_b || branch_c
+        }
+        BrokenAliasOnly => branch_b || branch_c,
+        BrokenAssumePrimaryV1 => {
+            let broken_a = exists row in db {
+                row_pk(row) == h
+            };
+            broken_a || branch_b || branch_c
+        }
+    }
+}
+
+struct SparseState {
+    mode: SparseMode,
+    db: Set<DbRow>,
+    crawlers: Map<CrawlerId, CrawlerPhase>,
+    #missed_full_match: Bool,
+    #spurious_null_v1_hit: Bool,
+    #asked_despite_secondary_match: Bool,
+    #caught_concurrent_v1_insert: Bool,
+}
+
+impl SparseState {
+    action init_with(mode: SparseMode) -> SparseState {
+        SparseState {
+            mode,
+            db: {},
+            crawlers: {c -> Idle for c: CrawlerId},
+            #missed_full_match: false,
+            #spurious_null_v1_hit: false,
+            #asked_despite_secondary_match: false,
+            #caught_concurrent_v1_insert: false,
+        }
+    }
+
+    action init_sparse() -> SparseState {
+        SparseState::init_with(SparseThreeBranch)
+    }
+
+    action init_broken_alias_only() -> SparseState {
+        SparseState::init_with(BrokenAliasOnly)
+    }
+
+    action init_broken_null_v1() -> SparseState {
+        SparseState::init_with(BrokenAssumePrimaryV1)
+    }
+
+    // Statement 1 (`LOOKUP_SQL`): probe `torrents.info_hash`. On hit, resolve immediately;
+    // on miss, advance to `WaitingSecondary(h)` so another writer can interleave before Statement 2.
+    action statement1_primary_lookup(
+        self,
+        c: CrawlerId,
+        torrent: Torrent,
+        name: Name
+    ) -> SparseState {
+        require self.crawlers[c] == Idle;
+        let h = Hash { torrent, name };
+        let pk_hit = exists row in self.db {
+            row_pk(row) == h
+        };
+        if pk_hit {
+            self
+        } else {
+            Self {
+                ..self,
+                crawlers: self.crawlers.update(c, WaitingSecondary(h)),
+            }
+        }
+    }
+
+    // Statement 2 (`OTHER_HASH_SQL`): evaluate secondary lookup against the current snapshot.
+    action statement2_secondary_lookup(self, c: CrawlerId) -> SparseState {
+        require let WaitingSecondary(h) = self.crawlers[c];
+        let full_hit = full_secondary_matches(self.db, h);
+        let sparse_hit = sparse_secondary_matches(self.mode, self.db, h);
+        let concurrent_v1 = exists row in self.db {
+            row.kind == PureV1 && row_pk(row) == h
+        };
+        Self {
+            ..self,
+            crawlers: self.crawlers.update(c, if sparse_hit { Idle } else { Fetching(h) }),
+            #missed_full_match: self.#missed_full_match || (full_hit && !sparse_hit),
+            #spurious_null_v1_hit: self.#spurious_null_v1_hit || (!full_hit && sparse_hit),
+            #asked_despite_secondary_match:
+                self.#asked_despite_secondary_match || (full_hit && !sparse_hit),
+            #caught_concurrent_v1_insert:
+                self.#caught_concurrent_v1_insert || (concurrent_v1 && sparse_hit),
+        }
+    }
+
+    // A crawler finishes fetching metadata and commits a row (respecting primary-key uniqueness).
+    // Two crawlers racing on a hybrid torrent may commit under different primary keys.
+    action crawler_saves(self, c: CrawlerId, kind: RowKind) -> SparseState {
+        require let Fetching(h) = self.crawlers[c];
+        let row = DbRow { torrent: h.torrent, kind };
+        require row_pk(row) == h;
+        let pk_taken = exists existing in self.db {
+            row_pk(existing) == row_pk(row)
+        };
+        Self {
+            ..self,
+            db: if pk_taken { self.db } else { self.db | {row} },
+            crawlers: self.crawlers.update(c, Idle),
+        }
+    }
+
+    // Concurrent external/other-crawler insert (including pure v1, pure v2, hybrid under either name,
+    // or a pre-backfill NULL-v1 legacy row) between Statement 1 and Statement 2.
+    action concurrent_insert(self, torrent: Torrent, kind: RowKind) -> SparseState {
+        let row = DbRow { torrent, kind };
+        let pk_taken = exists existing in self.db {
+            row_pk(existing) == row_pk(row)
+        };
+        require !pk_taken;
+        Self {
+            ..self,
+            db: self.db | {row},
+        }
+    }
+
+    // A row is deleted (e.g., user deletion), keeping deletion semantics independent of lookup.
+    action delete_row(self, row: DbRow) -> SparseState {
+        require row in self.db;
+        Self {
+            ..self,
+            db: self.db - {row},
+        }
+    }
+
+    action next(self) -> SparseState {
+        any {
+            any c: CrawlerId,
+            torrent: Torrent,
+            name: Name {
+                self.statement1_primary_lookup(c, torrent, name)
+            },
+            any c: CrawlerId {
+                self.statement2_secondary_lookup(c)
+            },
+            any c: CrawlerId,
+            kind: RowKind {
+                self.crawler_saves(c, kind)
+            },
+            any torrent: Torrent,
+            kind: RowKind {
+                self.concurrent_insert(torrent, kind)
+            },
+            any row in self.db {
+                self.delete_row(row)
+            },
+        }
+    }
+
+    fn sparse_matches_full_at_statement2(self) -> Bool {
+        !self.#missed_full_match && !self.#spurious_null_v1_hit
+    }
+
+    fn concurrent_v1_insert_never_missed(self) -> Bool {
+        !self.#missed_full_match
+    }
+
+    fn null_v1_never_falsely_assumed(self) -> Bool {
+        !self.#spurious_null_v1_hit
+    }
+
+    fn no_redundant_fetch_after_statement2(self) -> Bool {
+        !self.#asked_despite_secondary_match
+    }
+
+    fn never_caught_concurrent_v1_insert(self) -> Bool {
+        !self.#caught_concurrent_v1_insert
+    }
+}
+
+model sparse_two_statement_interleaving {
+    ..two_names;
+    type Torrent = {a};
+    init = SparseState::init_sparse;
+    next = SparseState::next;
+    invariants = [
+        SparseState::sparse_matches_full_at_statement2,
+        SparseState::no_redundant_fetch_after_statement2,
+    ];
+    symmetry = [Torrent];
+    deadlock = false;
+}
+
+model sparse_concurrent_v1_insert_is_reachable {
+    ..sparse_two_statement_interleaving;
+    invariants = [SparseState::never_caught_concurrent_v1_insert];
+    expect = invariant(SparseState::never_caught_concurrent_v1_insert);
+}
+
+model bug_alias_only_misses_concurrent_v1_insert {
+    ..sparse_two_statement_interleaving;
+    init = SparseState::init_broken_alias_only;
+    invariants = [SparseState::concurrent_v1_insert_never_missed];
+    expect = invariant(SparseState::concurrent_v1_insert_never_missed);
+}
+
+model bug_assume_primary_is_v1_falsely_matches_null_v1 {
+    ..sparse_two_statement_interleaving;
+    init = SparseState::init_broken_null_v1;
+    invariants = [SparseState::null_v1_never_falsely_assumed];
+    expect = invariant(SparseState::null_v1_never_falsely_assumed);
+}
+
 // ---- The real triage, the real save and the real list of blocked hashes, on PostgreSQL. First in Go.
 
 test real_crawler {

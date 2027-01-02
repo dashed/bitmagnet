@@ -281,10 +281,10 @@ jobs:
       - uses: ./.github/actions/lean
         with:
           cache-lean-build: "true"
-      - name: Build the crawler accounting, handover, cached-filter, and scrape references
+      - name: Build the crawler accounting, handover, cached-filter, scrape, and sparse-identity references
         working-directory: bitmagnet-lean
         run: |
-          "$LAKE" build --wfail rescrape crawler-flow one-each node-handover cached-block-filter
+          "$LAKE" build --wfail rescrape crawler-flow one-each node-handover cached-block-filter sparse-identity
       - name: Install Everystate for the two writers at a stop
         run: npm install --global --ignore-scripts everystate@0.4.6
       - name: Compare generated crawler histories with Spock, Everystate and Lean
@@ -294,6 +294,7 @@ jobs:
           BITMAGNET_LEAN_ONE_EACH: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/one-each
           BITMAGNET_LEAN_NODE_HANDOVER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/node-handover
           BITMAGNET_LEAN_CACHED_BLOCK_FILTER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/cached-block-filter
+          BITMAGNET_LEAN_SPARSE_IDENTITY: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/sparse-identity
         run: |
           cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
           cargo test --release -p bitmagnet-dht --lib node_lanes::conformance::one_each_conformance -- --ignored --show-output
